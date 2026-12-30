@@ -1,0 +1,772 @@
+// gateway.hl — standalone resident pure-Helios HTTP gateway for Synap.
+//
+// Run:
+//   synap-gateway [--host 127.0.0.1] [--port 8080]
+//                 [--upstream http://127.0.0.1:8000]
+//                 [--gpu-url http://127.0.0.1:8081]
+//                 [--cpu-url http://127.0.0.1:8082]
+//
+// Hot routes served in-process (zero subprocess spawn per probe):
+//   GET /health              -> gateway liveness
+//   GET /api/cluster/status  -> live GPU/CPU probe, same JSON shape as FastAPI
+//   GET /v1/models           -> served model list from the GPU master
+// Anything else is transparently reverse-proxied to --upstream (502 JSON
+// fail-closed when the upstream is unreachable).
+
+struct Config {
+    host: Text,
+    port: Integer,
+    upstream: Text,
+    gpu_url: Text,
+    cpu_url: Text,
+    main_model: Text,
+    worker_model: Text,
+    gpu_label: Text,
+    cpu_label: Text,
+    search_json: Text,
+}
+
+struct Reply {
+    status: Integer,
+    content_type: Text,
+    body: Text,
+}
+
+fn strip_trailing_slashes(url: Text) -> Text {
+    let out = url;
+    while std::text::ends_with(out, "/") {
+        let n = std::text::length(out);
+        if n <= 0 {
+            break;
+        }
+        out = std::text::slice(out, 0, n - 1);
+    }
+    return out;
+}
+
+fn bool_text(flag: Boolean) -> Text {
+    let out = "false";
+    if flag {
+        out = "true";
+    }
+    return out;
+}
+
+fn json_quote(value: Text) -> Text {
+    let out = "\"\"";
+    match std::serde::json_encode(std::serde::text(value)) {
+        case Ok(document): {
+            out = document;
+        }
+        case Error(_): {
+            out = "\"\"";
+        }
+    }
+    return out;
+}
+
+fn round4(value: Real) -> Real {
+    return std::math::round(value * 10000.0) / 10000.0;
+}
+
+fn env_or(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn map_text(map: Text, key: Text) -> Text {
+    let out = "";
+    match std::map::get_text(map, key) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn metric_value(line: Text) -> Real {
+    let out = 0.0;
+    let tokens = std::text::split(std::text::trim(line), " ");
+    let count = std::list::len(tokens);
+    if count > 0 {
+        let last = std::list::get(tokens, count - 1);
+        match std::text::parse_real(last) {
+            case Ok(value): {
+                out = value;
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+// -- std::serde helpers for reading the /slots list ------------------------
+
+fn is_kind(value: Text, wanted: Text) -> Boolean {
+    let out = false;
+    match std::serde::kind(value) {
+        case Ok(kind): {
+            out = kind == wanted;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn truthy(value: Text) -> Boolean {
+    let kind = match std::serde::kind(value) {
+        case Ok(name): name;
+        case Error(_): return false;
+    };
+    if kind == "null" {
+        return false;
+    }
+    if kind == "boolean" {
+        match std::serde::as_boolean(value) {
+            case Ok(flag): return flag;
+            case Error(_): return false;
+        }
+    }
+    if kind == "integer" {
+        match std::serde::as_integer(value) {
+            case Ok(number): return number != 0;
+            case Error(_): return false;
+        }
+    }
+    if kind == "real" {
+        match std::serde::as_real(value) {
+            case Ok(number): return number != 0.0;
+            case Error(_): return false;
+        }
+    }
+    if kind == "text" {
+        match std::serde::as_text(value) {
+            case Ok(text): return text != "";
+            case Error(_): return false;
+        }
+    }
+    if kind == "list" || kind == "object" {
+        match std::serde::len(value) {
+            case Ok(length): return length > 0;
+            case Error(_): return false;
+        }
+    }
+    return false;
+}
+
+fn member_json(value: Text, key: Text) -> Text {
+    let out = "null";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::json_encode(member) {
+                case Ok(document): {
+                    out = document;
+                }
+                case Error(_): {
+                    out = "null";
+                }
+            }
+        }
+        case Error(_): {
+            out = "null";
+        }
+    }
+    return out;
+}
+
+fn member_truthy(value: Text, key: Text) -> Boolean {
+    let out = false;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            out = truthy(member);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn member_string(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                    out = "";
+                }
+            }
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+// -- HTTP probes -----------------------------------------------------------
+
+fn fetch_body(url: Text) -> Result<Text, Text> with net {
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    let out: Result<Text, Text> = Error("unreachable");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let status = map_text(answer, "status");
+            let code = match std::text::parse_int(status) {
+                case Ok(value): value;
+                case Error(_): -1;
+            };
+            if code == 200 {
+                match std::map::get_text(answer, "body") {
+                    case Ok(body): {
+                        out = Ok(body);
+                    }
+                    case Error(reason): {
+                        out = Error(reason);
+                    }
+                }
+            } else {
+                out = Error("the server did not answer 200");
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn probe_health(base: Text) -> Boolean with net {
+    match fetch_body(base + "/health") {
+        case Ok(_): return true;
+        case Error(_): return false;
+    }
+}
+
+fn probe_model(base: Text) -> Text with net {
+    let out = "";
+    let found = false;
+    match fetch_body(base + "/props") {
+        case Ok(body): {
+            match std::json::get(body, "model_alias") {
+                case Ok(alias): {
+                    if alias != "" && alias != "null" {
+                        out = alias;
+                        found = true;
+                    }
+                }
+                case Error(_): {
+                }
+            }
+            if !found {
+                match std::json::get(body, "model_path") {
+                    case Ok(path): {
+                        if path != "" && path != "null" {
+                            out = path;
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_slots(base: Text) -> Text with net {
+    let out = "[]";
+    match fetch_body(base + "/slots") {
+        case Ok(body): {
+            match std::serde::json_decode(body) {
+                case Ok(root): {
+                    if is_kind(root, "list") {
+                        let count = match std::serde::len(root) {
+                            case Ok(number): number;
+                            case Error(_): -1;
+                        };
+                        if count >= 0 {
+                            out = "[";
+                            let emitted = 0;
+                            let index = 0;
+                            while index < count {
+                                match std::serde::at(root, index) {
+                                    case Ok(slot): {
+                                        if is_kind(slot, "object") {
+                                            if emitted > 0 {
+                                                out = out + ", ";
+                                            }
+                                            let id = member_json(slot, "id");
+                                            let flag = bool_text(member_truthy(slot, "is_processing"));
+                                            let n_ctx = member_json(slot, "n_ctx");
+                                            out = out + "{\"id\": " + id + ", \"is_processing\": " + flag + ", \"n_ctx\": " + n_ctx + "}";
+                                            emitted = emitted + 1;
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                                index = index + 1;
+                            }
+                            out = out + "]";
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_prefix_cache(gpu_url: Text, cpu_url: Text) -> Real with net {
+    let cached = 0.0;
+    let processed = 0.0;
+    let urls = [gpu_url + "/metrics", cpu_url + "/metrics"];
+    let i = 0;
+    while i < std::list::len(urls) {
+        let url = std::list::get(urls, i);
+        match fetch_body(url) {
+            case Ok(body): {
+                let lines = std::text::split(body, "\n");
+                let j = 0;
+                while j < std::list::len(lines) {
+                    let line = std::text::trim(std::list::get(lines, j));
+                    if std::text::starts_with(line, "llamacpp:prompt_tokens_cached_total ") {
+                        cached = cached + metric_value(line);
+                    } else if std::text::starts_with(line, "llamacpp:prompt_tokens_total ") {
+                        processed = processed + metric_value(line);
+                    }
+                    j = j + 1;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        i = i + 1;
+    }
+    let denominator = cached + processed;
+    let out = 0.0;
+    if denominator > 0.0 {
+        out = round4(cached / denominator);
+    }
+    return out;
+}
+
+// -- Configuration ---------------------------------------------------------
+
+fn build_search_json() -> Text with sys {
+    let configured = env_or("SYNAP_SEARCH_PROVIDER", "auto");
+    let brave = env_or("SYNAP_BRAVE_SEARCH_API_KEY", "") != "";
+    let tavily = env_or("SYNAP_TAVILY_SEARCH_API_KEY", "") != "";
+    let langsearch = env_or("SYNAP_LANGSEARCH_API_KEY", "") != "";
+    let active = "searxng";
+    let chain = "[\"searxng\"]";
+    if configured == "auto" {
+        let parts = "";
+        if brave {
+            active = "brave";
+            parts = parts + "\"brave\", ";
+        }
+        if tavily {
+            if active == "searxng" {
+                active = "tavily";
+            }
+            parts = parts + "\"tavily\", ";
+        }
+        if langsearch {
+            if active == "searxng" {
+                active = "langsearch";
+            }
+            parts = parts + "\"langsearch\", ";
+        }
+        chain = "[" + parts + "\"searxng\"]";
+    } else if configured == "brave" {
+        if brave {
+            active = "brave";
+            chain = "[\"brave\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else if configured == "tavily" {
+        if tavily {
+            active = "tavily";
+            chain = "[\"tavily\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else if configured == "langsearch" {
+        if langsearch {
+            active = "langsearch";
+            chain = "[\"langsearch\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else {
+        active = "searxng";
+        chain = "[\"searxng\"]";
+    }
+    let out = "{\"configured_provider\":" + json_quote(configured);
+    out = out + ",\"active_provider\":" + json_quote(active);
+    out = out + ",\"api_key_configured\":{\"brave\":" + bool_text(brave);
+    out = out + ",\"tavily\":" + bool_text(tavily);
+    out = out + ",\"langsearch\":" + bool_text(langsearch) + "}";
+    out = out + ",\"fallback_chain\":" + chain + "}";
+    return out;
+}
+
+fn parse_config(argv: List<Text>) -> Config with sys {
+    let host = "127.0.0.1";
+    let port = 8080;
+    let upstream = "http://127.0.0.1:8000";
+    let gpu_url = env_or("SYNAP_GPU_MASTER_URL", "http://127.0.0.1:8081");
+    let cpu_url = env_or("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082");
+    let count = std::list::len(argv);
+    let i = 0;
+    while i < count {
+        let flag = std::list::get(argv, i);
+        if flag == "--host" && i + 1 < count {
+            host = std::list::get(argv, i + 1);
+            i = i + 1;
+        } else if flag == "--port" && i + 1 < count {
+            match std::text::parse_int(std::list::get(argv, i + 1)) {
+                case Ok(value): {
+                    port = value;
+                }
+                case Error(_): {
+                    print("synap-gateway: invalid --port");
+                }
+            }
+            i = i + 1;
+        } else if flag == "--upstream" && i + 1 < count {
+            upstream = strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--gpu-url" && i + 1 < count {
+            gpu_url = strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--cpu-url" && i + 1 < count {
+            cpu_url = strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--help" || flag == "-h" {
+            print("usage: synap-gateway [--host HOST] [--port PORT] [--upstream URL] [--gpu-url URL] [--cpu-url URL]");
+            i = count;
+        } else if flag != "" {
+            print("synap-gateway: unknown argument: " + flag);
+        }
+        i = i + 1;
+    }
+    let main_model = env_or("SYNAP_MAIN_MODEL", "Qwen2.5-14B-Instruct-Q4_K_M");
+    let worker_model = env_or("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0");
+    let gpu_label = env_or("SYNAP_HARDWARE_GPU_LABEL", "GPU Master");
+    let cpu_label = env_or("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool");
+    let search_json = build_search_json();
+    return record Config {
+        host: host,
+        port: port,
+        upstream: upstream,
+        gpu_url: gpu_url,
+        cpu_url: cpu_url,
+        main_model: main_model,
+        worker_model: worker_model,
+        gpu_label: gpu_label,
+        cpu_label: cpu_label,
+        search_json: search_json,
+    };
+}
+
+// -- Route bodies ----------------------------------------------------------
+
+fn health_body(cfg: Config) -> Text {
+    let out = "{\"status\":\"ok\"";
+    out = out + ",\"engine\":\"synap-gateway-hl\"";
+    out = out + ",\"service\":\"synap-gateway\"";
+    out = out + ",\"target_server\":" + json_quote(cfg.upstream);
+    out = out + ",\"model\":" + json_quote(cfg.main_model);
+    out = out + ",\"gpu_master\":" + json_quote(cfg.gpu_url);
+    out = out + ",\"cpu_pool\":" + json_quote(cfg.cpu_url);
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + "}";
+    return out;
+}
+
+fn cluster_status_body(cfg: Config) -> Text with net {
+    let gpu_ok = probe_health(cfg.gpu_url);
+    let cpu_slots = probe_slots(cfg.cpu_url);
+    let cpu_ok = probe_health(cfg.cpu_url);
+    let gpu_model = "";
+    if gpu_ok {
+        gpu_model = probe_model(cfg.gpu_url);
+    }
+    let cpu_model = "";
+    if cpu_ok {
+        cpu_model = probe_model(cfg.cpu_url);
+    }
+    let gpu_shown = cfg.main_model;
+    let gpu_source = "configured";
+    if gpu_model != "" {
+        gpu_shown = gpu_model;
+        gpu_source = "measured";
+    }
+    let cpu_shown = cfg.worker_model;
+    let cpu_source = "configured";
+    if cpu_model != "" {
+        cpu_shown = cpu_model;
+        cpu_source = "measured";
+    }
+    let hit_rate = probe_prefix_cache(cfg.gpu_url, cfg.cpu_url);
+    let gpu_share = round4(38.0 / 78.0);
+    let cpu_share = round4(40.0 / 78.0);
+    let out = "{";
+    out = out + "\"gpu_master\":{";
+    out = out + "\"endpoint\":" + json_quote(cfg.gpu_url);
+    out = out + ",\"online\":" + bool_text(gpu_ok);
+    out = out + ",\"model\":" + json_quote(gpu_shown);
+    out = out + ",\"model_source\":" + json_quote(gpu_source);
+    out = out + ",\"device\":" + json_quote(cfg.gpu_label);
+    out = out + ",\"device_source\":\"configured\"}";
+    out = out + ",\"cpu_pool\":{";
+    out = out + "\"endpoint\":" + json_quote(cfg.cpu_url);
+    out = out + ",\"online\":" + bool_text(cpu_ok);
+    out = out + ",\"model\":" + json_quote(cpu_shown);
+    out = out + ",\"model_source\":" + json_quote(cpu_source);
+    out = out + ",\"device\":" + json_quote(cfg.cpu_label);
+    out = out + ",\"device_source\":\"configured\"";
+    out = out + ",\"slots\":" + cpu_slots + "}";
+    out = out + ",\"routing\":{";
+    out = out + "\"policy\":\"weighted-fair-queueing\"";
+    out = out + ",\"gpu_master\":{\"endpoint\":" + json_quote(cfg.gpu_url) + ",\"weight\":38.0,\"share\":" + std::text::from_real(gpu_share) + "}";
+    out = out + ",\"cpu_pool\":{\"endpoint\":" + json_quote(cfg.cpu_url) + ",\"slots\":4,\"weight\":10.0,\"share\":" + std::text::from_real(cpu_share) + "}";
+    out = out + ",\"prefix_cache_hit_rate\":" + std::text::from_real(hit_rate);
+    out = out + ",\"recent_decisions\":[]}";
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + "}";
+    return out;
+}
+
+// -- Reverse proxy ---------------------------------------------------------
+
+fn forward_header(name: Text) -> Boolean {
+    if name == "host" || name == "content-length" || name == "connection" {
+        return false;
+    }
+    if name == "transfer-encoding" || name == "expect" || name == "keep-alive" {
+        return false;
+    }
+    if name == "accept-encoding" || name == "upgrade" || name == "te" || name == "trailer" {
+        return false;
+    }
+    if name == "proxy-authorization" || name == "proxy-connection" {
+        return false;
+    }
+    return true;
+}
+
+fn bad_gateway_body(reason: Text) -> Text {
+    return "{\"error\":\"bad gateway\",\"detail\":" + json_quote(reason) + "}";
+}
+
+fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
+    let method = map_text(req, "method");
+    if method == "" {
+        method = "GET";
+    }
+    let target = map_text(req, "target");
+    if target == "" {
+        target = map_text(req, "path");
+    }
+    if target == "" {
+        target = "/";
+    }
+    if !std::text::starts_with(target, "/") {
+        target = "/" + target;
+    }
+    let body = map_text(req, "body");
+    let headers = std::map::new();
+    let keys = std::map::keys(req);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if forward_header(name) {
+                let value = map_text(req, key);
+                headers = std::map::insert_text(headers, name, value);
+            }
+        }
+        i = i + 1;
+    }
+    let url = cfg.upstream + target;
+    let out = record Reply {
+        status: 502,
+        content_type: "application/json",
+        body: bad_gateway_body("upstream unreachable"),
+    };
+    match std::http::request(method, url, body, headers) {
+        case Ok(answer): {
+            let status = match std::text::parse_int(map_text(answer, "status")) {
+                case Ok(value): value;
+                case Error(_): 502;
+            };
+            out = record Reply {
+                status: status,
+                content_type: map_text(answer, "header:content-type"),
+                body: map_text(answer, "body"),
+            };
+        }
+        case Error(reason): {
+            out = record Reply {
+                status: 502,
+                content_type: "application/json",
+                body: bad_gateway_body(reason),
+            };
+        }
+    }
+    return out;
+}
+
+fn models_reply(cfg: Config, req: Text) -> Reply with net {
+    let out = record Reply {
+        status: 502,
+        content_type: "application/json",
+        body: bad_gateway_body("upstream unreachable"),
+    };
+    let served = false;
+    match fetch_body(cfg.gpu_url + "/v1/models") {
+        case Ok(body): {
+            if std::json::is_valid(body) {
+                out = record Reply {
+                    status: 200,
+                    content_type: "application/json",
+                    body: body,
+                };
+                served = true;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    if !served {
+        out = proxy_reply(cfg, req);
+    }
+    return out;
+}
+
+fn route(cfg: Config, req: Text) -> Reply with net {
+    let method = map_text(req, "method");
+    let path = map_text(req, "path");
+    let out = record Reply {
+        status: 502,
+        content_type: "application/json",
+        body: bad_gateway_body("upstream unreachable"),
+    };
+    if method == "GET" && path == "/health" {
+        out = record Reply {
+            status: 200,
+            content_type: "application/json",
+            body: health_body(cfg),
+        };
+    } else if method == "GET" && path == "/api/cluster/status" {
+        out = record Reply {
+            status: 200,
+            content_type: "application/json",
+            body: cluster_status_body(cfg),
+        };
+    } else if method == "GET" && path == "/v1/models" {
+        out = models_reply(cfg, req);
+    } else {
+        out = proxy_reply(cfg, req);
+    }
+    return out;
+}
+
+fn safe_header_value(value: Text) -> Boolean {
+    if std::text::contains(value, "\r") || std::text::contains(value, "\n") {
+        return false;
+    }
+    return true;
+}
+
+fn reply_headers(reply: Reply) -> List<Text> {
+    if reply.content_type == "" {
+        return [];
+    }
+    if !safe_header_value(reply.content_type) {
+        return [];
+    }
+    return ["Content-Type: " + std::text::trim(reply.content_type)];
+}
+
+fn respond(server: Text, req: Text, reply: Reply) with net {
+    let id = map_text(req, "id");
+    if id == "" {
+        return;
+    }
+    let headers = reply_headers(reply);
+    match std::http::respond_async(server, id, reply.status, headers, reply.body) {
+        case Ok(_): {
+        }
+        case Error(reason): {
+            print("synap-gateway: respond failed: " + reason);
+        }
+    }
+}
+
+fn main() with net, sys {
+    let argv = std::env::args();
+    let cfg = std::runtime::promote(parse_config(argv));
+    let server = match std::http::serve_init(cfg.host, cfg.port) {
+        case Ok(handle): std::runtime::promote(handle);
+        case Error(reason): {
+            print("synap-gateway: cannot listen: " + reason);
+            return;
+        }
+    };
+    print("synap-gateway listening on http://" + cfg.host + ":" + std::text::join_ints([cfg.port], ""));
+    let running = true;
+    while running {
+        match std::http::serve_step(server, 100) {
+            case Ok(requests): {
+                let i = 0;
+                let count = std::list::len(requests);
+                while i < count {
+                    let req = std::list::get(requests, i);
+                    let reply = route(cfg, req);
+                    respond(server, req, reply);
+                    i = i + 1;
+                }
+            }
+            case Error(reason): {
+                print("synap-gateway: step failed: " + reason);
+                running = false;
+            }
+        }
+        std::runtime::arena_tick();
+    }
+    match std::http::serve_close(server) {
+        case Ok(_): {
+        }
+        case Error(reason): {
+            print("synap-gateway: close failed: " + reason);
+        }
+    }
+}
