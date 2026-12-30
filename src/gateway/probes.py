@@ -3,9 +3,39 @@
 from __future__ import annotations
 
 import json
-from typing import Any
+import os
+import subprocess
+from pathlib import Path
+from typing import Any, Final
 
 from inference import config as inference_config
+
+_PROBES_BINARY: Final[Path] = (
+    Path(__file__).resolve().parents[2] / "target" / "synap-probes"
+)
+
+
+def _run_probes_binary(args: list[str], timeout: float) -> Any | None:
+    """Run the pure-Helios probe binary, or return None when unavailable."""
+    try:
+        if not _PROBES_BINARY.is_file() or not os.access(_PROBES_BINARY, os.X_OK):
+            return None
+        completed = subprocess.run(
+            [str(_PROBES_BINARY), *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+            env={**os.environ, "HELIOS_HTTP_ALLOW_LIVE": "1"},
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if completed.returncode != 0:
+        return None
+    try:
+        return json.loads(completed.stdout)
+    except json.JSONDecodeError:
+        return None
 
 
 def _build_dream_awareness_block(app_state: Any) -> str:
@@ -24,6 +54,10 @@ def _build_dream_awareness_block(app_state: Any) -> str:
     )
 def _probe_llama_health(url: str, timeout: float = 1.5) -> bool:
     """Return True when ``url`` answers ``/health`` with 200 (a real probe)."""
+    fast = _run_probes_binary(["health", url], timeout)
+    if isinstance(fast, dict) and isinstance(fast.get("ok"), bool):
+        return bool(fast["ok"])
+
     import urllib.request
 
     try:
@@ -38,6 +72,17 @@ def _probe_llama_health(url: str, timeout: float = 1.5) -> bool:
 
 def _probe_llama_slots(url: str, timeout: float = 1.5) -> list[dict[str, Any]]:
     """Return the slot descriptors reported by ``url`` (empty when unreachable)."""
+    fast = _run_probes_binary(["slots", url], timeout)
+    if isinstance(fast, list) and all(isinstance(slot, dict) for slot in fast):
+        return [
+            {
+                "id": slot.get("id"),
+                "is_processing": bool(slot.get("is_processing", False)),
+                "n_ctx": slot.get("n_ctx"),
+            }
+            for slot in fast
+        ]
+
     import urllib.request
 
     try:
@@ -69,6 +114,12 @@ def _probe_llama_model(url: str, timeout: float = 1.5) -> str | None:
     A probed value is a measurement. Callers fall back to configuration and
     must say so instead of presenting the fallback as measured.
     """
+    fast = _run_probes_binary(["model", url], timeout)
+    if isinstance(fast, dict) and "model" in fast:
+        value = fast["model"]
+        if value is None or isinstance(value, str):
+            return value
+
     import urllib.request
 
     try:
