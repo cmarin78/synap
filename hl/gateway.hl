@@ -5,6 +5,7 @@
 //                 [--upstream http://127.0.0.1:8000]
 //                 [--gpu-url http://127.0.0.1:8081]
 //                 [--cpu-url http://127.0.0.1:8082]
+//                 [--static-dir src/gateway/static]
 //
 // Hot routes served in-process (zero subprocess spawn per probe):
 //   GET /health              -> gateway liveness
@@ -12,6 +13,9 @@
 //   GET /v1/models           -> served model list from the GPU master
 //   POST /v1/chat/completions -> direct to --gpu-url (bypasses Python FastAPI)
 //   POST /v1/completions      -> direct to --gpu-url (bypasses Python FastAPI)
+//   GET /                    -> static index.html (fail-closed path guard)
+//   GET /voice               -> static voice.html (fail-closed path guard)
+//   GET /static/<relpath>    -> static asset under --static-dir
 // Anything else is transparently reverse-proxied to --upstream (502 JSON
 // fail-closed when the upstream is unreachable). GET /api/tools stays on that
 // path because Python owns the live MCP tool registry.
@@ -27,12 +31,20 @@ struct Config {
     gpu_label: Text,
     cpu_label: Text,
     search_json: Text,
+    static_dir: Text,
 }
 
 struct Reply {
     status: Integer,
     headers: List<Text>,
     body: Text,
+    body_bytes: List<Integer>,
+    is_binary: Boolean,
+}
+
+fn empty_bytes() -> List<Integer> {
+    let out: List<Integer> = [];
+    return out;
 }
 
 fn json_reply(status: Integer, body: Text) -> Reply {
@@ -40,6 +52,8 @@ fn json_reply(status: Integer, body: Text) -> Reply {
         status: status,
         headers: ["Content-Type: application/json"],
         body: body,
+        body_bytes: empty_bytes(),
+        is_binary: false,
     };
 }
 
@@ -452,6 +466,7 @@ fn parse_config(argv: List<Text>) -> Config with sys {
     let upstream = "http://127.0.0.1:8000";
     let gpu_url = env_or("SYNAP_GPU_MASTER_URL", "http://127.0.0.1:8081");
     let cpu_url = env_or("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082");
+    let static_dir = "src/gateway/static";
     let count = std::list::len(argv);
     let i = 0;
     while i < count {
@@ -478,8 +493,11 @@ fn parse_config(argv: List<Text>) -> Config with sys {
         } else if flag == "--cpu-url" && i + 1 < count {
             cpu_url = strip_trailing_slashes(std::list::get(argv, i + 1));
             i = i + 1;
+        } else if flag == "--static-dir" && i + 1 < count {
+            static_dir = strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
         } else if flag == "--help" || flag == "-h" {
-            print("usage: synap-gateway [--host HOST] [--port PORT] [--upstream URL] [--gpu-url URL] [--cpu-url URL]");
+            print("usage: synap-gateway [--host HOST] [--port PORT] [--upstream URL] [--gpu-url URL] [--cpu-url URL] [--static-dir PATH]");
             i = count;
         } else if flag != "" {
             print("synap-gateway: unknown argument: " + flag);
@@ -502,6 +520,7 @@ fn parse_config(argv: List<Text>) -> Config with sys {
         gpu_label: gpu_label,
         cpu_label: cpu_label,
         search_json: search_json,
+        static_dir: static_dir,
     };
 }
 
@@ -703,6 +722,8 @@ fn proxy_to(base: Text, req: Text, unreachable: Text) -> Reply with net {
                 status: status,
                 headers: response_headers(answer),
                 body: map_text(answer, "body"),
+                body_bytes: empty_bytes(),
+                is_binary: false,
             };
         }
         case Error(reason): {
@@ -714,6 +735,216 @@ fn proxy_to(base: Text, req: Text, unreachable: Text) -> Reply with net {
 
 fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
     return proxy_to(cfg.upstream, req, "upstream unreachable");
+}
+
+// -- Static UI serving -----------------------------------------------------
+
+fn static_error_reply(status: Integer, message: Text) -> Reply {
+    return json_reply(status, "{\"error\":" + json_quote(message) + "}");
+}
+
+fn is_symlink_error(reason: Text) -> Boolean {
+    if std::text::contains(reason, "symbolic links") {
+        return true;
+    }
+    if std::text::contains(reason, "Too many levels") {
+        return true;
+    }
+    return false;
+}
+
+// Walk every prefix under the static root with O_NOFOLLOW semantics:
+// from_mmap refuses symlinks anywhere in the prefix, so a symlink inside the
+// root can never escape to a file outside it. Intermediate prefixes must be
+// real directories (from_mmap answers "not a regular file"); the final file
+// may be an empty regular file. Any other failure fails closed.
+fn path_within_root(root: Text, parts: List<Text>) -> Boolean with fs {
+    let acc = root;
+    let total = std::list::len(parts);
+    let i = 0;
+    while i < total {
+        acc = acc + "/" + std::list::get(parts, i);
+        let last = i + 1 == total;
+        match std::bytes::from_mmap(acc) {
+            case Ok(handle): {
+                std::bytes::free(handle);
+                if !last {
+                    return false;
+                }
+            }
+            case Error(reason): {
+                if is_symlink_error(reason) {
+                    return false;
+                }
+                if last {
+                    if !std::text::contains(reason, "is empty") {
+                        return false;
+                    }
+                } else {
+                    if !std::text::contains(reason, "not a regular file") {
+                        return false;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn static_relpath(path: Text) -> Result<Text, Text> {
+    if !std::text::starts_with(path, "/static/") {
+        return Error("not found");
+    }
+    let rel = std::text::slice(path, 8, std::text::length(path));
+    if rel == "" {
+        return Error("not found");
+    }
+    if std::text::starts_with(rel, "/") || std::text::contains(rel, "\\") {
+        return Error("forbidden");
+    }
+    // Fail closed on any percent-encoding (blocks %2e%2e, %2f and %00).
+    if std::text::contains(rel, "%") {
+        return Error("forbidden");
+    }
+    let parts = std::text::split(rel, "/");
+    let i = 0;
+    let count = std::list::len(parts);
+    while i < count {
+        let segment = std::list::get(parts, i);
+        if segment == "" || segment == "." || segment == ".." {
+            return Error("forbidden");
+        }
+        i = i + 1;
+    }
+    return Ok(rel);
+}
+
+fn file_extension(rel: Text) -> Text {
+    let segments = std::text::split(rel, "/");
+    let count = std::list::len(segments);
+    let name = "";
+    if count > 0 {
+        name = std::list::get(segments, count - 1);
+    }
+    let pieces = std::text::split(name, ".");
+    let n = std::list::len(pieces);
+    let out = "";
+    if n > 1 {
+        out = std::text::to_lower(std::list::get(pieces, n - 1));
+    }
+    return out;
+}
+
+fn is_text_asset(rel: Text) -> Boolean {
+    let ext = file_extension(rel);
+    if ext == "html" || ext == "htm" || ext == "css" || ext == "js" || ext == "mjs" {
+        return true;
+    }
+    if ext == "json" || ext == "svg" {
+        return true;
+    }
+    return false;
+}
+
+fn content_type_for(rel: Text) -> Text {
+    let ext = file_extension(rel);
+    if ext == "html" || ext == "htm" {
+        return "text/html; charset=utf-8";
+    }
+    if ext == "css" {
+        return "text/css; charset=utf-8";
+    }
+    if ext == "js" || ext == "mjs" {
+        return "text/javascript; charset=utf-8";
+    }
+    if ext == "json" {
+        return "application/json; charset=utf-8";
+    }
+    if ext == "svg" {
+        return "image/svg+xml";
+    }
+    if ext == "png" {
+        return "image/png";
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        return "image/jpeg";
+    }
+    if ext == "ico" {
+        return "image/x-icon";
+    }
+    if ext == "woff2" {
+        return "font/woff2";
+    }
+    if ext == "webp" {
+        return "image/webp";
+    }
+    return "application/octet-stream";
+}
+
+fn serve_static_file(root: Text, rel: Text, cache_control: Text) -> Reply with fs {
+    let parts = std::text::split(rel, "/");
+    if !path_within_root(root, parts) {
+        return static_error_reply(404, "not found");
+    }
+    let full = root + "/" + rel;
+    let headers = [
+        "Content-Type: " + content_type_for(rel),
+        "Cache-Control: " + cache_control,
+    ];
+    if is_text_asset(rel) {
+        match std::filesystem::read_text(full) {
+            case Ok(text): {
+                return record Reply {
+                    status: 200,
+                    headers: headers,
+                    body: text,
+                    body_bytes: empty_bytes(),
+                    is_binary: false,
+                };
+            }
+            case Error(_): {
+                return static_error_reply(404, "not found");
+            }
+        }
+    }
+    match std::filesystem::read_bytes(full) {
+        case Ok(bytes): {
+            return record Reply {
+                status: 200,
+                headers: headers,
+                body: "",
+                body_bytes: bytes,
+                is_binary: true,
+            };
+        }
+        case Error(_): {
+            return static_error_reply(404, "not found");
+        }
+    }
+}
+
+fn static_route(cfg: Config, path: Text) -> Reply with fs {
+    if path == "/" {
+        return serve_static_file(cfg.static_dir, "index.html", "no-cache");
+    }
+    if path == "/voice" {
+        return serve_static_file(cfg.static_dir, "voice.html", "no-cache");
+    }
+    if path == "/static" {
+        return static_error_reply(404, "not found");
+    }
+    match static_relpath(path) {
+        case Ok(rel): {
+            return serve_static_file(cfg.static_dir, rel, "public, max-age=3600");
+        }
+        case Error(reason): {
+            if reason == "forbidden" {
+                return static_error_reply(403, "forbidden");
+            }
+            return static_error_reply(404, "not found");
+        }
+    }
 }
 
 fn models_reply(cfg: Config, req: Text) -> Reply with net {
@@ -735,7 +966,7 @@ fn models_reply(cfg: Config, req: Text) -> Reply with net {
     return out;
 }
 
-fn route(cfg: Config, req: Text) -> Reply with net {
+fn route(cfg: Config, req: Text) -> Reply with net, fs {
     let method = map_text(req, "method");
     let path = map_text(req, "path");
     let out = json_reply(502, bad_gateway_body("upstream unreachable"));
@@ -745,6 +976,8 @@ fn route(cfg: Config, req: Text) -> Reply with net {
         out = json_reply(200, cluster_status_body(cfg));
     } else if method == "GET" && path == "/v1/models" {
         out = models_reply(cfg, req);
+    } else if method == "GET" && (path == "/" || path == "/voice" || path == "/static" || std::text::starts_with(path, "/static/")) {
+        out = static_route(cfg, path);
     } else if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
         out = proxy_to(cfg.gpu_url, req, "gpu unreachable");
     } else if method == "GET" && path == "/api/tools" {
@@ -776,16 +1009,26 @@ fn respond(server: Text, req: Text, reply: Reply) with net {
         return;
     }
     let headers = reply_headers(reply);
-    match std::http::respond_async(server, id, reply.status, headers, reply.body) {
-        case Ok(_): {
+    if reply.is_binary {
+        match std::http::respond_async_bytes(server, id, reply.status, headers, reply.body_bytes) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                print("synap-gateway: respond failed: " + reason);
+            }
         }
-        case Error(reason): {
-            print("synap-gateway: respond failed: " + reason);
+    } else {
+        match std::http::respond_async(server, id, reply.status, headers, reply.body) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                print("synap-gateway: respond failed: " + reason);
+            }
         }
     }
 }
 
-fn main() with net, sys {
+fn main() with net, sys, fs {
     let argv = std::env::args();
     let cfg = std::runtime::promote(parse_config(argv));
     let server = match std::http::serve_init(cfg.host, cfg.port) {
