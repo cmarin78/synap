@@ -10,8 +10,11 @@
 //   GET /health              -> gateway liveness
 //   GET /api/cluster/status  -> live GPU/CPU probe, same JSON shape as FastAPI
 //   GET /v1/models           -> served model list from the GPU master
+//   POST /v1/chat/completions -> direct to --gpu-url (bypasses Python FastAPI)
+//   POST /v1/completions      -> direct to --gpu-url (bypasses Python FastAPI)
 // Anything else is transparently reverse-proxied to --upstream (502 JSON
-// fail-closed when the upstream is unreachable).
+// fail-closed when the upstream is unreachable). GET /api/tools stays on that
+// path because Python owns the live MCP tool registry.
 
 struct Config {
     host: Text,
@@ -28,8 +31,16 @@ struct Config {
 
 struct Reply {
     status: Integer,
-    content_type: Text,
+    headers: List<Text>,
     body: Text,
+}
+
+fn json_reply(status: Integer, body: Text) -> Reply {
+    return record Reply {
+        status: status,
+        headers: ["Content-Type: application/json"],
+        body: body,
+    };
 }
 
 fn strip_trailing_slashes(url: Text) -> Text {
@@ -581,11 +592,76 @@ fn forward_header(name: Text) -> Boolean {
     return true;
 }
 
+fn forward_response_header(name: Text) -> Boolean {
+    if name == "content-length" || name == "connection" || name == "transfer-encoding" {
+        return false;
+    }
+    if name == "keep-alive" || name == "upgrade" || name == "te" || name == "trailer" {
+        return false;
+    }
+    if name == "proxy-authenticate" || name == "proxy-authorization" || name == "proxy-connection" {
+        return false;
+    }
+    return true;
+}
+
+fn safe_header_line(line: Text) -> Boolean {
+    if std::text::contains(line, "\r") || std::text::contains(line, "\n") {
+        return false;
+    }
+    return true;
+}
+
+fn header_title(name: Text) -> Text {
+    let parts = std::text::split(name, "-");
+    let out = "";
+    let i = 0;
+    let count = std::list::len(parts);
+    while i < count {
+        let part = std::text::to_lower(std::list::get(parts, i));
+        let len = std::text::length(part);
+        let first = "";
+        if len > 0 {
+            first = std::text::to_upper(std::text::slice(part, 0, 1));
+        }
+        let rest = "";
+        if len > 1 {
+            rest = std::text::slice(part, 1, len);
+        }
+        if i > 0 {
+            out = out + "-";
+        }
+        out = out + first + rest;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn response_headers(answer: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let keys = std::map::keys(answer);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if name != "" && forward_response_header(name) {
+                let line = header_title(name) + ": " + map_text(answer, key);
+                if safe_header_line(line) {
+                    std::list::push(out, line);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
 fn bad_gateway_body(reason: Text) -> Text {
     return "{\"error\":\"bad gateway\",\"detail\":" + json_quote(reason) + "}";
 }
 
-fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
+fn proxy_to(base: Text, req: Text, unreachable: Text) -> Reply with net {
     let method = map_text(req, "method");
     if method == "" {
         method = "GET";
@@ -615,12 +691,8 @@ fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
         }
         i = i + 1;
     }
-    let url = cfg.upstream + target;
-    let out = record Reply {
-        status: 502,
-        content_type: "application/json",
-        body: bad_gateway_body("upstream unreachable"),
-    };
+    let url = base + target;
+    let out = json_reply(502, bad_gateway_body(unreachable));
     match std::http::request(method, url, body, headers) {
         case Ok(answer): {
             let status = match std::text::parse_int(map_text(answer, "status")) {
@@ -629,36 +701,28 @@ fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
             };
             out = record Reply {
                 status: status,
-                content_type: map_text(answer, "header:content-type"),
+                headers: response_headers(answer),
                 body: map_text(answer, "body"),
             };
         }
         case Error(reason): {
-            out = record Reply {
-                status: 502,
-                content_type: "application/json",
-                body: bad_gateway_body(reason),
-            };
+            out = json_reply(502, bad_gateway_body(reason));
         }
     }
     return out;
 }
 
+fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
+    return proxy_to(cfg.upstream, req, "upstream unreachable");
+}
+
 fn models_reply(cfg: Config, req: Text) -> Reply with net {
-    let out = record Reply {
-        status: 502,
-        content_type: "application/json",
-        body: bad_gateway_body("upstream unreachable"),
-    };
+    let out = json_reply(502, bad_gateway_body("upstream unreachable"));
     let served = false;
     match fetch_body(cfg.gpu_url + "/v1/models") {
         case Ok(body): {
             if std::json::is_valid(body) {
-                out = record Reply {
-                    status: 200,
-                    content_type: "application/json",
-                    body: body,
-                };
+                out = json_reply(200, body);
                 served = true;
             }
         }
@@ -674,46 +738,36 @@ fn models_reply(cfg: Config, req: Text) -> Reply with net {
 fn route(cfg: Config, req: Text) -> Reply with net {
     let method = map_text(req, "method");
     let path = map_text(req, "path");
-    let out = record Reply {
-        status: 502,
-        content_type: "application/json",
-        body: bad_gateway_body("upstream unreachable"),
-    };
+    let out = json_reply(502, bad_gateway_body("upstream unreachable"));
     if method == "GET" && path == "/health" {
-        out = record Reply {
-            status: 200,
-            content_type: "application/json",
-            body: health_body(cfg),
-        };
+        out = json_reply(200, health_body(cfg));
     } else if method == "GET" && path == "/api/cluster/status" {
-        out = record Reply {
-            status: 200,
-            content_type: "application/json",
-            body: cluster_status_body(cfg),
-        };
+        out = json_reply(200, cluster_status_body(cfg));
     } else if method == "GET" && path == "/v1/models" {
         out = models_reply(cfg, req);
+    } else if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
+        out = proxy_to(cfg.gpu_url, req, "gpu unreachable");
+    } else if method == "GET" && path == "/api/tools" {
+        // Python owns the live MCP tool registry: never fabricate a list here.
+        out = proxy_reply(cfg, req);
     } else {
         out = proxy_reply(cfg, req);
     }
     return out;
 }
 
-fn safe_header_value(value: Text) -> Boolean {
-    if std::text::contains(value, "\r") || std::text::contains(value, "\n") {
-        return false;
-    }
-    return true;
-}
-
 fn reply_headers(reply: Reply) -> List<Text> {
-    if reply.content_type == "" {
-        return [];
+    let out: List<Text> = [];
+    let i = 0;
+    let count = std::list::len(reply.headers);
+    while i < count {
+        let line = std::list::get(reply.headers, i);
+        if safe_header_line(line) {
+            std::list::push(out, line);
+        }
+        i = i + 1;
     }
-    if !safe_header_value(reply.content_type) {
-        return [];
-    }
-    return ["Content-Type: " + std::text::trim(reply.content_type)];
+    return out;
 }
 
 fn respond(server: Text, req: Text, reply: Reply) with net {
@@ -741,23 +795,58 @@ fn main() with net, sys {
             return;
         }
     };
+    match std::process::trap_signal(2) {
+        case Ok(_): {
+        }
+        case Error(_): {
+        }
+    }
+    match std::process::trap_signal(15) {
+        case Ok(_): {
+        }
+        case Error(_): {
+        }
+    }
     print("synap-gateway listening on http://" + cfg.host + ":" + std::text::join_ints([cfg.port], ""));
     let running = true;
     while running {
-        match std::http::serve_step(server, 100) {
-            case Ok(requests): {
-                let i = 0;
-                let count = std::list::len(requests);
-                while i < count {
-                    let req = std::list::get(requests, i);
-                    let reply = route(cfg, req);
-                    respond(server, req, reply);
-                    i = i + 1;
+        let stop = false;
+        match std::process::check_signal(2) {
+            case Ok(flag): {
+                if flag {
+                    stop = true;
                 }
             }
-            case Error(reason): {
-                print("synap-gateway: step failed: " + reason);
-                running = false;
+            case Error(_): {
+            }
+        }
+        match std::process::check_signal(15) {
+            case Ok(flag): {
+                if flag {
+                    stop = true;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        if stop {
+            running = false;
+        } else {
+            match std::http::serve_step(server, 100) {
+                case Ok(requests): {
+                    let i = 0;
+                    let count = std::list::len(requests);
+                    while i < count {
+                        let req = std::list::get(requests, i);
+                        let reply = route(cfg, req);
+                        respond(server, req, reply);
+                        i = i + 1;
+                    }
+                }
+                case Error(reason): {
+                    print("synap-gateway: step failed: " + reason);
+                    running = false;
+                }
             }
         }
         std::runtime::arena_tick();
