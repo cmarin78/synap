@@ -13,6 +13,7 @@
 //   GET /v1/models           -> served model list from the GPU master
 //   POST /v1/chat/completions -> direct to --gpu-url (bypasses Python FastAPI)
 //   POST /v1/completions      -> direct to --gpu-url (bypasses Python FastAPI)
+//                                ("stream": true streams SSE chunks live)
 //   GET /                    -> static index.html (fail-closed path guard)
 //   GET /voice               -> static voice.html (fail-closed path guard)
 //   GET /static/<relpath>    -> static asset under --static-dir
@@ -736,6 +737,130 @@ fn proxy_to(base: Text, req: Text, unreachable: Text) -> Reply with net {
 fn proxy_reply(cfg: Config, req: Text) -> Reply with net {
     return proxy_to(cfg.upstream, req, "upstream unreachable");
 }
+// -- Streaming inference passthrough ---------------------------------------
+
+fn is_inference_route(method: Text, path: Text) -> Boolean {
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
+        return true;
+    }
+    return false;
+}
+
+fn body_wants_stream(body: Text) -> Boolean {
+    match std::json::get_bool(body, "stream") {
+        case Ok(flag): return flag;
+        case Error(_): return false;
+    }
+}
+
+fn stream_upstream_headers(req: Text) -> Text {
+    let out = "{";
+    let emitted = 0;
+    let keys = std::map::keys(req);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if name != "" && forward_header(name) {
+                if emitted > 0 {
+                    out = out + ",";
+                }
+                out = out + json_quote(name) + ":" + json_quote(map_text(req, key));
+                emitted = emitted + 1;
+            }
+        }
+        i = i + 1;
+    }
+    out = out + "}";
+    return out;
+}
+
+fn sse_response_headers() -> List<Text> {
+    let headers: List<Text> = [
+        "Content-Type: text/event-stream; charset=utf-8",
+        "Cache-Control: no-cache",
+        "X-Accel-Buffering: no",
+    ];
+    return headers;
+}
+
+fn stream_inference(cfg: Config, server: Text, req: Text, path: Text) with net {
+    let id = map_text(req, "id");
+    if id == "" {
+        return;
+    }
+    let url = cfg.gpu_url + path;
+    let headers = stream_upstream_headers(req);
+    match std::http::request_stream_open("POST", url, map_text(req, "body"), headers) {
+        case Ok(upstream): {
+            let client = "";
+            let begun = true;
+            match std::http::respond_stream_begin(server, id, 200, sse_response_headers()) {
+                case Ok(handle): {
+                    client = handle;
+                }
+                case Error(reason): {
+                    print("synap-gateway: stream begin failed: " + reason);
+                    begun = false;
+                }
+            }
+            if !begun {
+                match std::http::request_stream_close(upstream) {
+                    case Ok(_): {
+                    }
+                    case Error(reason): {
+                        print("synap-gateway: upstream stream close failed: " + reason);
+                    }
+                }
+                return;
+            }
+            let client_open = true;
+            let reading = true;
+            while reading && client_open {
+                match std::http::request_stream_read(upstream, 4096) {
+                    case Ok(chunk): {
+                        if chunk == "" {
+                            reading = false;
+                        } else {
+                            match std::http::respond_stream_chunk(client, chunk) {
+                                case Ok(_): {
+                                }
+                                case Error(reason): {
+                                    print("synap-gateway: stream chunk failed: " + reason);
+                                    client_open = false;
+                                }
+                            }
+                        }
+                    }
+                    case Error(reason): {
+                        print("synap-gateway: stream read failed: " + reason);
+                        reading = false;
+                    }
+                }
+            }
+            match std::http::request_stream_close(upstream) {
+                case Ok(_): {
+                }
+                case Error(reason): {
+                    print("synap-gateway: upstream stream close failed: " + reason);
+                }
+            }
+            if client_open {
+                match std::http::respond_stream_end(client) {
+                    case Ok(_): {
+                    }
+                    case Error(reason): {
+                        print("synap-gateway: stream end failed: " + reason);
+                    }
+                }
+            }
+        }
+        case Error(reason): {
+            respond(server, req, json_reply(502, bad_gateway_body("gpu stream failed: " + reason)));
+        }
+    }
+}
 
 // -- Static UI serving -----------------------------------------------------
 
@@ -978,7 +1103,7 @@ fn route(cfg: Config, req: Text) -> Reply with net, fs {
         out = models_reply(cfg, req);
     } else if method == "GET" && (path == "/" || path == "/voice" || path == "/static" || std::text::starts_with(path, "/static/")) {
         out = static_route(cfg, path);
-    } else if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
+    } else if is_inference_route(method, path) {
         out = proxy_to(cfg.gpu_url, req, "gpu unreachable");
     } else if method == "GET" && path == "/api/tools" {
         // Python owns the live MCP tool registry: never fabricate a list here.
@@ -1025,6 +1150,17 @@ fn respond(server: Text, req: Text, reply: Reply) with net {
                 print("synap-gateway: respond failed: " + reason);
             }
         }
+    }
+}
+
+fn handle_request(cfg: Config, server: Text, req: Text) with net, fs {
+    let method = map_text(req, "method");
+    let path = map_text(req, "path");
+    if is_inference_route(method, path) && body_wants_stream(map_text(req, "body")) {
+        stream_inference(cfg, server, req, path);
+    } else {
+        let reply = route(cfg, req);
+        respond(server, req, reply);
     }
 }
 
@@ -1081,8 +1217,7 @@ fn main() with net, sys, fs {
                     let count = std::list::len(requests);
                     while i < count {
                         let req = std::list::get(requests, i);
-                        let reply = route(cfg, req);
-                        respond(server, req, reply);
+                        handle_request(cfg, server, req);
                         i = i + 1;
                     }
                 }
