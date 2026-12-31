@@ -1,0 +1,293 @@
+// reranker.hl — deterministic lexical reranker fallback and ONNX probe.
+//
+// Mirrors src/retrieval/reranker.py: the lexical backend is the same hybrid
+// BM25 + 3-gram Jaccard + coverage score once the tokenizer and light stemmer
+// of text.hl are applied. The ONNX cross-encoder path is probed through
+// std::onnx (readability and graph compatibility) but never faked: Helios
+// v4.21+ exposes no tokenizer or tensor-input bridge for the pair encoder, so
+// scoring always stays on the lexical backend.
+
+import "./text.hl";
+import "./lexical.hl";
+
+struct RerankCandidate {
+    index: Integer,
+    score: Real,
+    text: Text,
+}
+
+struct RerankDocument {
+    id: Text,
+    title: Text,
+    snippet: Text,
+    content: Text,
+    text: Text,
+    summary: Text,
+    name: Text,
+}
+
+struct OnnxRerankerStatus {
+    available: Boolean,
+    backend: Text,
+    model_path: Text,
+    detail: Text,
+}
+
+fn model_env_var() -> Text {
+    return "SYNAP_RERANKER_MODEL";
+}
+
+fn default_model_candidates() -> List<Text> {
+    return [
+        "./models/reranker/model_quantized.onnx",
+        "./models/reranker/model.onnx",
+        "./models/bge-reranker-base/onnx/model_quantized.onnx",
+        "./models/bge-reranker-base/onnx/model.onnx",
+        "./models/ms-marco-MiniLM-L-6-v2/onnx/model_quantized.onnx",
+        "./models/ms-marco-MiniLM-L-6-v2/onnx/model.onnx",
+        "~/.cache/synap/reranker/model_quantized.onnx",
+        "~/.cache/synap/reranker/model.onnx",
+    ];
+}
+
+fn default_tokenizer_candidates() -> List<Text> {
+    return [
+        "./models/reranker/tokenizer.json",
+        "./models/bge-reranker-base/tokenizer.json",
+        "./models/ms-marco-MiniLM-L-6-v2/tokenizer.json",
+        "~/.cache/synap/reranker/tokenizer.json",
+    ];
+}
+
+fn default_hf_reranker_repo() -> Text {
+    return "Xenova/ms-marco-MiniLM-L-6-v2";
+}
+
+fn default_max_length() -> Integer {
+    return 256;
+}
+
+fn default_num_threads() -> Integer {
+    return 4;
+}
+
+fn lexical_score(query: Text, documents: List<Text>) -> List<Real> {
+    return lexical::lexical_score(query, documents);
+}
+
+fn score_documents(query: Text, documents: List<Text>) -> List<Real> {
+    return lexical_score(query, documents);
+}
+
+fn document_text(document: RerankDocument) -> Text {
+    let fields = [
+        document.title,
+        document.snippet,
+        document.content,
+        document.text,
+        document.summary,
+        document.name,
+    ];
+    let parts: List<Text> = [];
+    for field in fields {
+        let trimmed = std::text::trim(field);
+        if trimmed != "" {
+            std::list::push(parts, trimmed);
+        }
+    }
+    let out = document.id;
+    if std::list::len(parts) > 0 {
+        out = std::text::join(parts, " \n");
+    }
+    return out;
+}
+
+// Mirrors CognitiveReranker.rerank_indices: descending score, ties by index;
+// top_k <= 0 returns the full ordering.
+fn rerank_indices(query: Text, documents: List<Text>, top_k: Integer) -> List<Integer> {
+    let hits = lexical::rank_scores(lexical_score(query, documents), top_k);
+    let out: List<Integer> = [];
+    for hit in hits {
+        std::list::push(out, hit.index);
+    }
+    return out;
+}
+
+fn rerank_texts(query: Text, documents: List<Text>, top_k: Integer) -> List<Text> {
+    let indices = rerank_indices(query, documents, top_k);
+    let out: List<Text> = [];
+    for index in indices {
+        std::list::push(out, std::list::get(documents, index));
+    }
+    return out;
+}
+
+fn rerank_scored(query: Text, documents: List<Text>, top_k: Integer) -> List<RerankCandidate> {
+    let scores = lexical_score(query, documents);
+    let indices = rerank_indices(query, documents, top_k);
+    let out: List<RerankCandidate> = [];
+    for index in indices {
+        std::list::push(out, record RerankCandidate {
+            index: index,
+            score: std::list::get(scores, index),
+            text: std::list::get(documents, index),
+        });
+    }
+    return out;
+}
+
+// -- ONNX probe ------------------------------------------------------------
+
+fn expand_home(path: Text) -> Text with sys {
+    let out = path;
+    if std::text::starts_with(path, "~/") {
+        let home = std::env::get_or("HOME", "");
+        if home != "" {
+            out = home + std::text::slice(path, 1, std::text::length(path));
+        }
+    }
+    return out;
+}
+
+// Typed probe of one ONNX graph: existence and std::onnx compatibility.
+fn onnx_reranker_probe(path: Text) -> Result<Text, Text> with fs {
+    let out: Result<Text, Text> = Error("ONNX model path must not be empty");
+    if path != "" {
+        if !std::filesystem::exists(path) {
+            out = Error("model file not found: " + path);
+        } else {
+            match std::onnx::onnx_check_compat(path) {
+                case Ok(summary): { out = Ok(summary); }
+                case Error(reason): { out = Error(reason); }
+            }
+        }
+    }
+    return out;
+}
+
+// Typed status used by callers: searches the same candidate list as
+// reranker.py (or the explicit path alone), probes the graph with std::onnx,
+// and reports the active scoring backend. Scoring remains "lexical" because
+// the pure-Helios side has no tokenizer/tensor bridge for the cross-encoder.
+fn onnx_reranker_status(explicit_model: Text) -> OnnxRerankerStatus with fs, sys {
+    let selected = "";
+    let detail = "no local cross-encoder model found; lexical reranker active";
+    if explicit_model != "" {
+        let expanded = expand_home(explicit_model);
+        if std::filesystem::exists(expanded) {
+            selected = expanded;
+        } else {
+            detail = "explicit model not found: " + expanded;
+        }
+    } else {
+        for candidate in default_model_candidates() {
+            let expanded = expand_home(candidate);
+            if selected == "" && std::filesystem::exists(expanded) {
+                selected = expanded;
+            }
+        }
+    }
+    let available = false;
+    if selected != "" {
+        match std::onnx::onnx_check_compat(selected) {
+            case Ok(summary): {
+                available = true;
+                detail = "onnx graph compatible: " + summary
+                    + "; scoring remains lexical (no tokenizer bridge in pure Helios)";
+            }
+            case Error(reason): {
+                available = false;
+                detail = "model failed onnx compatibility probe: " + reason;
+            }
+        }
+    }
+    return record OnnxRerankerStatus {
+        available: available,
+        backend: "lexical",
+        model_path: selected,
+        detail: detail,
+    };
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_rerank_indices_orders_exact_match_first() -> Boolean {
+    let query = "How does the KùzuDB graph engine store a property graph?";
+    let exact = "KùzuDB stores a property graph in a columnar format: nodes and rel tables with an embedded vector index for similarity search.";
+    let generic = "This is a general article about software, databases and the internet that does not explain anything in particular.";
+    let partial = "The property graph model of KùzuDB keeps node and relationship tables in a single embedded database file.";
+    let indices = rerank_indices(query, [generic, exact, partial], 3);
+    let topped = rerank_indices(query, [generic, exact, partial], 1);
+    return std::list::len(indices) == 3
+        && std::list::get(indices, 0) == 1
+        && std::list::len(topped) == 1
+        && std::list::get(topped, 0) == 1;
+}
+
+fn test_rerank_texts_returns_ordered_documents() -> Boolean {
+    let exact = "KùzuDB stores a property graph in a columnar format.";
+    let generic = "A recipe for sourdough bread with a long explanation.";
+    let ranked = rerank_texts("property graph KùzuDB", [generic, exact], 1);
+    let empty: List<Text> = [];
+    let none = rerank_texts("property graph", empty, 3);
+    return std::list::len(ranked) == 1
+        && std::list::get(ranked, 0) == exact
+        && std::list::len(none) == 0;
+}
+
+fn test_rerank_scored_is_deterministic_with_ties() -> Boolean {
+    let docs = ["alpha beta", "alpha beta"];
+    let ranked = rerank_scored("alpha", docs, 0);
+    let zero = std::list::get(ranked, 0);
+    let one = std::list::get(ranked, 1);
+    return std::list::len(ranked) == 2
+        && zero.index == 0
+        && one.index == 1
+        && zero.score == one.score
+        && zero.text == docs[0];
+}
+
+fn test_document_text_collects_fields_in_order() -> Boolean {
+    let with_fields = record RerankDocument {
+        id: "doc-1",
+        title: "  Title  ",
+        snippet: "Snippet",
+        content: "",
+        text: "Body",
+        summary: "Summary",
+        name: "Name",
+    };
+    let only_id = record RerankDocument {
+        id: "fallback-id",
+        title: "   ",
+        snippet: "",
+        content: "",
+        text: "",
+        summary: "",
+        name: "",
+    };
+    return document_text(with_fields) == "Title \nSnippet \nBody \nSummary \nName"
+        && document_text(only_id) == "fallback-id";
+}
+
+fn test_onnx_reranker_status_reports_missing_explicit_model() -> Boolean with fs, sys {
+    let status = onnx_reranker_status("/nonexistent/synap/model.onnx");
+    return !status.available
+        && status.backend == "lexical"
+        && status.model_path == ""
+        && std::text::contains(status.detail, "not found");
+}
+
+fn test_onnx_reranker_probe_rejects_missing_model() -> Boolean with fs {
+    let ok = false;
+    match onnx_reranker_probe("/nonexistent/synap/model.onnx") {
+        case Ok(_): { ok = false; }
+        case Error(reason): { ok = std::text::contains(reason, "not found"); }
+    }
+    let empty_ok = false;
+    match onnx_reranker_probe("") {
+        case Ok(_): { empty_ok = false; }
+        case Error(reason): { empty_ok = std::text::contains(reason, "not be empty"); }
+    }
+    return ok && empty_ok;
+}

@@ -1,0 +1,308 @@
+// text.hl — normalization, tokenization and stopword-aware lexical helpers.
+//
+// Mirrors the contracts of src/retrieval/text.py (TOKEN_PATTERN, STOPWORDS)
+// and the tokenizer/light stemmer of src/retrieval/reranker.py. Helios has no
+// Unicode normalization API, so fold_accents() maps the common Latin
+// diacritics explicitly before the ASCII tokenizer runs.
+
+fn fold_accents(text: Text) -> Text {
+    let out = text;
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "à", "a");
+    out = std::text::replace(out, "â", "a");
+    out = std::text::replace(out, "ä", "a");
+    out = std::text::replace(out, "ã", "a");
+    out = std::text::replace(out, "å", "a");
+    out = std::text::replace(out, "Á", "a");
+    out = std::text::replace(out, "À", "a");
+    out = std::text::replace(out, "Â", "a");
+    out = std::text::replace(out, "Ä", "a");
+    out = std::text::replace(out, "Ã", "a");
+    out = std::text::replace(out, "Å", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "è", "e");
+    out = std::text::replace(out, "ê", "e");
+    out = std::text::replace(out, "ë", "e");
+    out = std::text::replace(out, "É", "e");
+    out = std::text::replace(out, "È", "e");
+    out = std::text::replace(out, "Ê", "e");
+    out = std::text::replace(out, "Ë", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ì", "i");
+    out = std::text::replace(out, "î", "i");
+    out = std::text::replace(out, "ï", "i");
+    out = std::text::replace(out, "Í", "i");
+    out = std::text::replace(out, "Ì", "i");
+    out = std::text::replace(out, "Î", "i");
+    out = std::text::replace(out, "Ï", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ò", "o");
+    out = std::text::replace(out, "ô", "o");
+    out = std::text::replace(out, "ö", "o");
+    out = std::text::replace(out, "õ", "o");
+    out = std::text::replace(out, "ø", "o");
+    out = std::text::replace(out, "Ó", "o");
+    out = std::text::replace(out, "Ò", "o");
+    out = std::text::replace(out, "Ô", "o");
+    out = std::text::replace(out, "Ö", "o");
+    out = std::text::replace(out, "Õ", "o");
+    out = std::text::replace(out, "Ø", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ù", "u");
+    out = std::text::replace(out, "û", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "Ú", "u");
+    out = std::text::replace(out, "Ù", "u");
+    out = std::text::replace(out, "Û", "u");
+    out = std::text::replace(out, "Ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    out = std::text::replace(out, "Ñ", "n");
+    out = std::text::replace(out, "ç", "c");
+    out = std::text::replace(out, "Ç", "c");
+    out = std::text::replace(out, "ý", "y");
+    out = std::text::replace(out, "ÿ", "y");
+    out = std::text::replace(out, "Ý", "y");
+    out = std::text::replace(out, "Ÿ", "y");
+    return out;
+}
+
+fn normalize_text(text: Text) -> Text {
+    return std::text::to_lower(fold_accents(text));
+}
+
+fn stopword_list() -> List<Text> {
+    return [
+        "a", "an", "the", "in", "on", "at", "by", "for", "with", "about",
+        "against", "between", "into", "through", "during", "before", "after",
+        "above", "below", "to", "from", "up", "down", "of", "off", "over",
+        "under", "again", "further", "then", "once", "here", "there", "when",
+        "where", "why", "how", "all", "any", "both", "each", "few", "more",
+        "most", "other", "some", "such", "no", "nor", "not", "only", "own",
+        "same", "so", "than", "too", "very", "s", "t", "can", "will", "just",
+        "don", "should", "now", "de", "la", "el", "en", "un", "una", "unos",
+        "unas", "con", "por", "para", "como", "que", "los", "las", "y", "o",
+        "pero", "si", "su", "sus", "al", "del", "lo", "me", "te", "se", "nos",
+        "mi", "tu", "es", "son", "fue", "era", "das", "dame", "quiero",
+    ];
+}
+
+fn reranker_stopword_list() -> List<Text> {
+    return [
+        "a", "an", "and", "are", "as", "at", "be", "by", "can", "did", "do",
+        "does", "for", "from", "how", "in", "is", "it", "of", "on", "or",
+        "that", "the", "this", "to", "was", "what", "when", "where", "which",
+        "who", "why", "will", "with",
+        "de", "la", "el", "en", "un", "una", "unos", "unas", "con", "por",
+        "para", "como", "que", "los", "las", "y", "o", "pero", "si", "su",
+        "sus", "al", "del", "lo", "me", "te", "se", "nos", "mi", "tu",
+        "es", "son", "fue", "era", "muy", "ya", "mas",
+    ];
+}
+
+fn list_to_set(words: List<Text>) -> Text {
+    let map = std::map::new();
+    for word in words {
+        map = std::map::insert_text(map, word, "1");
+    }
+    return map;
+}
+
+fn stopword_map() -> Text {
+    return list_to_set(stopword_list());
+}
+
+fn reranker_stopword_map() -> Text {
+    return list_to_set(reranker_stopword_list());
+}
+
+fn list_contains(items: List<Text>, target: Text) -> Boolean {
+    let found = false;
+    for item in items {
+        if item == target {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn dedupe(items: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    for item in items {
+        if !list_contains(out, item) {
+            std::list::push(out, item);
+        }
+    }
+    return out;
+}
+
+// TOKEN_PATTERN of text.py: [A-Za-z0-9_]+ over the accent-folded lowercase text.
+fn tokenize(text: Text) -> List<Text> {
+    let normalized = normalize_text(text);
+    let separated = std::regex::replace("[^A-Za-z0-9_]+", normalized, " ");
+    let parts = std::text::split(separated, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        if part != "" {
+            std::list::push(out, part);
+        }
+    }
+    return out;
+}
+
+// Light stemmer of reranker.py (_stem): strip ies/ing/ed/plural s.
+fn stem(token: Text) -> Text {
+    let out = token;
+    let n = std::text::length(token);
+    if n > 5 && std::text::ends_with(token, "ies") {
+        out = std::text::slice(token, 0, n - 3) + "y";
+    } else if n > 4 && std::text::ends_with(token, "ing") {
+        out = std::text::slice(token, 0, n - 3);
+    } else if n > 4 && std::text::ends_with(token, "ed") {
+        out = std::text::slice(token, 0, n - 2);
+    } else if n > 3 && std::text::ends_with(token, "s") && !std::text::ends_with(token, "ss") {
+        out = std::text::slice(token, 0, n - 1);
+    }
+    return out;
+}
+
+// reranker.py tokenizer: [0-9a-z]+ over the accent-folded lowercase text,
+// minus stopwords, tokens of length 1, and the light stemmer applied.
+fn reranker_tokenize(text: Text) -> List<Text> {
+    let normalized = normalize_text(text);
+    let separated = std::regex::replace("[^0-9a-z]+", normalized, " ");
+    let parts = std::text::split(separated, " ");
+    let stopwords = reranker_stopword_map();
+    let out: List<Text> = [];
+    for part in parts {
+        if part != "" && std::text::length(part) > 1 && !std::map::has(stopwords, part) {
+            std::list::push(out, stem(part));
+        }
+    }
+    return out;
+}
+
+// Distinct, stopword-filtered tokens used by stack.py's lexical guard.
+// When split_underscores is true, "foo_bar" yields "foo" and "bar" (the
+// concept-label path of stack.py); false keeps the whole token (query path).
+fn lexical_tokens(text: Text, split_underscores: Boolean) -> List<Text> {
+    let raw = tokenize(text);
+    let stopwords = stopword_map();
+    let expanded: List<Text> = [];
+    for token in raw {
+        if split_underscores {
+            let pieces = std::text::split(token, "_");
+            for piece in pieces {
+                std::list::push(expanded, piece);
+            }
+        } else {
+            std::list::push(expanded, token);
+        }
+    }
+    let out: List<Text> = [];
+    for token in expanded {
+        if std::text::length(token) > 1 && !std::map::has(stopwords, token) {
+            if !list_contains(out, token) {
+                std::list::push(out, token);
+            }
+        }
+    }
+    return out;
+}
+
+// First five characters of every token with length >= 5 (stack.py q_stems/c_stems).
+fn lexical_stems(tokens: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    for token in tokens {
+        if std::text::length(token) >= 5 {
+            let prefix = std::text::slice(token, 0, 5);
+            if !list_contains(out, prefix) {
+                std::list::push(out, prefix);
+            }
+        }
+    }
+    return out;
+}
+
+fn lists_overlap(left: List<Text>, right: List<Text>) -> Boolean {
+    let overlap = false;
+    for item in left {
+        if list_contains(right, item) {
+            overlap = true;
+        }
+    }
+    return overlap;
+}
+
+// Mirrors RetrievalStack.rerank_concepts' lexical guard: accept when the
+// stopword-filtered tokens or their five-character stems overlap.
+fn lexical_guard_overlap(query: Text, label: Text) -> Boolean {
+    let query_tokens = lexical_tokens(query, false);
+    let label_tokens = lexical_tokens(label, true);
+    let overlap = lists_overlap(query_tokens, label_tokens);
+    if !overlap {
+        overlap = lists_overlap(lexical_stems(query_tokens), lexical_stems(label_tokens));
+    }
+    return overlap;
+}
+
+// Deterministic lexicographic comparison without relying on Text operators.
+fn text_less(left: Text, right: Text) -> Boolean {
+    let out = false;
+    if left != right {
+        let ordered = std::list::sort([left, right]);
+        out = std::list::get(ordered, 0) == left;
+    }
+    return out;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_fold_accents_and_lowercase() -> Boolean {
+    return fold_accents("café ñandú") == "cafe nandu"
+        && normalize_text("Café ÑANDÚ") == "cafe nandu"
+        && normalize_text("ÁÉÍÓÚÇ") == "aeiouc";
+}
+
+fn test_tokenize_keeps_underscores_and_splits_punctuation() -> Boolean {
+    let tokens = tokenize("Héllo_world, foo-bar 123!");
+    return std::text::join(tokens, "|") == "hello_world|foo|bar|123";
+}
+
+fn test_reranker_tokenize_filters_stopwords_and_stems() -> Boolean {
+    let tokens = reranker_tokenize("The Running stories, and the classes!");
+    return std::text::join(tokens, "|") == "runn|story|classe";
+}
+
+fn test_stem_rules() -> Boolean {
+    return stem("stories") == "story"
+        && stem("running") == "runn"
+        && stem("walked") == "walk"
+        && stem("cats") == "cat"
+        && stem("class") == "class"
+        && stem("relational") == "relational";
+}
+
+fn test_lexical_tokens_filter_and_dedupe() -> Boolean {
+    let tokens = lexical_tokens("The café and the world café", false);
+    return std::text::join(tokens, "|") == "cafe|and|world";
+}
+
+fn test_lexical_tokens_split_underscores() -> Boolean {
+    let tokens = lexical_tokens("sql_connection_pool", true);
+    return std::text::join(tokens, "|") == "sql|connection|pool";
+}
+
+fn test_lexical_guard_accepts_shared_token_and_accent_fold() -> Boolean {
+    return lexical_guard_overlap("SQL connection pool", "Conexión SQL")
+        && lexical_guard_overlap("serialización", "serializacion")
+        && lexical_guard_overlap("query planner", "planner_query");
+}
+
+fn test_lexical_guard_rejects_birthday_collision() -> Boolean {
+    return !lexical_guard_overlap("tailscale", "serializacion")
+        && !lexical_guard_overlap("the and of", "de la el");
+}
+
+fn test_text_less_orders_lexicographically() -> Boolean {
+    return text_less("alpha", "beta") && !text_less("beta", "alpha") && !text_less("same", "same");
+}

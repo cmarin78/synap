@@ -1,0 +1,391 @@
+// lexical.hl — deterministic hybrid lexical scorer and candidate filtering.
+//
+// Mirrors lexical_score() in src/retrieval/reranker.py: BM25 over the whole
+// candidate pool (0.55), character 3-gram Jaccard (0.25) and distinct
+// query-term coverage (0.20). Candidate filtering uses the roaring bitmap
+// primitives of std::search (v4.21+); the std::search inverted index is not
+// used because its tokenizer and BM25 parameters cannot reproduce this
+// contract.
+
+import "./text.hl";
+
+struct LexicalHit {
+    index: Integer,
+    score: Real,
+}
+
+fn bm25_k1() -> Real {
+    return 1.5;
+}
+
+fn bm25_b() -> Real {
+    return 0.75;
+}
+
+fn lexical_bm25_weight() -> Real {
+    return 0.55;
+}
+
+fn lexical_jaccard_weight() -> Real {
+    return 0.25;
+}
+
+fn lexical_coverage_weight() -> Real {
+    return 0.20;
+}
+
+fn ngram_size() -> Integer {
+    return 3;
+}
+
+fn tokens_to_set(tokens: List<Text>) -> Text {
+    let map = std::map::new();
+    for token in tokens {
+        map = std::map::insert_text(map, token, "1");
+    }
+    return map;
+}
+
+fn token_counts(tokens: List<Text>) -> Text {
+    let map = std::map::new();
+    for token in tokens {
+        let current = 0.0;
+        match std::map::get(map, token) {
+            case Ok(value): { current = value; }
+            case Error(_): { current = 0.0; }
+        }
+        map = std::map::insert(map, token, current + 1.0);
+    }
+    return map;
+}
+
+fn count_of(map: Text, token: Text) -> Real {
+    let found = 0.0;
+    match std::map::get(map, token) {
+        case Ok(value): { found = value; }
+        case Error(_): { found = 0.0; }
+    }
+    return found;
+}
+
+fn bm25(query_tokens: List<Text>, documents: List<List<Text>>) -> List<Real> {
+    let count = std::list::len(documents);
+    let out: List<Real> = [];
+    if count > 0 && std::list::len(query_tokens) > 0 {
+        let total = 0.0;
+        for document in documents {
+            total = total + std::math::to_real(std::list::len(document));
+        }
+        let average = total / std::math::to_real(count);
+        for document in documents {
+            let frequencies = token_counts(document);
+            let score = 0.0;
+            for token in query_tokens {
+                let frequency = count_of(frequencies, token);
+                if frequency > 0.0 {
+                    let containing = 0;
+                    for other in documents {
+                        if text::list_contains(other, token) {
+                            containing = containing + 1;
+                        }
+                    }
+                    let idf = std::math::log(
+                        1.0 + (std::math::to_real(count - containing) + 0.5)
+                            / (std::math::to_real(containing) + 0.5)
+                    );
+                    let length_factor = 1.0;
+                    if average > 0.0 {
+                        length_factor = std::math::to_real(std::list::len(document)) / average;
+                    }
+                    let denominator = frequency + bm25_k1() * (
+                        1.0 - bm25_b() + bm25_b() * length_factor
+                    );
+                    let safe = denominator;
+                    if safe == 0.0 {
+                        safe = 1.0;
+                    }
+                    score = score + idf * (frequency * (bm25_k1() + 1.0)) / safe;
+                }
+            }
+            std::list::push(out, score);
+        }
+    } else {
+        let i = 0;
+        while i < count {
+            std::list::push(out, 0.0);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn ngram_set(text_value: Text) -> Text {
+    let tokens = text::reranker_tokenize(text_value);
+    let normalised = std::text::join(tokens, " ");
+    let map = std::map::new();
+    let length = std::text::length(normalised);
+    let size = ngram_size();
+    if length > 0 {
+        if length <= size {
+            map = std::map::insert_text(map, normalised, "1");
+        } else {
+            let i = 0;
+            while i <= length - size {
+                let gram = std::text::slice(normalised, i, i + size);
+                map = std::map::insert_text(map, gram, "1");
+                i = i + 1;
+            }
+        }
+    }
+    return map;
+}
+
+fn jaccard(query: Text, document: Text) -> Real {
+    let query_grams = ngram_set(query);
+    let document_grams = ngram_set(document);
+    let query_count = std::map::len(query_grams);
+    let document_count = std::map::len(document_grams);
+    let out = 0.0;
+    if query_count > 0 && document_count > 0 {
+        let intersection = 0;
+        for gram in std::map::keys(query_grams) {
+            if std::map::has(document_grams, gram) {
+                intersection = intersection + 1;
+            }
+        }
+        let union = query_count + document_count - intersection;
+        if union > 0 {
+            out = std::math::to_real(intersection) / std::math::to_real(union);
+        }
+    }
+    return out;
+}
+
+fn coverage(query_terms: List<Text>, document_tokens: List<Text>) -> Real {
+    let query_set = tokens_to_set(query_terms);
+    let document_set = tokens_to_set(document_tokens);
+    let total = std::map::len(query_set);
+    let out = 0.0;
+    if total > 0 {
+        let covered = 0;
+        for term in std::map::keys(query_set) {
+            if std::map::has(document_set, term) {
+                covered = covered + 1;
+            }
+        }
+        out = std::math::to_real(covered) / std::math::to_real(total);
+    }
+    return out;
+}
+
+// Deterministic hybrid lexical score of every document in the pool.
+fn lexical_score(query: Text, documents: List<Text>) -> List<Real> {
+    let count = std::list::len(documents);
+    let out: List<Real> = [];
+    if count > 0 {
+        let query_tokens = text::reranker_tokenize(query);
+        let document_tokens: List<List<Text>> = [];
+        for document in documents {
+            std::list::push(document_tokens, text::reranker_tokenize(document));
+        }
+        let bm25_scores = bm25(query_tokens, document_tokens);
+        let maximum = 0.0;
+        for value in bm25_scores {
+            if value > maximum {
+                maximum = value;
+            }
+        }
+        let query_terms = text::dedupe(query_tokens);
+        let i = 0;
+        while i < count {
+            let document = std::list::get(documents, i);
+            let tokens = std::list::get(document_tokens, i);
+            let normalised_bm25 = 0.0;
+            if maximum > 0.0 {
+                normalised_bm25 = std::list::get(bm25_scores, i) / maximum;
+            }
+            let similarity = jaccard(query, document);
+            let term_coverage = coverage(query_terms, tokens);
+            let score = lexical_bm25_weight() * normalised_bm25
+                + lexical_jaccard_weight() * similarity
+                + lexical_coverage_weight() * term_coverage;
+            std::list::push(out, score);
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// Roaring bitmap of the 1-based document ids sharing at least one meaningful
+// token with the query (the same tokenizer as lexical_score).
+fn candidate_bitmap(query: Text, documents: List<Text>) -> Text {
+    let query_set = tokens_to_set(text::reranker_tokenize(query));
+    let bitmap = std::search::bitmap_new();
+    let out = bitmap;
+    if std::map::len(query_set) > 0 {
+        let i = 0;
+        while i < std::list::len(documents) {
+            let tokens = text::reranker_tokenize(std::list::get(documents, i));
+            let matches = false;
+            for token in tokens {
+                if std::map::has(query_set, token) {
+                    matches = true;
+                }
+            }
+            if matches {
+                out = std::search::bitmap_add(out, i + 1);
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// 1-based document ids present in a roaring bitmap, in ascending order.
+fn bitmap_ids(bitmap: Text, document_count: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    let i = 1;
+    while i <= document_count {
+        if std::search::bitmap_contains(bitmap, i) {
+            std::list::push(out, i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// 0-based indices of the documents kept by the roaring-bitmap filter.
+fn candidate_indices(query: Text, documents: List<Text>) -> List<Integer> {
+    let bitmap = candidate_bitmap(query, documents);
+    let ids = bitmap_ids(bitmap, std::list::len(documents));
+    let out: List<Integer> = [];
+    for id in ids {
+        std::list::push(out, id - 1);
+    }
+    return out;
+}
+
+fn bitmap_count(bitmap: Text) -> Integer {
+    return std::search::bitmap_cardinality(bitmap);
+}
+
+fn bitmap_intersect(left: Text, right: Text) -> Text {
+    return std::search::bitmap_and(left, right);
+}
+
+fn bitmap_union(left: Text, right: Text) -> Text {
+    return std::search::bitmap_or(left, right);
+}
+
+// Deterministic ranking: descending score, ties by ascending document index.
+// Mirrors CognitiveReranker.rerank_indices (top_k <= 0 returns the full order).
+fn rank_scores(scores: List<Real>, top_k: Integer) -> List<LexicalHit> {
+    let hits: List<LexicalHit> = [];
+    let i = 0;
+    while i < std::list::len(scores) {
+        std::list::push(hits, record LexicalHit {
+            index: i,
+            score: std::list::get(scores, i),
+        });
+        i = i + 1;
+    }
+    let count = std::list::len(hits);
+    let a = 0;
+    while a < count {
+        let b = a + 1;
+        while b < count {
+            let left = std::list::get(hits, a);
+            let right = std::list::get(hits, b);
+            let swap = false;
+            if right.score > left.score {
+                swap = true;
+            } else if right.score == left.score && right.index < left.index {
+                swap = true;
+            }
+            if swap {
+                std::list::set(hits, a, right);
+                std::list::set(hits, b, left);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let limit = count;
+    if top_k > 0 && top_k < count {
+        limit = top_k;
+    }
+    let out: List<LexicalHit> = [];
+    let j = 0;
+    while j < limit {
+        std::list::push(out, std::list::get(hits, j));
+        j = j + 1;
+    }
+    return out;
+}
+
+fn lexical_rank(query: Text, documents: List<Text>, top_k: Integer) -> List<LexicalHit> {
+    return rank_scores(lexical_score(query, documents), top_k);
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_lexical_score_empty_inputs() -> Boolean {
+    let empty_docs: List<Text> = [];
+    let no_docs = lexical_score("query", empty_docs);
+    let no_query = lexical_score("", ["alpha beta", "gamma"]);
+    let all_zero = std::list::len(no_query) == 2
+        && std::list::get(no_query, 0) == 0.0
+        && std::list::get(no_query, 1) == 0.0;
+    return std::list::len(no_docs) == 0 && all_zero;
+}
+
+fn test_lexical_rank_orders_exact_match_first() -> Boolean {
+    let query = "How does the KùzuDB graph engine store a property graph?";
+    let exact = "KùzuDB stores a property graph in a columnar format: nodes and rel tables with an embedded vector index for similarity search.";
+    let generic = "This is a general article about software, databases and the internet that does not explain anything in particular.";
+    let partial = "The property graph model of KùzuDB keeps node and relationship tables in a single embedded database file.";
+    let ranked = lexical_rank(query, [generic, exact, partial], 3);
+    let first = std::list::get(ranked, 0);
+    return std::list::len(ranked) == 3 && first.index == 1;
+}
+
+fn test_lexical_rank_is_deterministic_with_ties() -> Boolean {
+    let full = rank_scores([0.5, 0.5, 0.9, 0.5], 0);
+    let top = rank_scores([0.5, 0.5, 0.9, 0.5], 2);
+    return std::list::len(full) == 4
+        && std::list::get(full, 0).index == 2
+        && std::list::get(full, 1).index == 0
+        && std::list::get(full, 2).index == 1
+        && std::list::get(full, 3).index == 3
+        && std::list::len(top) == 2
+        && std::list::get(top, 0).index == 2
+        && std::list::get(top, 1).index == 0;
+}
+
+fn test_candidate_bitmap_filters_by_shared_tokens() -> Boolean {
+    let docs = ["the roaring bitmap", "unrelated document", "bitmap search index"];
+    let bitmap = candidate_bitmap("bitmap", docs);
+    let ids = bitmap_ids(bitmap, 3);
+    let indices = candidate_indices("bitmap", docs);
+    return bitmap_count(bitmap) == 2
+        && std::text::join_ints(ids, ",") == "1,3"
+        && std::text::join_ints(indices, ",") == "0,2";
+}
+
+fn test_candidate_bitmap_empty_query_is_empty() -> Boolean {
+    let docs = ["alpha", "beta"];
+    let bitmap = candidate_bitmap("the of and", docs);
+    return bitmap_count(bitmap) == 0 && std::list::len(candidate_indices("the of and", docs)) == 0;
+}
+
+fn test_bitmap_intersection_and_union() -> Boolean {
+    let query = "alpha beta";
+    let docs = ["alpha only", "alpha beta together", "beta only"];
+    let left = candidate_bitmap("alpha", docs);
+    let right = candidate_bitmap("beta", docs);
+    let both = bitmap_intersect(left, right);
+    let either = bitmap_union(left, right);
+    return bitmap_count(both) == 1
+        && std::search::bitmap_contains(both, 2)
+        && bitmap_count(either) == 3;
+}
