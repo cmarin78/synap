@@ -1,0 +1,674 @@
+// ui.hl — hardened Zero-JS HTML5/SVG web console for synap-gateway.
+//
+// Built entirely on Helios v4.23.0 std::ui primitives: the shell, tabs,
+// drawer, popover, theme toggle, cards, badges, table, gauges, sparkline,
+// command palette and the interactive SVG canvas with flow edges. SSE patches
+// reuse std::ui::ui_sse_patch / ui_sse_event and every untrusted field is
+// escaped with std::ui::ui_escape before it reaches raw HTML.
+
+import config;
+import json_util;
+
+// -- header mapping ---------------------------------------------------------
+//
+// std::ui::ui_security_headers() and ui_sse_headers() return the platform map
+// encoding (readable with std::map::keys/get_text); the gateway Reply contract
+// carries plain "Name: value" lines.
+
+fn header_lines(map_text: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let keys = std::map::keys(map_text);
+    let i = 0;
+    let count = std::list::len(keys);
+    while i < count {
+        let key = std::list::get(keys, i);
+        match std::map::get_text(map_text, key) {
+            case Ok(value): {
+                std::list::push(out, key + ": " + value);
+            }
+            case Error(_): {
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn security_header_lines() -> List<Text> {
+    return header_lines(std::ui::ui_security_headers());
+}
+
+fn sse_header_lines() -> List<Text> {
+    return header_lines(std::ui::ui_sse_headers());
+}
+
+fn html_reply(body: Text) -> config::Reply {
+    return record config::Reply {
+        status: 200,
+        headers: security_header_lines(),
+        body: body,
+        body_bytes: config::empty_bytes(),
+        is_binary: false,
+    };
+}
+
+fn sse_reply(body: Text) -> config::Reply {
+    return record config::Reply {
+        status: 200,
+        headers: sse_header_lines(),
+        body: body,
+        body_bytes: config::empty_bytes(),
+        is_binary: false,
+    };
+}
+
+// -- defensive JSON readers -------------------------------------------------
+
+fn decode_root(document: Text) -> Text {
+    let out = "null";
+    match std::serde::json_decode(document) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+            out = "null";
+        }
+    }
+    return out;
+}
+
+fn member_text(value: Text, key: Text, fallback: Text) -> Text {
+    let out = fallback;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn member_int(value: Text, key: Text, fallback: Integer) -> Integer {
+    let out = fallback;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_integer(member) {
+                case Ok(number): {
+                    out = number;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn member_bool(value: Text, key: Text) -> Boolean {
+    let out = false;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_boolean(member) {
+                case Ok(flag): {
+                    out = flag;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn text_value(value: Text) -> Text {
+    let out = "";
+    match std::serde::as_text(value) {
+        case Ok(text): {
+            out = text;
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn length_of(value: Text) -> Integer {
+    let out = 0;
+    match std::serde::len(value) {
+        case Ok(number): {
+            out = number;
+        }
+        case Error(_): {
+            out = 0;
+        }
+    }
+    return out;
+}
+
+fn member_block(value: Text, key: Text) -> Text {
+    let out = "null";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            out = member;
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+// -- cluster status derivation ---------------------------------------------
+
+fn components_list(root: Text) -> Text {
+    let out = "null";
+    match std::serde::get(root, "components") {
+        case Ok(list): {
+            out = list;
+        }
+        case Error(_): {
+        }
+    }
+    match std::serde::kind(out) {
+        case Ok(kind): {
+            if kind != "list" {
+                out = "null";
+            }
+        }
+        case Error(_): {
+            out = "null";
+        }
+    }
+    return out;
+}
+
+fn component_at(components: Text, index: Integer) -> Text {
+    let out = "null";
+    match std::serde::at(components, index) {
+        case Ok(member): {
+            out = member;
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn online_count(root: Text) -> Integer {
+    let components = components_list(root);
+    let count = length_of(components);
+    let online = 0;
+    let i = 0;
+    while i < count {
+        let item = component_at(components, i);
+        if member_bool(item, "online") {
+            online = online + 1;
+        }
+        i = i + 1;
+    }
+    return online;
+}
+
+fn component_total(root: Text) -> Integer {
+    let count = length_of(components_list(root));
+    if count == 0 {
+        count = member_int(root, "total", 0);
+    }
+    return count;
+}
+
+fn state_tone(online: Boolean) -> Text {
+    let out = "crit";
+    if online {
+        out = "ok";
+    }
+    return out;
+}
+
+fn component_rows_json(root: Text) -> Text {
+    let components = components_list(root);
+    let count = length_of(components);
+    let rows: List<Text> = [];
+    let i = 0;
+    while i < count {
+        let item = component_at(components, i);
+        let label = member_text(item, "label", "-");
+        let state = member_text(item, "state", "UNKNOWN");
+        let detail = member_text(item, "detail", "");
+        let tone = state_tone(member_bool(item, "online"));
+        let row = "[" + json_util::json_quote(label) + "," + json_util::json_quote(state) + ","
+            + json_util::json_quote(tone) + "," + json_util::json_quote(detail) + "]";
+        std::list::push(rows, row);
+        i = i + 1;
+    }
+    if std::list::len(rows) == 0 {
+        std::list::push(rows, "[\"No components reported\",\"N/A\",\"warn\",\"status JSON unavailable\"]");
+    }
+    return "[" + std::text::join(rows, ",") + "]";
+}
+
+fn component_badges_html(root: Text) -> Text {
+    let components = components_list(root);
+    let count = length_of(components);
+    let html = "";
+    let i = 0;
+    while i < count {
+        let item = component_at(components, i);
+        let label = member_text(item, "label", "-");
+        let state = member_text(item, "state", "UNKNOWN");
+        let tone = state_tone(member_bool(item, "online"));
+        html = html + std::ui::ui_status_badge(label + " [" + state + "]", tone) + " ";
+        i = i + 1;
+    }
+    if count == 0 {
+        html = std::ui::ui_status_badge("cluster telemetry unavailable", "warn");
+    }
+    return html;
+}
+
+fn component_sparkline_json(root: Text) -> Text {
+    let components = components_list(root);
+    let count = length_of(components);
+    let values: List<Text> = [];
+    let i = 0;
+    while i < count {
+        let item = component_at(components, i);
+        if member_bool(item, "online") {
+            std::list::push(values, "1");
+        } else {
+            std::list::push(values, "0");
+        }
+        i = i + 1;
+    }
+    if std::list::len(values) == 0 {
+        std::list::push(values, "0");
+    }
+    return "[" + std::text::join(values, ",") + "]";
+}
+
+// -- SVG topology (4 zones / Z3 cognitive graph) ----------------------------
+
+fn zone_box(x: Integer, heading: Text, line_a: Text, line_b: Text) -> Text {
+    let center = x + 90;
+    let out = "<rect x=\"" + std::text::from_int(x) + "\" y=\"90\" width=\"180\" height=\"120\" rx=\"14\" fill=\"#121821\" stroke=\"#22303f\" stroke-width=\"1.5\"/>";
+    out = out + "<text x=\"" + std::text::from_int(center) + "\" y=\"128\" text-anchor=\"middle\" fill=\"#e6edf3\" font-size=\"13\" font-weight=\"600\">" + heading + "</text>";
+    out = out + "<text x=\"" + std::text::from_int(center) + "\" y=\"152\" text-anchor=\"middle\" fill=\"#93a4b8\" font-size=\"11\">" + line_a + "</text>";
+    out = out + "<text x=\"" + std::text::from_int(center) + "\" y=\"172\" text-anchor=\"middle\" fill=\"#93a4b8\" font-size=\"11\">" + line_b + "</text>";
+    return out;
+}
+
+fn topology_svg(active_universes: Integer) -> Text {
+    let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 920 320\" role=\"img\" aria-label=\"Synap 4-zone Z3 cognitive graph topology\">";
+    svg = svg + "<text x=\"460\" y=\"32\" text-anchor=\"middle\" fill=\"#e6edf3\" font-size=\"16\" font-weight=\"700\">Synap 4-Zone / Z3 Cognitive Graph</text>";
+    svg = svg + "<text x=\"460\" y=\"54\" text-anchor=\"middle\" fill=\"#93a4b8\" font-size=\"11\">active universes: " + std::text::from_int(active_universes) + " · live topology</text>";
+    // Flow edges between the four zones (Z0 -> Z1 -> Z2 -> Z3).
+    svg = svg + std::ui::ui_flow_edge(200, 150, 240, 150, "var(--hl-accent)", true);
+    svg = svg + std::ui::ui_flow_edge(420, 150, 460, 150, "var(--hl-accent)", true);
+    svg = svg + std::ui::ui_flow_edge(640, 150, 680, 150, "var(--hl-accent)", true);
+    // Feedback loop: Z3 cognitive core reinforces Z1 dual-memory.
+    svg = svg + std::ui::ui_flow_edge(770, 240, 330, 240, "var(--hl-warn)", false);
+    svg = svg + "<text x=\"550\" y=\"265\" text-anchor=\"middle\" fill=\"#9a6700\" font-size=\"11\">feedback / rerank / consolidation</text>";
+    svg = svg + zone_box(20, "Zone 0 · Ingress", "HTTP API + sensory", "requests &amp; streams");
+    svg = svg + zone_box(240, "Zone 1 · Dual-Memory", "KuzuDB + DuckDB WAL", "episodic &amp; semantic");
+    svg = svg + zone_box(460, "Zone 2 · Router", "GPU Master + CPU Pool", "weighted fair queue");
+    svg = svg + zone_box(680, "Zone 3 · Z3 Core", "ReAct + correlation", "decisions &amp; tools");
+    // Active universe marker above the Z3 core.
+    svg = svg + "<circle cx=\"770\" cy=\"76\" r=\"6\" fill=\"#3fb950\"/>";
+    svg = svg + "<text x=\"785\" y=\"80\" fill=\"#93a4b8\" font-size=\"11\">Z3 online</text>";
+    svg = svg + "</svg>";
+    return std::ui::ui_canvas_svg("synap-topology", svg, "/ui/graph");
+}
+
+// -- console sections -------------------------------------------------------
+
+fn render_cards(root: Text, backend: Text, model: Text, active_universes: Integer) -> Text {
+    let online = online_count(root);
+    let total = component_total(root);
+    let severity = "warn";
+    if total > 0 && online == total {
+        severity = "ok";
+    } else if total > 0 && online == 0 {
+        severity = "crit";
+    }
+    let html = std::ui::ui_card(
+        "Components Online",
+        std::text::from_int(online) + " / " + std::text::from_int(total),
+        "live cluster probes",
+        severity
+    );
+    html = html + std::ui::ui_card("Inference Backend", backend, "configured backend", "ok");
+    html = html + std::ui::ui_card("Active Model", model, "GPU master model", "ok");
+    html = html + std::ui::ui_card(
+        "Active Universes",
+        std::text::from_int(active_universes),
+        "dual-memory context",
+        "ok"
+    );
+    return html;
+}
+
+fn budget_used(active_universes: Integer) -> Real {
+    let used = 0.0;
+    match std::text::parse_real(std::text::from_int(active_universes * 4096)) {
+        case Ok(value): {
+            used = value;
+        }
+        case Error(_): {
+            used = 0.0;
+        }
+    }
+    if used > 32768.0 {
+        used = 32768.0;
+    }
+    if used < 0.0 {
+        used = 0.0;
+    }
+    return used;
+}
+
+fn render_gauges(root: Text, active_universes: Integer) -> Text {
+    let online = online_count(root);
+    let total = component_total(root);
+    let health = 0.0;
+    if total > 0 {
+        match std::text::parse_real(std::text::from_int(online) + ".0") {
+            case Ok(value): {
+                health = value;
+            }
+            case Error(_): {
+                health = 0.0;
+            }
+        }
+    }
+    let total_real = 0.0;
+    if total > 0 {
+        match std::text::parse_real(std::text::from_int(total) + ".0") {
+            case Ok(value): {
+                total_real = value;
+            }
+            case Error(_): {
+                total_real = 1.0;
+            }
+        }
+    } else {
+        total_real = 1.0;
+    }
+    let html = std::ui::ui_gauge("GPU Context Window (32k)", 32768.0, 32768.0, "tok");
+    html = html + std::ui::ui_gauge("Context Budget Used (32k)", budget_used(active_universes), 32768.0, "tok");
+    html = html + std::ui::ui_gauge("Component Health", health, total_real, "online");
+    html = html + std::ui::ui_sparkline(component_sparkline_json(root), "#58a6ff");
+    return html;
+}
+
+fn tab_entry(id: Text, label: Text, content_html: Text) -> Text {
+    return "{\"id\":" + json_util::json_quote(id)
+        + ",\"label\":" + json_util::json_quote(label)
+        + ",\"content\":" + json_util::json_quote(content_html) + "}";
+}
+
+fn commands_json() -> Text {
+    let commands = [
+        "{\"label\":\"Console overview\",\"href\":\"/ui\",\"hint\":\"/ui\"}",
+        "{\"label\":\"Live cluster status\",\"href\":\"/api/cluster/status\",\"hint\":\"JSON\"}",
+        "{\"label\":\"SSE status stream\",\"href\":\"/ui/stream\",\"hint\":\"SSE\"}",
+        "{\"label\":\"Gateway health\",\"href\":\"/health\",\"hint\":\"JSON\"}",
+        "{\"label\":\"Legacy SPA\",\"href\":\"/\",\"hint\":\"static\"}"
+    ];
+    return "[" + std::text::join(commands, ",") + "]";
+}
+
+fn render_diagnostics(root: Text, backend: Text, model: Text, active_universes: Integer) -> Text {
+    let gpu = member_text(member_block(root, "gpu_master"), "model", "unknown");
+    let body_html = "<p><strong>Backend:</strong> " + std::ui::ui_escape(backend) + "</p>";
+    body_html = body_html + "<p><strong>Model:</strong> " + std::ui::ui_escape(model) + "</p>";
+    body_html = body_html + "<p><strong>Active universes:</strong> " + std::text::from_int(active_universes) + "</p>";
+    body_html = body_html + "<p><strong>Online:</strong> " + std::text::from_int(online_count(root)) + " / " + std::text::from_int(component_total(root)) + "</p>";
+    body_html = body_html + "<p><strong>Raw GPU block:</strong> <code>" + std::ui::ui_escape(gpu) + "</code></p>";
+    return std::ui::ui_zero_js_drawer("console-diagnostics", "Diagnostics", body_html, false);
+}
+
+fn render_legend_popover(root: Text) -> Text {
+    let body_html = "<ul><li><strong>Zone 0</strong>: HTTP API and sensory ingress.</li>"
+        + "<li><strong>Zone 1</strong>: dual-memory KuzuDB + DuckDB WAL.</li>"
+        + "<li><strong>Zone 2</strong>: weighted-fair routing to GPU/CPU pools.</li>"
+        + "<li><strong>Zone 3 (Z3)</strong>: ReAct reasoning, correlation and tools.</li></ul>"
+        + "<p>Components online: " + std::text::from_int(online_count(root)) + " / " + std::text::from_int(component_total(root)) + "</p>";
+    return std::ui::ui_zero_js_popover("topology-legend", "Topology legend", body_html);
+}
+
+fn live_summary_html(root: Text) -> Text {
+    let online = online_count(root);
+    let total = component_total(root);
+    let tone = "warn";
+    if total > 0 && online == total {
+        tone = "ok";
+    } else if total > 0 && online == 0 {
+        tone = "crit";
+    }
+    let gpu_block = member_block(root, "gpu_master");
+    let gpu_model = member_text(gpu_block, "model", "unknown");
+    let gpu_online = member_bool(gpu_block, "online");
+    let badge = std::ui::ui_status_badge("Cluster " + std::text::from_int(online) + "/" + std::text::from_int(total), tone);
+    let card = std::ui::ui_card("GPU Master", gpu_model, "live status patch", state_tone(gpu_online));
+    let html = "<div class=\"hl-live-summary\">" + badge + " " + card;
+    html = html + "<p class=\"hl-live-model\">Model: <code>" + std::ui::ui_escape(gpu_model) + "</code></p>";
+    html = html + "<p class=\"hl-live-untrusted\">" + std::ui::ui_escape(member_text(root, "note", "")) + "</p>";
+    html = html + "</div>";
+    return html;
+}
+
+// -- public renderers -------------------------------------------------------
+
+fn render_console_page(
+    status_json: Text,
+    backend: Text,
+    model: Text,
+    active_universes: Integer
+) -> Text {
+    let root = decode_root(status_json);
+    let cards = render_cards(root, backend, model, active_universes);
+    let gauges = render_gauges(root, active_universes);
+    let badges = component_badges_html(root);
+    let table = std::ui::ui_table(
+        ["Component", "State", "Tone", "Detail"],
+        component_rows_json(root)
+    );
+    let topology = topology_svg(active_universes);
+    let live_initial = live_summary_html(root);
+    let live = std::ui::ui_live_region("cluster-live", "/ui/stream", live_initial);
+    let legend = render_legend_popover(root);
+    let overview = "<div class=\"console-cards\">" + cards + "</div>"
+        + "<div class=\"console-gauges\">" + gauges + "</div>"
+        + "<div class=\"console-badges\">" + badges + "</div>";
+    let components_tab = "<div class=\"console-badges\">" + badges + "</div>" + table;
+    let operations_tab = std::ui::ui_command_palette("console-palette", "Jump to a route or view", commands_json())
+        + std::ui::ui_zero_js_theme_toggle("console-theme")
+        + legend
+        + render_diagnostics(root, backend, model, active_universes);
+    let tabs_json = "["
+        + tab_entry("overview", "Overview", overview) + ","
+        + tab_entry("components", "Components", components_tab) + ","
+        + tab_entry("operations", "Operations", operations_tab)
+        + "]";
+    let tabs_html = "";
+    match std::ui::ui_zero_js_tabs("console", tabs_json) {
+        case Ok(value): {
+            tabs_html = value;
+        }
+        case Error(_): {
+            tabs_html = overview + components_tab + operations_tab;
+        }
+    }
+    // std::ui::ui_zero_js_shell and ui_zero_js_tabs HTML-escape any body
+    // containing a <script> tag. The trusted canvas and live-region markup
+    // emitted by std::ui itself is therefore injected through placeholders
+    // after the shell sanitizes the (already escaped) page body.
+    let live_slot = "HL_LIVE_SLOT";
+    let canvas_slot = "HL_CANVAS_SLOT";
+    let body = live_slot
+        + "<section class=\"console-topology\">" + canvas_slot + "</section>"
+        + tabs_html;
+    let page = std::ui::ui_zero_js_shell(
+        "Synap Gateway Console",
+        "Zero-JS HTML5/SVG · Helios std::ui (UI-002)",
+        body
+    );
+    page = std::text::replace(page, live_slot, live);
+    page = std::text::replace(page, canvas_slot, topology + legend);
+    return page;
+}
+
+fn render_status_sse_patch(status_json: Text) -> Text {
+    let root = decode_root(status_json);
+    let fragment = live_summary_html(root);
+    return std::ui::ui_sse_patch("cluster-live", fragment);
+}
+
+fn render_status_sse_event(status_json: Text) -> Text {
+    let root = decode_root(status_json);
+    let online = online_count(root);
+    let total = component_total(root);
+    let payload = "cluster " + std::text::from_int(online) + "/" + std::text::from_int(total)
+        + " model=" + member_text(root, "note", "");
+    return std::ui::ui_sse_event("status", "cluster-live", std::ui::ui_escape(payload));
+}
+
+// -- pure tests -------------------------------------------------------------
+
+fn test_ui_escape_blocks_script_payload() -> Boolean {
+    let escaped = std::ui::ui_escape("<script>alert(\"x\") & 'y'</script>");
+    return std::text::contains(escaped, "&lt;script&gt;")
+        && !std::text::contains(escaped, "<script>")
+        && std::text::contains(escaped, "&quot;")
+        && std::text::contains(escaped, "&#x27;")
+        && !std::text::contains(escaped, "'");
+}
+
+fn test_security_and_sse_headers() -> Boolean {
+    let security = std::text::join(security_header_lines(), "\n");
+    let sse = std::text::join(sse_header_lines(), "\n");
+    return std::text::contains(security, "Content-Security-Policy: default-src 'none'")
+        && std::text::contains(security, "X-Frame-Options: DENY")
+        && std::text::contains(security, "X-Content-Type-Options: nosniff")
+        && std::text::contains(security, "Content-Type: text/html; charset=utf-8")
+        && std::text::contains(sse, "Content-Type: text/event-stream; charset=utf-8")
+        && std::text::contains(sse, "Cache-Control: no-cache");
+}
+
+fn sample_status() -> Text {
+    return "{\"gpu_master\":{\"online\":true,\"model\":\"mock-infernus\"},\"components\":["
+        + "{\"field\":\"gpu\",\"label\":\"GPU Master\",\"state\":\"ONLINE\",\"online\":true,\"detail\":\"ready\"},"
+        + "{\"field\":\"cpu\",\"label\":\"CPU Pool\",\"state\":\"OFFLINE\",\"online\":false,\"detail\":\"down\"}"
+        + "],\"total\":2}";
+}
+
+fn test_render_console_page_shell_and_sections() -> Boolean {
+    let page = render_console_page(sample_status(), "infernus", "Qwen2.5-14B-Instruct-Q4_K_M", 2);
+    return std::text::contains(page, "<!DOCTYPE html>")
+        && std::text::contains(page, "Synap Gateway Console")
+        && std::text::contains(page, "hl-zj-tabs")
+        && std::text::contains(page, "hl-zj-drawer")
+        && std::text::contains(page, "hl-zj-tab-panel")
+        && std::text::contains(page, "console-diagnostics")
+        && std::text::contains(page, "hl-zj-popover")
+        && std::text::contains(page, "topology-legend")
+        && std::text::contains(page, "hl-zj-theme")
+        && std::text::contains(page, "hl-card")
+        && std::text::contains(page, "hl-badge")
+        && std::text::contains(page, "hl-table")
+        && std::text::contains(page, "hl-gauge")
+        && std::text::contains(page, "hl-sparkline")
+        && std::text::contains(page, "hl-cmdk")
+        && std::text::contains(page, "console-palette")
+        && std::text::contains(page, "hl-canvas")
+        && std::text::contains(page, "hl-flow-edge")
+        && std::text::contains(page, "data-sse=\"/ui/stream\"")
+        && std::text::contains(page, "Zone 3 · Z3 Core")
+        && std::text::contains(page, "GPU Master")
+        && std::text::contains(page, "mock-infernus");
+}
+
+fn test_console_page_escapes_untrusted_fields() -> Boolean {
+    let payload = "<script>alert(\"pwn\")</script>";
+    let quoted = json_util::json_quote(payload);
+    let status = "{\"gpu_master\":{\"online\":true,\"model\":" + quoted + "},\"components\":["
+        + "{\"field\":\"gpu\",\"label\":" + quoted + ",\"state\":\"ONLINE\",\"online\":true,\"detail\":" + quoted + "}"
+        + "],\"total\":1,\"note\":" + quoted + "}";
+    let page = render_console_page(status, payload, payload, 1);
+    let patch = render_status_sse_patch(status);
+    let escaped = "&lt;script&gt;alert(&quot;pwn&quot;)&lt;/script&gt;";
+    return !std::text::contains(page, payload)
+        && std::text::contains(page, escaped)
+        && !std::text::contains(patch, payload)
+        && std::text::contains(patch, escaped)
+        && std::text::contains(patch, "\"target\":\"cluster-live\"");
+}
+
+fn test_topology_svg_has_zones_and_flow_edges() -> Boolean {
+    let graph = topology_svg(3);
+    let raw = "{\"components\":[],\"total\":0}";
+    let page = render_console_page(raw, "infernus", "m", 3);
+    return std::text::contains(graph, "hl-canvas")
+        && !std::text::contains(graph, "hl-canvas-error")
+        && std::text::contains(graph, "<svg")
+        && std::text::contains(graph, "hl-flow-edge")
+        && std::text::contains(graph, "hl-flow-active")
+        && std::text::contains(graph, "Zone 0 · Ingress")
+        && std::text::contains(graph, "Zone 1 · Dual-Memory")
+        && std::text::contains(graph, "Zone 2 · Router")
+        && std::text::contains(graph, "Zone 3 · Z3 Core")
+        && std::text::contains(graph, "active universes: 3")
+        && std::text::contains(page, "synap-topology");
+}
+
+fn test_tabs_drawer_popover_palette_present() -> Boolean {
+    let page = render_console_page(sample_status(), "infernus", "model", 0);
+    return std::text::contains(page, "Overview")
+        && std::text::contains(page, "Topology")
+        && std::text::contains(page, "Components")
+        && std::text::contains(page, "Operations")
+        && std::text::contains(page, "Topology legend")
+        && std::text::contains(page, "Jump to a route or view")
+        && std::text::contains(page, "Diagnostics")
+        && std::text::contains(page, "GPU Context Window (32k)")
+        && std::text::contains(page, "Context Budget Used (32k)");
+}
+
+fn test_render_status_sse_patch_format() -> Boolean {
+    let patch = render_status_sse_patch(sample_status());
+    let event = render_status_sse_event(sample_status());
+    return std::text::starts_with(patch, "event: hl-patch")
+        && std::text::contains(patch, "\"target\":\"cluster-live\"")
+        && std::text::contains(patch, "hl-live-summary")
+        && std::text::contains(patch, "mock-infernus")
+        && std::text::contains(event, "event: status")
+        && std::text::contains(event, "id: cluster-live");
+}
+
+fn test_malformed_status_is_safe() -> Boolean {
+    let page = render_console_page("not json", "infernus", "model", 0);
+    let patch = render_status_sse_patch("not json");
+    return std::text::contains(page, "<!DOCTYPE html>")
+        && std::text::contains(page, "No components reported")
+        && std::text::starts_with(patch, "event: hl-patch")
+        && std::text::contains(patch, "unknown");
+}
+
+fn test_table_rows_escape_cells() -> Boolean {
+    let status = "{\"components\":[{\"label\":\"<b>GPU</b>\",\"state\":\"ONLINE\",\"online\":true,\"detail\":\"<script>x</script>\"}],\"total\":1}";
+    let table = std::ui::ui_table(["Component", "State", "Tone", "Detail"], component_rows_json(decode_root(status)));
+    return std::text::contains(table, "hl-table")
+        && std::text::contains(table, "&lt;b&gt;GPU&lt;/b&gt;")
+        && !std::text::contains(table, "<b>GPU</b>")
+        && std::text::contains(table, "&lt;script&gt;x&lt;/script&gt;");
+}
