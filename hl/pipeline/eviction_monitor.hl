@@ -1,0 +1,450 @@
+// eviction_monitor.hl — pure Zone 3 token-budget eviction window calculator.
+//
+// Mirrors src/pipeline/eviction_monitor.py:
+//   * HeuristicTokenCounter: [A-Za-z0-9_]+ chunks cost ceil(len / 4) tokens;
+//     every other non-whitespace character is one punctuation token;
+//   * DEFAULT_ZONE3_TOKEN_LIMIT = 17_664;
+//   * FIFO eviction stops as soon as the buffer fits the watermark.
+//
+// The pure window adds an immutable-prefix guarantee: turns flagged
+// `immutable` are never evicted (even if the prefix alone exceeds the budget),
+// and every eviction call reports the evicted turns plus merged contiguous
+// turn-index ranges.
+//
+// NOTE: Helios v4.22.0 rejects cross-directory imports, so this module is
+// self-contained and mirrors the token law of the Python monitor.
+
+const DEFAULT_ZONE3_TOKEN_LIMIT: Integer = 17664;
+const CHARS_PER_TOKEN: Integer = 4;
+
+struct EvictionTurn {
+    id: Text,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+    tokens: Integer,
+    immutable: Boolean,
+    index: Integer,
+}
+
+struct EvictionRange {
+    start_index: Integer,
+    end_index: Integer,
+    count: Integer,
+    tokens: Integer,
+    first_turn_id: Text,
+    last_turn_id: Text,
+}
+
+struct EvictionMonitor {
+    token_limit: Integer,
+    turns: List<EvictionTurn>,
+    token_count: Integer,
+    next_index: Integer,
+    evicted_turns: Integer,
+    evicted_tokens: Integer,
+}
+
+struct EvictionOutcome {
+    monitor: EvictionMonitor,
+    evicted: List<EvictionTurn>,
+    ranges: List<EvictionRange>,
+    over_budget: Boolean,
+}
+
+fn word_chars() -> Text {
+    return "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+}
+
+fn whitespace_chars() -> Text {
+    return " \t\n\r\x0b\x0c";
+}
+
+fn is_word_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::length(ch) == 1 && std::text::contains(word_chars(), ch);
+}
+
+fn is_space_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::length(ch) == 1 && std::text::contains(whitespace_chars(), ch);
+}
+
+// Heuristic token count of eviction_monitor.py::HeuristicTokenCounter.
+fn count_tokens(text: Text) -> Integer {
+    let total = 0;
+    let run = 0;
+    let size = std::text::length(text);
+    let i = 0;
+    while i < size {
+        let ch = std::text::slice(text, i, i + 1);
+        if is_word_char(ch) {
+            run = run + 1;
+        } else {
+            if run > 0 {
+                total = total + (run + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN;
+                run = 0;
+            }
+            if !is_space_char(ch) {
+                total = total + 1;
+            }
+        }
+        i = i + 1;
+    }
+    if run > 0 {
+        total = total + (run + CHARS_PER_TOKEN - 1) / CHARS_PER_TOKEN;
+    }
+    return total;
+}
+
+fn empty_eviction_turns() -> List<EvictionTurn> {
+    let items: List<EvictionTurn> = [];
+    return items;
+}
+
+fn empty_eviction_ranges() -> List<EvictionRange> {
+    let items: List<EvictionRange> = [];
+    return items;
+}
+
+fn monitor_new(token_limit: Integer) -> Result<EvictionMonitor, Text> {
+    let out: Result<EvictionMonitor, Text> = Error("token_limit must be positive");
+    if token_limit > 0 {
+        out = Ok(record EvictionMonitor {
+            token_limit: token_limit,
+            turns: empty_eviction_turns(),
+            token_count: 0,
+            next_index: 0,
+            evicted_turns: 0,
+            evicted_tokens: 0,
+        });
+    }
+    return out;
+}
+
+fn first_evictable_index(buffer: List<EvictionTurn>) -> Integer {
+    let out = -1;
+    let i = 0;
+    let count = std::list::len(buffer);
+    while i < count && out < 0 {
+        let turn = std::list::get(buffer, i);
+        if !turn.immutable {
+            out = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn remove_turn_at(buffer: List<EvictionTurn>, drop_index: Integer) -> List<EvictionTurn> {
+    let out: List<EvictionTurn> = [];
+    let i = 0;
+    let count = std::list::len(buffer);
+    while i < count {
+        if i != drop_index {
+            std::list::push(out, std::list::get(buffer, i));
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copy_eviction_turns(items: List<EvictionTurn>) -> List<EvictionTurn> {
+    let out: List<EvictionTurn> = [];
+    for item in items {
+        std::list::push(out, item);
+    }
+    return out;
+}
+
+fn eviction_range(
+    start_index: Integer,
+    end_index: Integer,
+    count: Integer,
+    tokens: Integer,
+    first_turn_id: Text,
+    last_turn_id: Text
+) -> EvictionRange {
+    return record EvictionRange {
+        start_index: start_index,
+        end_index: end_index,
+        count: count,
+        tokens: tokens,
+        first_turn_id: first_turn_id,
+        last_turn_id: last_turn_id,
+    };
+}
+
+// Merges evicted turns (oldest first) into contiguous index ranges.
+fn build_ranges(evicted: List<EvictionTurn>) -> List<EvictionRange> {
+    let out: List<EvictionRange> = [];
+    let have = false;
+    let cur_start = 0;
+    let cur_end = 0;
+    let count = 0;
+    let tokens = 0;
+    let first_id = "";
+    let last_id = "";
+    for turn in evicted {
+        if !have {
+            have = true;
+            cur_start = turn.index;
+            cur_end = turn.index;
+            count = 1;
+            tokens = turn.tokens;
+            first_id = turn.id;
+            last_id = turn.id;
+        } else if turn.index == cur_end + 1 {
+            cur_end = turn.index;
+            count = count + 1;
+            tokens = tokens + turn.tokens;
+            last_id = turn.id;
+        } else {
+            std::list::push(out, eviction_range(cur_start, cur_end, count, tokens, first_id, last_id));
+            cur_start = turn.index;
+            cur_end = turn.index;
+            count = 1;
+            tokens = turn.tokens;
+            first_id = turn.id;
+            last_id = turn.id;
+        }
+    }
+    if have {
+        std::list::push(out, eviction_range(cur_start, cur_end, count, tokens, first_id, last_id));
+    }
+    return out;
+}
+
+// Appends one turn, then evicts oldest evictable turns until the buffer fits.
+fn monitor_add_turn(
+    monitor: EvictionMonitor,
+    turn_id: Text,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+    immutable: Boolean
+) -> Result<EvictionOutcome, Text> {
+    let out: Result<EvictionOutcome, Text> = Error("turn_id and turn_role must be non-empty strings");
+    if std::text::trim(turn_id) != "" && std::text::trim(turn_role) != "" {
+        let turn = record EvictionTurn {
+            id: std::text::trim(turn_id),
+            turn_role: std::text::trim(turn_role),
+            content: content,
+            timestamp: timestamp,
+            tokens: count_tokens(content),
+            immutable: immutable,
+            index: monitor.next_index,
+        };
+        let buffer = copy_eviction_turns(monitor.turns);
+        std::list::push(buffer, turn);
+        let total = monitor.token_count + turn.tokens;
+        let evicted: List<EvictionTurn> = [];
+        let removed_count = 0;
+        let removed_tokens = 0;
+        let running = true;
+        while running && total > monitor.token_limit {
+            let drop_index = first_evictable_index(buffer);
+            if drop_index < 0 {
+                running = false;
+            } else {
+                let victim = std::list::get(buffer, drop_index);
+                total = total - victim.tokens;
+                removed_count = removed_count + 1;
+                removed_tokens = removed_tokens + victim.tokens;
+                std::list::push(evicted, victim);
+                buffer = remove_turn_at(buffer, drop_index);
+            }
+        }
+        let ranges = build_ranges(evicted);
+        let updated = record EvictionMonitor {
+            token_limit: monitor.token_limit,
+            turns: buffer,
+            token_count: total,
+            next_index: monitor.next_index + 1,
+            evicted_turns: monitor.evicted_turns + removed_count,
+            evicted_tokens: monitor.evicted_tokens + removed_tokens,
+        };
+        out = Ok(record EvictionOutcome {
+            monitor: updated,
+            evicted: evicted,
+            ranges: ranges,
+            over_budget: total > monitor.token_limit,
+        });
+    }
+    return out;
+}
+
+fn monitor_ids(turns: List<EvictionTurn>) -> List<Text> {
+    let out: List<Text> = [];
+    for turn in turns {
+        std::list::push(out, turn.id);
+    }
+    return out;
+}
+
+// -- helpers / tests -------------------------------------------------------
+
+fn monitor_outcome_ok(result: Result<EvictionOutcome, Text>) -> Boolean {
+    let ok = false;
+    match result {
+        case Ok(_): { ok = true; }
+        case Error(_): { ok = false; }
+    }
+    return ok;
+}
+
+fn outcome_value(result: Result<EvictionOutcome, Text>) -> EvictionOutcome {
+    let empty_monitor = record EvictionMonitor {
+        token_limit: 0,
+        turns: empty_eviction_turns(),
+        token_count: 0,
+        next_index: 0,
+        evicted_turns: 0,
+        evicted_tokens: 0,
+    };
+    let out = record EvictionOutcome {
+        monitor: empty_monitor,
+        evicted: empty_eviction_turns(),
+        ranges: empty_eviction_ranges(),
+        over_budget: false,
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn monitor_value(result: Result<EvictionMonitor, Text>) -> EvictionMonitor {
+    let out = record EvictionMonitor {
+        token_limit: 0,
+        turns: empty_eviction_turns(),
+        token_count: 0,
+        next_index: 0,
+        evicted_turns: 0,
+        evicted_tokens: 0,
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn test_count_tokens_heuristic_matches_python() -> Boolean {
+    // "hello"(5)->2, "world"(5)->2; punctuation costs one each.
+    return count_tokens("") == 0
+        && count_tokens("hello world") == 4
+        && count_tokens("hi!") == 2
+        && count_tokens("a_b c-d") == 4
+        && count_tokens("   ") == 0;
+}
+
+fn test_monitor_new_rejects_non_positive_limit() -> Boolean {
+    let bad = false;
+    match monitor_new(0) {
+        case Ok(_): { bad = false; }
+        case Error(_): { bad = true; }
+    }
+    let bad_neg = false;
+    match monitor_new(-5) {
+        case Ok(_): { bad_neg = false; }
+        case Error(_): { bad_neg = true; }
+    }
+    let good = false;
+    match monitor_new(10) {
+        case Ok(m): { good = m.token_limit == 10 && std::list::len(m.turns) == 0; }
+        case Error(_): { good = false; }
+    }
+    return bad && bad_neg && good;
+}
+
+fn test_monitor_keeps_turns_below_watermark() -> Boolean {
+    let m0 = monitor_value(monitor_new(100));
+    // "alpha " * 10 => alpha x10 -> 10 * ceil(5/4)=20 tokens.
+    let o1 = outcome_value(monitor_add_turn(m0, "t1", "USER", "alpha alpha alpha alpha alpha alpha alpha alpha alpha alpha", 1, false));
+    let o2 = outcome_value(monitor_add_turn(o1.monitor, "t2", "ASSISTANT", "delta delta delta delta delta delta delta delta delta delta", 2, false));
+    let ids = monitor_ids(o2.monitor.turns);
+    return std::list::len(o1.evicted) == 0
+        && std::list::len(o2.evicted) == 0
+        && std::text::join(ids, "|") == "t1|t2"
+        && o2.monitor.token_count == 40;
+}
+
+fn test_monitor_evicts_fifo_and_returns_ranges() -> Boolean {
+    let m0 = monitor_value(monitor_new(12));
+    let o1 = outcome_value(monitor_add_turn(m0, "t1", "USER", "alpha alpha alpha", 1, false));
+    let o2 = outcome_value(monitor_add_turn(o1.monitor, "t2", "ASSISTANT", "delta delta delta", 2, false));
+    let o3 = outcome_value(monitor_add_turn(o2.monitor, "t3", "USER", "gamma gamma gamma gamma gamma gamma", 3, false));
+    let range = std::list::get(o3.ranges, 0);
+    return std::text::join(monitor_ids(o3.monitor.turns), "|") == "t3"
+        && std::text::join(monitor_ids(o3.evicted), "|") == "t1|t2"
+        && std::list::len(o3.ranges) == 1
+        && range.start_index == 0
+        && range.end_index == 1
+        && range.count == 2
+        && range.first_turn_id == "t1"
+        && range.last_turn_id == "t2"
+        && o3.monitor.evicted_turns == 2
+        && o3.monitor.evicted_tokens == 12;
+}
+
+fn test_monitor_oversized_turn_is_evicted_immediately() -> Boolean {
+    let m0 = monitor_value(monitor_new(10));
+    let o = outcome_value(monitor_add_turn(m0, "huge", "USER", "delta delta delta delta delta delta delta delta delta delta", 1, false));
+    return std::list::len(o.monitor.turns) == 0
+        && o.monitor.token_count == 0
+        && std::list::len(o.evicted) == 1
+        && o.monitor.evicted_turns == 1
+        && o.monitor.evicted_tokens == 20;
+}
+
+fn test_monitor_preserves_immutable_prefix() -> Boolean {
+    let m0 = monitor_value(monitor_new(20));
+    let o1 = outcome_value(monitor_add_turn(m0, "sys1", "SYSTEM", "alpha alpha alpha", 0, true));
+    let o2 = outcome_value(monitor_add_turn(o1.monitor, "sys2", "SYSTEM", "delta delta delta", 0, true));
+    let o3 = outcome_value(monitor_add_turn(o2.monitor, "u1", "USER", "gamma gamma gamma", 1, false));
+    let o4 = outcome_value(monitor_add_turn(o3.monitor, "u2", "USER", "delta delta delta", 2, false));
+    // Budget 20; prefix sys1+sys2 = 12 tokens. u1 pushes to 24 -> u1 evicted.
+    let prefix_kept = std::text::join(monitor_ids(o4.monitor.turns), "|") == "sys1|sys2|u2";
+    let range = std::list::get(o4.ranges, 0);
+    return prefix_kept
+        && !o4.over_budget
+        && range.start_index == 2
+        && range.end_index == 2
+        && range.first_turn_id == "u1";
+}
+
+fn test_monitor_reports_over_budget_when_only_immutable_remains() -> Boolean {
+    let m0 = monitor_value(monitor_new(5));
+    let o1 = outcome_value(monitor_add_turn(m0, "sys", "SYSTEM", "alpha alpha alpha alpha alpha alpha", 0, true));
+    let o2 = outcome_value(monitor_add_turn(o1.monitor, "u1", "USER", "beta", 1, false));
+    return std::list::len(o2.monitor.turns) == 1
+        && std::text::join(monitor_ids(o2.monitor.turns), "|") == "sys"
+        && o2.over_budget
+        && o2.monitor.token_count == 12
+        && std::list::len(o2.evicted) == 1;
+}
+
+fn test_monitor_merges_non_contiguous_ranges_across_immutable_turn() -> Boolean {
+    let m0 = monitor_value(monitor_new(14));
+    let o1 = outcome_value(monitor_add_turn(m0, "a", "USER", "alpha alpha alpha", 1, false));
+    let o2 = outcome_value(monitor_add_turn(o1.monitor, "pin", "SYSTEM", "pinned", 1, true));
+    let o3 = outcome_value(monitor_add_turn(o2.monitor, "b", "USER", "delta delta delta", 2, false));
+    let o4 = outcome_value(monitor_add_turn(o3.monitor, "c", "SYSTEM", "gamma gamma gamma gamma gamma gamma", 3, true));
+    let ranges = o4.ranges;
+    let split = std::list::len(ranges) == 2;
+    let first = std::list::get(ranges, 0);
+    let second = std::list::get(ranges, 1);
+    let remaining = std::text::join(monitor_ids(o4.monitor.turns), "|");
+    return split
+        && first.start_index == 0 && first.end_index == 0
+        && second.start_index == 2 && second.end_index == 2
+        && remaining == "pin|c"
+        && std::list::len(o4.evicted) == 2;
+}
+
+fn test_monitor_add_rejects_empty_identity() -> Boolean {
+    let m0 = monitor_value(monitor_new(10));
+    let bad1 = monitor_outcome_ok(monitor_add_turn(m0, "", "USER", "x", 1, false));
+    let bad2 = monitor_outcome_ok(monitor_add_turn(m0, "t1", " ", "x", 1, false));
+    return !bad1 && !bad2;
+}

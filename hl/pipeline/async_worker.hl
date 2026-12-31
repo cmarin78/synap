@@ -1,0 +1,606 @@
+// async_worker.hl — pure decoupled WAL-write-before-extraction queue.
+//
+// Mirrors the ordering contract of src/pipeline/async_worker.py without
+// threads or I/O:
+//   1. enqueue_evicted_turns writes every turn to the durable WAL first
+//      (idempotent by event id: `{universe_id}:{turn_id}`);
+//   2. only then does the batch enter the bounded extraction queue;
+//   3. when the queue is saturated the OLDEST batch is shed and counted in
+//      `batches_dropped`, while every one of its turns stays in the WAL.
+//
+// Counters mirror the Python pipeline where they are pure state:
+// batches_enqueued, batches_processed, batches_failed, batches_retried,
+// batches_dropped, turns_persisted_at_eviction, wal_duplicates_skipped,
+// persistence_failures, persistence_retries, turns_processed.
+//
+// std::task finding (Helios v4.22.0): the whole std::task module carries the
+// `fs` effect law (nursery_open/spawn/channel_new all require `with fs`).
+// A pure `test_*` cannot use it, so this state machine has no std::task
+// dependency; the concurrency boundary belongs to the effectful adapter.
+
+struct WorkerTurn {
+    id: Text,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+}
+
+struct WalEntry {
+    event_id: Text,
+    universe_id: Text,
+    turn_id: Text,
+    turn_index: Integer,
+    turn_role: Text,
+    content_hash: Text,
+    raw_ref: Text,
+}
+
+struct QueuedBatch {
+    batch_id: Text,
+    universe_id: Text,
+    event_ids: List<Text>,
+    turn_count: Integer,
+}
+
+struct UniverseCursor {
+    universe_id: Text,
+    next_index: Integer,
+}
+
+struct AsyncCounters {
+    batches_enqueued: Integer,
+    batches_processed: Integer,
+    batches_failed: Integer,
+    batches_retried: Integer,
+    batches_dropped: Integer,
+    turns_persisted_at_eviction: Integer,
+    wal_duplicates_skipped: Integer,
+    persistence_failures: Integer,
+    persistence_retries: Integer,
+    turns_processed: Integer,
+}
+
+struct AsyncPipelineState {
+    max_workers: Integer,
+    queue_size: Integer,
+    queue: List<QueuedBatch>,
+    wal: List<WalEntry>,
+    cursors: List<UniverseCursor>,
+    counters: AsyncCounters,
+    last_error: Text,
+}
+
+fn empty_wal() -> List<WalEntry> {
+    let items: List<WalEntry> = [];
+    return items;
+}
+
+fn empty_queue() -> List<QueuedBatch> {
+    let items: List<QueuedBatch> = [];
+    return items;
+}
+
+fn empty_cursors() -> List<UniverseCursor> {
+    let items: List<UniverseCursor> = [];
+    return items;
+}
+
+fn empty_event_ids() -> List<Text> {
+    let items: List<Text> = [];
+    return items;
+}
+
+fn zero_counters() -> AsyncCounters {
+    return record AsyncCounters {
+        batches_enqueued: 0,
+        batches_processed: 0,
+        batches_failed: 0,
+        batches_retried: 0,
+        batches_dropped: 0,
+        turns_persisted_at_eviction: 0,
+        wal_duplicates_skipped: 0,
+        persistence_failures: 0,
+        persistence_retries: 0,
+        turns_processed: 0,
+    };
+}
+
+fn worker_turn(id: Text, turn_role: Text, content: Text, timestamp: Integer) -> WorkerTurn {
+    return record WorkerTurn {
+        id: id,
+        turn_role: turn_role,
+        content: content,
+        timestamp: timestamp,
+    };
+}
+
+fn pipeline_new(queue_size: Integer, max_workers: Integer) -> Result<AsyncPipelineState, Text> {
+    let out: Result<AsyncPipelineState, Text> = Error("queue_size and max_workers must be positive");
+    if queue_size <= 0 {
+        out = Error("queue_size must be positive");
+    } else if max_workers <= 0 {
+        out = Error("max_workers must be positive");
+    } else {
+        out = Ok(record AsyncPipelineState {
+            max_workers: max_workers,
+            queue_size: queue_size,
+            queue: empty_queue(),
+            wal: empty_wal(),
+            cursors: empty_cursors(),
+            counters: zero_counters(),
+            last_error: "",
+        });
+    }
+    return out;
+}
+
+fn find_wal_event(wal: List<WalEntry>, event_id: Text) -> Integer {
+    let out = -1;
+    let i = 0;
+    let count = std::list::len(wal);
+    while i < count && out < 0 {
+        if std::list::get(wal, i).event_id == event_id {
+            out = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn next_turn_index(cursors: List<UniverseCursor>, universe_id: Text) -> Integer {
+    let out = 0;
+    for cursor in cursors {
+        if cursor.universe_id == universe_id {
+            out = cursor.next_index;
+        }
+    }
+    return out;
+}
+
+fn advance_cursor(cursors: List<UniverseCursor>, universe_id: Text, next_index: Integer) -> List<UniverseCursor> {
+    let out: List<UniverseCursor> = [];
+    let replaced = false;
+    for cursor in cursors {
+        if cursor.universe_id == universe_id {
+            std::list::push(out, record UniverseCursor {
+                universe_id: universe_id,
+                next_index: next_index,
+            });
+            replaced = true;
+        } else {
+            std::list::push(out, cursor);
+        }
+    }
+    if !replaced {
+        std::list::push(out, record UniverseCursor {
+            universe_id: universe_id,
+            next_index: next_index,
+        });
+    }
+    return out;
+}
+
+fn copy_wal(wal: List<WalEntry>) -> List<WalEntry> {
+    let out: List<WalEntry> = [];
+    for entry in wal {
+        std::list::push(out, entry);
+    }
+    return out;
+}
+
+// Persists one turn to the WAL idempotently, returning the event id used by
+// the extraction batch. Duplicate event ids reuse the existing WAL row.
+fn persist_turn(
+    wal: List<WalEntry>,
+    cursors: List<UniverseCursor>,
+    universe_id: Text,
+    turn: WorkerTurn
+) -> Result<WalEntry, Text> {
+    let out: Result<WalEntry, Text> = Error("could not resolve event id");
+    let turn_id = std::text::trim(turn.id);
+    let turn_index = next_turn_index(cursors, universe_id);
+    let event_id = "";
+    if turn_id != "" {
+        event_id = universe_id + ":" + turn_id;
+    } else {
+        event_id = universe_id + ":" + std::text::from_int(turn_index);
+    }
+    let existing = find_wal_event(wal, event_id);
+    if existing >= 0 {
+        out = Ok(std::list::get(wal, existing));
+    } else {
+        let hash = std::crypto::sha256(turn.content);
+        out = Ok(record WalEntry {
+            event_id: event_id,
+            universe_id: universe_id,
+            turn_id: turn_id,
+            turn_index: turn_index,
+            turn_role: turn.turn_role,
+            content_hash: hash,
+            raw_ref: "wal://" + universe_id + "/" + std::text::from_int(turn_index),
+        });
+    }
+    return out;
+}
+
+// Enqueues an evicted batch: WAL first, then the bounded extraction queue.
+// A full queue sheds the oldest batch and counts the drop.
+fn enqueue_evicted_turns(
+    state: AsyncPipelineState,
+    universe_id: Text,
+    turns: List<WorkerTurn>
+) -> Result<AsyncPipelineState, Text> {
+    let out: Result<AsyncPipelineState, Text> = Error("universe_id must be a non-empty string");
+    if std::text::trim(universe_id) == "" {
+        out = Error("universe_id must be a non-empty string");
+    } else if state.queue_size <= 0 {
+        out = Error("queue_size must be positive");
+    } else {
+        let wal = copy_wal(state.wal);
+        let cursors = state.cursors;
+        let event_ids: List<Text> = [];
+        let persisted = 0;
+        let duplicates = 0;
+        for turn in turns {
+            match persist_turn(wal, cursors, std::text::trim(universe_id), turn) {
+                case Ok(entry): {
+                    let exists = find_wal_event(wal, entry.event_id) >= 0;
+                    if exists {
+                        duplicates = duplicates + 1;
+                    } else {
+                        std::list::push(wal, entry);
+                        persisted = persisted + 1;
+                        let index = next_turn_index(cursors, std::text::trim(universe_id));
+                        cursors = advance_cursor(cursors, std::text::trim(universe_id), index + 1);
+                    }
+                    std::list::push(event_ids, entry.event_id);
+                }
+                case Error(reason): {
+                    // WAL durability is mandatory before extraction.
+                    out = Error(reason);
+                }
+            }
+        }
+        if std::list::len(event_ids) == std::list::len(turns) {
+            let counters = state.counters;
+            let batch = record QueuedBatch {
+                batch_id: std::text::trim(universe_id) + ":" + std::text::from_int(counters.batches_enqueued),
+                universe_id: std::text::trim(universe_id),
+                event_ids: event_ids,
+                turn_count: std::list::len(turns),
+            };
+            let queue: List<QueuedBatch> = [];
+            let dropped = 0;
+            let base_queue = state.queue;
+            let must_shed = std::list::len(base_queue) >= state.queue_size;
+            if must_shed && std::list::len(base_queue) > 0 {
+                // Drop the oldest batch (index 0).
+                let i = 0;
+                while i < std::list::len(base_queue) {
+                    if i > 0 {
+                        std::list::push(queue, std::list::get(base_queue, i));
+                    }
+                    i = i + 1;
+                }
+                dropped = 1;
+            } else {
+                for item in base_queue {
+                    std::list::push(queue, item);
+                }
+            }
+            std::list::push(queue, batch);
+            let updated_counters = record AsyncCounters {
+                batches_enqueued: counters.batches_enqueued + 1,
+                batches_processed: counters.batches_processed,
+                batches_failed: counters.batches_failed,
+                batches_retried: counters.batches_retried,
+                batches_dropped: counters.batches_dropped + dropped,
+                turns_persisted_at_eviction: counters.turns_persisted_at_eviction + persisted,
+                wal_duplicates_skipped: counters.wal_duplicates_skipped + duplicates,
+                persistence_failures: counters.persistence_failures,
+                persistence_retries: counters.persistence_retries,
+                turns_processed: counters.turns_processed,
+            };
+            out = Ok(record AsyncPipelineState {
+                max_workers: state.max_workers,
+                queue_size: state.queue_size,
+                queue: queue,
+                wal: wal,
+                cursors: cursors,
+                counters: updated_counters,
+                last_error: state.last_error,
+            });
+        }
+    }
+    return out;
+}
+
+// Consumes the oldest batch, modelling the worker's one-retry policy:
+// first_succeeds == false triggers the idempotent retry; retry_succeeds
+// decides between batches_retried and batches_failed.
+fn process_next(
+    state: AsyncPipelineState,
+    first_succeeds: Boolean,
+    retry_succeeds: Boolean
+) -> Result<AsyncPipelineState, Text> {
+    let out: Result<AsyncPipelineState, Text> = Error("no queued batch");
+    if std::list::len(state.queue) > 0 {
+        let batch = std::list::get(state.queue, 0);
+        let queue: List<QueuedBatch> = [];
+        let i = 1;
+        while i < std::list::len(state.queue) {
+            std::list::push(queue, std::list::get(state.queue, i));
+            i = i + 1;
+        }
+        let counters = state.counters;
+        let processed = 0;
+        let failed = 0;
+        let retried = 0;
+        let turns_processed = 0;
+        let last_error = state.last_error;
+        if first_succeeds {
+            processed = 1;
+            turns_processed = batch.turn_count;
+        } else {
+            last_error = "batch " + batch.batch_id + " failed";
+            if retry_succeeds {
+                retried = 1;
+                processed = 1;
+                turns_processed = batch.turn_count;
+            } else {
+                failed = 1;
+            }
+        }
+        let updated_counters = record AsyncCounters {
+            batches_enqueued: counters.batches_enqueued,
+            batches_processed: counters.batches_processed + processed,
+            batches_failed: counters.batches_failed + failed,
+            batches_retried: counters.batches_retried + retried,
+            batches_dropped: counters.batches_dropped,
+            turns_persisted_at_eviction: counters.turns_persisted_at_eviction,
+            wal_duplicates_skipped: counters.wal_duplicates_skipped,
+            persistence_failures: counters.persistence_failures,
+            persistence_retries: counters.persistence_retries,
+            turns_processed: counters.turns_processed + turns_processed,
+        };
+        out = Ok(record AsyncPipelineState {
+            max_workers: state.max_workers,
+            queue_size: state.queue_size,
+            queue: queue,
+            wal: state.wal,
+            cursors: state.cursors,
+            counters: updated_counters,
+            last_error: last_error,
+        });
+    }
+    return out;
+}
+
+// Reports a persistence failure without silently discarding it: mirrors the
+// three-attempt loop (two retries, one final failure) of _persist_turn_reliably.
+fn record_persistence_failure(state: AsyncPipelineState, message: Text) -> AsyncPipelineState {
+    let counters = state.counters;
+    return record AsyncPipelineState {
+        max_workers: state.max_workers,
+        queue_size: state.queue_size,
+        queue: state.queue,
+        wal: state.wal,
+        cursors: state.cursors,
+        counters: record AsyncCounters {
+            batches_enqueued: counters.batches_enqueued,
+            batches_processed: counters.batches_processed,
+            batches_failed: counters.batches_failed,
+            batches_retried: counters.batches_retried,
+            batches_dropped: counters.batches_dropped,
+            turns_persisted_at_eviction: counters.turns_persisted_at_eviction,
+            wal_duplicates_skipped: counters.wal_duplicates_skipped,
+            persistence_failures: counters.persistence_failures + 1,
+            persistence_retries: counters.persistence_retries + 2,
+            turns_processed: counters.turns_processed,
+        },
+        last_error: message,
+    };
+}
+
+fn wal_contains(state: AsyncPipelineState, event_id: Text) -> Boolean {
+    return find_wal_event(state.wal, event_id) >= 0;
+}
+
+fn queued_event_ids(state: AsyncPipelineState) -> List<Text> {
+    let out: List<Text> = [];
+    for batch in state.queue {
+        for event_id in batch.event_ids {
+            std::list::push(out, event_id);
+        }
+    }
+    return out;
+}
+
+// Invariant: every event referenced by a queued batch is already durable in
+// the WAL (WAL-write-before-extraction).
+fn wal_durability_intact(state: AsyncPipelineState) -> Boolean {
+    let ok = true;
+    for event_id in queued_event_ids(state) {
+        if !wal_contains(state, event_id) {
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+// -- helpers / tests -------------------------------------------------------
+
+fn state_value(result: Result<AsyncPipelineState, Text>) -> AsyncPipelineState {
+    let out = record AsyncPipelineState {
+        max_workers: 1,
+        queue_size: 1,
+        queue: empty_queue(),
+        wal: empty_wal(),
+        cursors: empty_cursors(),
+        counters: zero_counters(),
+        last_error: "",
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn state_error(result: Result<AsyncPipelineState, Text>) -> Boolean {
+    let is_error = false;
+    match result {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error;
+}
+
+fn single_turn(turn_id: Text) -> List<WorkerTurn> {
+    let turns: List<WorkerTurn> = [worker_turn(turn_id, "USER", "content-" + turn_id, 0)];
+    return turns;
+}
+
+fn test_pipeline_new_validates_bounds() -> Boolean {
+    return state_error(pipeline_new(0, 1))
+        && state_error(pipeline_new(1, 0))
+        && state_error(pipeline_new(-1, -1))
+        && !state_error(pipeline_new(2, 4));
+}
+
+fn test_enqueue_writes_wal_before_queue() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let next = state_value(enqueue_evicted_turns(state, "u1", single_turn("t1")));
+    let entry = std::list::get(next.wal, 0);
+    let batch = std::list::get(next.queue, 0);
+    return std::list::len(next.wal) == 1
+        && std::list::len(next.queue) == 1
+        && entry.event_id == "u1:t1"
+        && entry.turn_index == 0
+        && entry.raw_ref == "wal://u1/0"
+        && std::text::length(entry.content_hash) == 64
+        && std::text::join(batch.event_ids, "|") == "u1:t1"
+        && wal_durability_intact(next)
+        && next.counters.batches_enqueued == 1
+        && next.counters.turns_persisted_at_eviction == 1;
+}
+
+fn test_event_id_is_idempotent_and_skips_duplicate_wal_rows() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let once = state_value(enqueue_evicted_turns(state, "u1", single_turn("t1")));
+    let twice = state_value(enqueue_evicted_turns(once, "u1", single_turn("t1")));
+    return std::list::len(twice.wal) == 1
+        && twice.counters.turns_persisted_at_eviction == 1
+        && twice.counters.wal_duplicates_skipped == 1
+        && twice.counters.batches_enqueued == 2
+        && std::list::len(twice.queue) == 2
+        && std::text::join(std::list::get(twice.queue, 0).event_ids, "|") == "u1:t1"
+        && std::text::join(std::list::get(twice.queue, 1).event_ids, "|") == "u1:t1";
+}
+
+fn test_queue_drops_oldest_and_keeps_wal_durability() -> Boolean {
+    let state = state_value(pipeline_new(2, 1));
+    let s1 = state_value(enqueue_evicted_turns(state, "u1", single_turn("t0")));
+    let s2 = state_value(enqueue_evicted_turns(s1, "u1", single_turn("t1")));
+    let s3 = state_value(enqueue_evicted_turns(s2, "u1", single_turn("t2")));
+    let s4 = state_value(enqueue_evicted_turns(s3, "u1", single_turn("t3")));
+    let queued = std::text::join(queued_event_ids(s4), "|");
+    return std::list::len(s4.queue) == 2
+        && queued == "u1:t2|u1:t3"
+        && s4.counters.batches_enqueued == 4
+        && s4.counters.batches_dropped == 2
+        && std::list::len(s4.wal) == 4
+        && wal_contains(s4, "u1:t0")
+        && wal_contains(s4, "u1:t1")
+        && wal_contains(s4, "u1:t2")
+        && wal_contains(s4, "u1:t3")
+        && wal_durability_intact(s4);
+}
+
+fn test_bounded_queue_depth_is_never_exceeded() -> Boolean {
+    let state = state_value(pipeline_new(3, 2));
+    let s1 = state_value(enqueue_evicted_turns(state, "u", single_turn("a")));
+    let s2 = state_value(enqueue_evicted_turns(s1, "u", single_turn("b")));
+    let s3 = state_value(enqueue_evicted_turns(s2, "u", single_turn("c")));
+    let s4 = state_value(enqueue_evicted_turns(s3, "u", single_turn("d")));
+    let s5 = state_value(enqueue_evicted_turns(s4, "u", single_turn("e")));
+    return std::list::len(s5.queue) == 3
+        && s5.counters.batches_dropped == 2
+        && std::text::join(queued_event_ids(s5), "|") == "u:c|u:d|u:e"
+        && wal_durability_intact(s5);
+}
+
+fn test_turn_index_is_monotonic_and_namespaced() -> Boolean {
+    let state = state_value(pipeline_new(8, 1));
+    let s1 = state_value(enqueue_evicted_turns(state, "alpha", single_turn("x")));
+    let s2 = state_value(enqueue_evicted_turns(s1, "beta", single_turn("x")));
+    let s3 = state_value(enqueue_evicted_turns(s2, "alpha", single_turn("y")));
+    let alpha_x = std::list::get(s3.wal, 0);
+    let beta_x = std::list::get(s3.wal, 1);
+    let alpha_y = std::list::get(s3.wal, 2);
+    return alpha_x.event_id == "alpha:x" && alpha_x.turn_index == 0
+        && beta_x.event_id == "beta:x" && beta_x.turn_index == 0
+        && alpha_y.event_id == "alpha:y" && alpha_y.turn_index == 1
+        && alpha_y.raw_ref == "wal://alpha/1";
+}
+
+fn test_turn_without_id_allocates_monotonic_event_id() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let turns: List<WorkerTurn> = [
+        worker_turn("", "USER", "one", 1),
+        worker_turn("", "ASSISTANT", "two", 2),
+    ];
+    let next = state_value(enqueue_evicted_turns(state, "u", turns));
+    return std::list::len(next.wal) == 2
+        && std::list::get(next.wal, 0).event_id == "u:0"
+        && std::list::get(next.wal, 1).event_id == "u:1"
+        && std::list::get(next.wal, 1).turn_index == 1;
+}
+
+fn test_process_next_retries_once_then_counts() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let s1 = state_value(enqueue_evicted_turns(state, "u", single_turn("t1")));
+    let s2 = state_value(enqueue_evicted_turns(s1, "u", single_turn("t2")));
+    let s3 = state_value(enqueue_evicted_turns(s2, "u", single_turn("t3")));
+    let s4 = state_value(process_next(s3, true, false));
+    let s5 = state_value(process_next(s4, false, true));
+    let s6 = state_value(process_next(s5, false, false));
+    return std::list::len(s6.queue) == 0
+        && s6.counters.batches_processed == 2
+        && s6.counters.batches_retried == 1
+        && s6.counters.batches_failed == 1
+        && s6.counters.turns_processed == 2
+        && std::text::contains(s6.last_error, "failed");
+}
+
+fn test_process_next_rejects_empty_queue() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    return state_error(process_next(state, true, false));
+}
+
+fn test_persistence_failure_is_reported_not_swallowed() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let failed = record_persistence_failure(state, "NullPointer: injected WAL failure");
+    return failed.counters.persistence_failures == 1
+        && failed.counters.persistence_retries == 2
+        && failed.counters.turns_persisted_at_eviction == 0
+        && std::text::contains(failed.last_error, "injected WAL failure");
+}
+
+fn test_enqueue_rejects_invalid_inputs() -> Boolean {
+    let state = state_value(pipeline_new(4, 1));
+    let turns: List<WorkerTurn> = [];
+    return state_error(enqueue_evicted_turns(state, "", turns))
+        && state_error(enqueue_evicted_turns(state, "   ", turns));
+}
+
+fn test_empty_turn_batch_still_enters_queue_bounded() -> Boolean {
+    let state = state_value(pipeline_new(2, 1));
+    let turns: List<WorkerTurn> = [];
+    let s1 = state_value(enqueue_evicted_turns(state, "u", turns));
+    return std::list::len(s1.queue) == 1
+        && std::list::len(std::list::get(s1.queue, 0).event_ids) == 0
+        && s1.counters.batches_enqueued == 1
+        && s1.counters.turns_persisted_at_eviction == 0
+        && wal_durability_intact(s1);
+}
