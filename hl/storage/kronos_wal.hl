@@ -1,0 +1,662 @@
+// kronos_wal.hl — fail-closed Kronos episodic WAL contracts and PG v3 helpers.
+//
+// Mirrors:
+//   src/storage/episodic_log.py  (EVENTS_SCHEMA, EPOCH_SUMMARIES_SCHEMA,
+//                                 WAL_META_SCHEMA, EpisodicWAL statements)
+//   src/storage/kronos_wal.py    (KronosEpisodicWAL statements, DSN fail-closed
+//                                 validation, ? -> $N placeholder translation)
+//
+// Helios v4.22.0 std::db exposes pg_exec/pg_query, a native PostgreSQL v3.0
+// wire client (TLS 1.3, SCRAM-SHA-256, MD5, cleartext, trust). The live
+// helpers below are bounded Result<..., Text> wrappers over that client; there
+// is no DuckDB fallback and no implicit backend switch.
+
+import "./text_fold.hl";
+
+const KRONOS_EVENTS_SCHEMA: Text = "CREATE TABLE IF NOT EXISTS events (id VARCHAR PRIMARY KEY, universe_id VARCHAR, turn_index INTEGER, role VARCHAR, content TEXT, timestamp BIGINT, norm_content TEXT)";
+const KRONOS_EPOCH_SUMMARIES_SCHEMA: Text = "CREATE TABLE IF NOT EXISTS epoch_summaries (id VARCHAR PRIMARY KEY, universe_id VARCHAR, level INTEGER, start_turn INTEGER, end_turn INTEGER, summary TEXT, key_entities TEXT, created_at BIGINT)";
+
+const EVENTS_SCHEMA: Text = KRONOS_EVENTS_SCHEMA;
+const EPOCH_SUMMARIES_SCHEMA: Text = KRONOS_EPOCH_SUMMARIES_SCHEMA;
+const WAL_META_SCHEMA: Text = "CREATE TABLE IF NOT EXISTS wal_meta (key VARCHAR PRIMARY KEY, value VARCHAR)";
+const NORM_CONTENT_MIGRATION: Text = "ALTER TABLE events ADD COLUMN IF NOT EXISTS norm_content TEXT";
+const NORM_CONTENT_BACKFILL_KEY: Text = "norm_content_backfill_v1";
+
+struct KronosDsn {
+    dsn: Text,
+    scheme: Text,
+    host: Text,
+    port: Integer,
+    database: Text,
+    user: Text,
+}
+
+fn find_index(text: Text, needle: Text, start: Integer) -> Integer {
+    return text_fold::find_from(text, needle, start);
+}
+
+fn last_index_of(text: Text, needle: Text) -> Integer {
+    let out = -1;
+    let start = 0;
+    let searching = true;
+    while searching {
+        let found = find_index(text, needle, start);
+        if found < 0 {
+            searching = false;
+        } else {
+            out = found;
+            start = found + 1;
+        }
+    }
+    return out;
+}
+
+fn parse_port(raw: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("invalid PostgreSQL port: " + raw);
+    if std::text::trim(raw) == "" {
+        out = Error("PostgreSQL port must not be empty");
+    } else {
+        match std::text::parse_int(std::text::trim(raw)) {
+            case Ok(port): {
+                if port < 1 || port > 65535 {
+                    out = Error("PostgreSQL port must be in 1..=65535: " + raw);
+                } else {
+                    out = Ok(port);
+                }
+            }
+            case Error(reason): {
+                out = Error("invalid PostgreSQL port '" + raw + "': " + reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn parse_dsn(raw: Text) -> Result<KronosDsn, Text> {
+    let out: Result<KronosDsn, Text> = Error(
+        "SYNAP_KRONOS_DSN must be set when SYNAP_STORAGE_BACKEND=kronos"
+    );
+    let trimmed = std::text::trim(raw);
+    if trimmed == "" {
+        out = Error("SYNAP_KRONOS_DSN must be set when SYNAP_STORAGE_BACKEND=kronos");
+    } else {
+        let scheme = "";
+        let rest = "";
+        let known = false;
+        if std::text::starts_with(trimmed, "postgresql://") {
+            scheme = "postgresql";
+            rest = std::text::slice(trimmed, 13, std::text::length(trimmed));
+            known = true;
+        } else if std::text::starts_with(trimmed, "postgres://") {
+            scheme = "postgres";
+            rest = std::text::slice(trimmed, 11, std::text::length(trimmed));
+            known = true;
+        }
+        if !known {
+            out = Error(
+                "SYNAP_KRONOS_DSN must be a PostgreSQL URI (postgres:// or postgresql://): "
+                    + raw
+            );
+        } else {
+            let query = find_index(rest, "?", 0);
+            if query >= 0 {
+                rest = std::text::slice(rest, 0, query);
+            }
+            let slash = find_index(rest, "/", 0);
+            if slash < 0 {
+                out = Error("PostgreSQL DSN must include /database: " + raw);
+            } else {
+                let authority = std::text::slice(rest, 0, slash);
+                let database = std::text::slice(rest, slash + 1, std::text::length(rest));
+                let user = "";
+                let host_port = authority;
+                let at = last_index_of(authority, "@");
+                let authority_ok = authority != "";
+                if at >= 0 {
+                    let userinfo = std::text::slice(authority, 0, at);
+                    host_port = std::text::slice(authority, at + 1, std::text::length(authority));
+                    let colon_info = find_index(userinfo, ":", 0);
+                    if colon_info >= 0 {
+                        user = std::text::slice(userinfo, 0, colon_info);
+                    } else {
+                        user = userinfo;
+                    }
+                }
+                if !authority_ok {
+                    out = Error("PostgreSQL DSN host must not be empty: " + raw);
+                } else if at >= 0 && user == "" {
+                    out = Error("PostgreSQL DSN user must not be empty: " + raw);
+                } else if database == "" {
+                    out = Error("PostgreSQL DSN database must not be empty: " + raw);
+                } else {
+                    let host = host_port;
+                    let port: Result<Integer, Text> = Ok(5432);
+                    let colon = find_index(host_port, ":", 0);
+                    if colon >= 0 {
+                        host = std::text::slice(host_port, 0, colon);
+                        port = parse_port(std::text::slice(host_port, colon + 1, std::text::length(host_port)));
+                    }
+                    if std::text::trim(host) == "" {
+                        out = Error("PostgreSQL DSN host must not be empty: " + raw);
+                    } else if host != host_port && colon >= 0 && find_index(host, ":", 0) >= 0 {
+                        out = Error("PostgreSQL IPv6 hosts are not supported by this parser: " + raw);
+                    } else {
+                        match port {
+                            case Ok(resolved_port): {
+                                out = Ok(record KronosDsn {
+                                    dsn: trimmed,
+                                    scheme: scheme,
+                                    host: host,
+                                    port: resolved_port,
+                                    database: database,
+                                    user: user,
+                                });
+                            }
+                            case Error(reason): {
+                                out = Error(reason);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn validate_dsn(raw: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("invalid PostgreSQL DSN");
+    match parse_dsn(raw) {
+        case Ok(parsed): { out = Ok(parsed.dsn); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+fn normalize_backend(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error(
+        "unknown SYNAP_STORAGE_BACKEND '" + raw + "': expected 'duckdb' or 'kronos'"
+    );
+    if value == "" || value == "duckdb" {
+        out = Ok("duckdb");
+    } else if value == "kronos" {
+        out = Ok("kronos");
+    }
+    return out;
+}
+
+// Fail-closed selector: a kronos backend requires a valid DSN; an unknown
+// backend is an error; there is never a silent fallback to DuckDB.
+fn select_backend(backend_raw: Text, dsn_raw: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("unknown storage backend");
+    match normalize_backend(backend_raw) {
+        case Ok(backend): {
+            if backend == "duckdb" {
+                out = Ok("duckdb");
+            } else {
+                match parse_dsn(dsn_raw) {
+                    case Ok(_): { out = Ok("kronos"); }
+                    case Error(reason): { out = Error(reason); }
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+// -- parameterized SQL builders (DuckDB `?` placeholders) ------------------
+
+fn insert_event_sql() -> Text {
+    return "INSERT INTO events (id, universe_id, turn_index, role, content, timestamp, norm_content) VALUES (?, ?, ?, ?, ?, ?, ?)";
+}
+
+fn fetch_turns_sql() -> Text {
+    return "SELECT id, universe_id, turn_index, role, content, timestamp FROM events WHERE universe_id = ? ORDER BY turn_index DESC LIMIT ?";
+}
+
+fn count_events_sql() -> Text {
+    return "SELECT count(*) FROM events";
+}
+
+fn count_events_for_universe_sql() -> Text {
+    return "SELECT count(*) FROM events WHERE universe_id = ?";
+}
+
+fn fetch_event_sql() -> Text {
+    return "SELECT id, universe_id, turn_index, role, content, timestamp FROM events WHERE id = ?";
+}
+
+fn search_verbatim_sql(weights: List<Integer>, exclude_questions: Boolean) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("search_verbatim requires at least one term weight");
+    let count = std::list::len(weights);
+    if count > 0 {
+        let match_exprs: List<Text> = [];
+        let where_exprs: List<Text> = [];
+        let valid = true;
+        let i = 0;
+        while i < count {
+            let weight = std::list::get(weights, i);
+            if weight <= 0 {
+                valid = false;
+            }
+            std::list::push(
+                match_exprs,
+                "CASE WHEN regexp_matches(norm_content, ?::VARCHAR) THEN "
+                    + std::text::from_int(weight) + " ELSE 0 END"
+            );
+            std::list::push(where_exprs, "regexp_matches(norm_content, ?::VARCHAR)");
+            i = i + 1;
+        }
+        if !valid {
+            out = Error("search_verbatim term weights must be positive");
+        } else {
+            let q_filter = "";
+            if exclude_questions {
+                q_filter = " AND NOT (upper(role) = 'USER' AND (trim(content) LIKE '%?' OR trim(content) LIKE '¿%'))";
+            }
+            out = Ok(
+                "SELECT id, universe_id, turn_index, role, content, timestamp, ("
+                    + std::text::join(match_exprs, " + ")
+                    + ") AS match_hits FROM events WHERE universe_id = ?"
+                    + q_filter
+                    + " AND (" + std::text::join(where_exprs, " OR ") + ")"
+                    + " ORDER BY match_hits DESC, turn_index DESC LIMIT ?"
+            );
+        }
+    }
+    return out;
+}
+
+fn fetch_by_turn_indices_sql(count: Integer) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("fetch_by_turn_indices requires count > 0");
+    if count > 0 {
+        let placeholders: List<Text> = [];
+        let i = 0;
+        while i < count {
+            std::list::push(placeholders, "?");
+            i = i + 1;
+        }
+        out = Ok(
+            "SELECT id, universe_id, turn_index, role, content, timestamp FROM events "
+                + "WHERE universe_id = ? AND turn_index IN ("
+                + std::text::join(placeholders, ", ")
+                + ") ORDER BY turn_index ASC"
+        );
+    }
+    return out;
+}
+
+fn append_epoch_summary_sql() -> Text {
+    return "INSERT OR REPLACE INTO epoch_summaries (id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+}
+
+fn fetch_epoch_summaries_sql() -> Text {
+    return "SELECT id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at FROM epoch_summaries WHERE universe_id = ? ORDER BY level DESC, end_turn DESC LIMIT ?";
+}
+
+fn fetch_epoch_summaries_by_level_sql() -> Text {
+    return "SELECT id, universe_id, level, start_turn, end_turn, summary, key_entities, created_at FROM epoch_summaries WHERE universe_id = ? AND level = ? ORDER BY end_turn DESC LIMIT ?";
+}
+
+fn count_epoch_summaries_sql() -> Text {
+    return "SELECT count(*) FROM epoch_summaries WHERE universe_id = ?";
+}
+
+fn count_epoch_summaries_by_level_sql() -> Text {
+    return "SELECT count(*) FROM epoch_summaries WHERE universe_id = ? AND level = ?";
+}
+
+fn backfill_lookup_sql() -> Text {
+    return "SELECT value FROM wal_meta WHERE key = ?";
+}
+
+fn backfill_update_sql() -> Text {
+    return "UPDATE events SET norm_content = lower(strip_accents(content)) WHERE norm_content IS NULL";
+}
+
+fn backfill_mark_sql() -> Text {
+    return "INSERT OR REPLACE INTO wal_meta (key, value) VALUES (?, ?)";
+}
+
+fn init_schema_statements() -> List<Text> {
+    return [
+        EVENTS_SCHEMA,
+        NORM_CONTENT_MIGRATION,
+        EPOCH_SUMMARIES_SCHEMA,
+        WAL_META_SCHEMA,
+    ];
+}
+
+// PostgreSQL v3 wire form: `?` -> `$1..$N` outside single-quoted literals.
+fn pg_sql(sql: Text) -> Text {
+    return text_fold::translate_placeholders(sql);
+}
+
+fn pg_search_verbatim_sql(weights: List<Integer>, exclude_questions: Boolean) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("search_verbatim SQL failed");
+    match search_verbatim_sql(weights, exclude_questions) {
+        case Ok(sql): { out = Ok(pg_sql(sql)); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+// Build a JSON parameter array for std::db::pg_exec / pg_query.
+fn params_json_text(values: List<Text>) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("cannot encode parameter list");
+    let items: List<Text> = [];
+    let i = 0;
+    let count = std::list::len(values);
+    while i < count {
+        std::list::push(items, std::serde::text(std::list::get(values, i)));
+        i = i + 1;
+    }
+    match std::serde::json_encode(std::serde::list(items)) {
+        case Ok(document): { out = Ok(document); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+// -- live std::db PG v3 helpers (net effect only) --------------------------
+
+fn live_exec(dsn: Text, sql: Text, params_json: Text) -> Result<Integer, Text> with net {
+    let out: Result<Integer, Text> = Error("invalid PostgreSQL DSN");
+    match parse_dsn(dsn) {
+        case Ok(parsed): {
+            match std::db::pg_exec(parsed.dsn, pg_sql(sql), params_json) {
+                case Ok(rows): { out = Ok(rows); }
+                case Error(reason): { out = Error(reason); }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn live_query(dsn: Text, sql: Text, params_json: Text) -> Result<Text, Text> with net {
+    let out: Result<Text, Text> = Error("invalid PostgreSQL DSN");
+    match parse_dsn(dsn) {
+        case Ok(parsed): {
+            match std::db::pg_query(parsed.dsn, pg_sql(sql), params_json) {
+                case Ok(body): { out = Ok(body); }
+                case Error(reason): { out = Error(reason); }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn live_init_schema(dsn: Text) -> Result<Integer, Text> with net {
+    let out: Result<Integer, Text> = Error("invalid PostgreSQL DSN");
+    match parse_dsn(dsn) {
+        case Ok(_): {
+            let applied = 0;
+            let failure = "";
+            let statements = init_schema_statements();
+            let i = 0;
+            let count = std::list::len(statements);
+            while i < count && failure == "" {
+                match live_exec(dsn, std::list::get(statements, i), "[]") {
+                    case Ok(_): {
+                        applied = applied + 1;
+                    }
+                    case Error(reason): {
+                        failure = reason;
+                    }
+                }
+                i = i + 1;
+            }
+            if failure == "" {
+                out = Ok(applied);
+            } else {
+                out = Error(failure);
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn text_result_is(result: Result<Text, Text>, wanted: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn text_result_is_error(result: Result<Text, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn int_result_is(result: Result<Integer, Text>, wanted: Integer) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn int_result_is_error(result: Result<Integer, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn test_schema_constants_match_wal_columns() -> Boolean {
+    return std::text::contains(EVENTS_SCHEMA, "CREATE TABLE IF NOT EXISTS events")
+        && std::text::contains(EVENTS_SCHEMA, "norm_content TEXT")
+        && std::text::contains(EPOCH_SUMMARIES_SCHEMA, "CREATE TABLE IF NOT EXISTS epoch_summaries")
+        && std::text::contains(EPOCH_SUMMARIES_SCHEMA, "key_entities TEXT")
+        && std::text::contains(WAL_META_SCHEMA, "CREATE TABLE IF NOT EXISTS wal_meta")
+        && std::text::contains(NORM_CONTENT_MIGRATION, "ADD COLUMN IF NOT EXISTS norm_content")
+        && NORM_CONTENT_BACKFILL_KEY == "norm_content_backfill_v1"
+        && std::list::len(init_schema_statements()) == 4;
+}
+
+fn test_parse_dsn_accepts_postgres_and_postgresql() -> Boolean {
+    let out = false;
+    match parse_dsn("postgresql://root:testpass@127.0.0.1:5432/kronos") {
+        case Ok(parsed): {
+            out = parsed.scheme == "postgresql"
+                && parsed.host == "127.0.0.1"
+                && parsed.port == 5432
+                && parsed.database == "kronos"
+                && parsed.user == "root";
+        }
+        case Error(_): { out = false; }
+    }
+    match parse_dsn("postgres://kronos@localhost/db") {
+        case Ok(parsed): {
+            out = out
+                && parsed.scheme == "postgres"
+                && parsed.host == "localhost"
+                && parsed.port == 5432
+                && parsed.database == "db"
+                && parsed.user == "kronos";
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_parse_dsn_strips_query_and_defaults_port() -> Boolean {
+    let out = false;
+    match parse_dsn("postgres://127.0.0.1/kronos?sslmode=disable&connect_timeout=5") {
+        case Ok(parsed): {
+            out = parsed.host == "127.0.0.1"
+                && parsed.port == 5432
+                && parsed.database == "kronos"
+                && parsed.user == "";
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_parse_dsn_rejects_malformed() -> Boolean {
+    return text_result_is_error(validate_dsn(""))
+        && text_result_is_error(validate_dsn("   "))
+        && text_result_is_error(validate_dsn("sqlite:///tmp/x.db"))
+        && text_result_is_error(validate_dsn("postgres://localhost"))
+        && text_result_is_error(validate_dsn("postgres://localhost/"))
+        && text_result_is_error(validate_dsn("postgres://:5432/db"))
+        && text_result_is_error(validate_dsn("postgres://localhost:99999/db"))
+        && text_result_is_error(validate_dsn("postgres://localhost:abc/db"))
+        && text_result_is_error(validate_dsn("postgres://@localhost/db"));
+}
+
+fn test_validate_dsn_trims_whitespace() -> Boolean {
+    return text_result_is(
+        validate_dsn("  postgres://root:testpass@127.0.0.1:55439/kronos  "),
+        "postgres://root:testpass@127.0.0.1:55439/kronos"
+    );
+}
+
+fn test_select_backend_is_fail_closed() -> Boolean {
+    return text_result_is(select_backend("", ""), "duckdb")
+        && text_result_is(select_backend(" DuckDB ", ""), "duckdb")
+        && text_result_is(select_backend("kronos", "postgres://root:pw@127.0.0.1:5432/kronos"), "kronos")
+        && text_result_is_error(select_backend("kronos", ""))
+        && text_result_is_error(select_backend("kronos", "sqlite:///tmp/x"))
+        && text_result_is_error(select_backend("sqlite", "postgres://root:pw@127.0.0.1:5432/kronos"));
+}
+
+fn test_insert_and_fetch_builders_translate_to_pg() -> Boolean {
+    let insert_pg = pg_sql(insert_event_sql());
+    let turns_pg = pg_sql(fetch_turns_sql());
+    let event_pg = pg_sql(fetch_event_sql());
+    return std::text::contains(insert_pg, "VALUES ($1, $2, $3, $4, $5, $6, $7)")
+        && std::text::contains(turns_pg, "universe_id = $1")
+        && std::text::contains(turns_pg, "LIMIT $2")
+        && std::text::contains(event_pg, "id = $1")
+        && std::text::contains(count_events_sql(), "count(*) FROM events")
+        && std::text::contains(count_events_for_universe_sql(), "universe_id = ?");
+}
+
+fn test_search_builder_mirrors_episodic_wal() -> Boolean {
+    let out = false;
+    let weights: List<Integer> = [3, 1];
+    match search_verbatim_sql(weights, true) {
+        case Ok(sql): {
+            out = std::text::contains(sql, "regexp_matches(norm_content, ?::VARCHAR) THEN 3")
+                && std::text::contains(sql, "regexp_matches(norm_content, ?::VARCHAR) THEN 1")
+                && std::text::contains(sql, "LIKE '%?'")
+                && std::text::contains(sql, "LIKE '¿%'")
+                && std::text::contains(sql, "match_hits DESC, turn_index DESC");
+            let pg = pg_sql(sql);
+            out = out
+                && std::text::contains(pg, "LIKE '%?'")
+                && std::text::contains(pg, "LIKE '¿%'")
+                && std::text::contains(pg, "$1")
+                && std::text::contains(pg, "$5");
+        }
+        case Error(_): { out = false; }
+    }
+    let no_weights: List<Integer> = [];
+    return out
+        && text_result_is_error(search_verbatim_sql(no_weights, true))
+        && text_result_is_error(search_verbatim_sql([0], false));
+}
+
+fn test_search_builder_without_question_filter() -> Boolean {
+    let out = false;
+    let weights: List<Integer> = [1];
+    match search_verbatim_sql(weights, false) {
+        case Ok(sql): {
+            out = !std::text::contains(sql, "LIKE '%?'")
+                && std::text::contains(sql, "WHERE universe_id = ? AND (regexp_matches");
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_fetch_by_turn_indices_builder_placeholders() -> Boolean {
+    let out = false;
+    match fetch_by_turn_indices_sql(3) {
+        case Ok(sql): {
+            out = std::text::contains(sql, "universe_id = ? AND turn_index IN (?, ?, ?)")
+                && std::text::contains(sql, "ORDER BY turn_index ASC");
+        }
+        case Error(_): { out = false; }
+    }
+    return out
+        && text_result_is_error(fetch_by_turn_indices_sql(0))
+        && text_result_is_error(fetch_by_turn_indices_sql(-2));
+}
+
+fn test_epoch_summary_builders() -> Boolean {
+    let pg = pg_sql(fetch_epoch_summaries_by_level_sql());
+    return std::text::contains(pg_sql(append_epoch_summary_sql()), "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)")
+        && std::text::contains(pg_sql(fetch_epoch_summaries_sql()), "level DESC, end_turn DESC LIMIT $2")
+        && std::text::contains(pg, "universe_id = $1 AND level = $2")
+        && std::text::contains(pg, "LIMIT $3")
+        && std::text::contains(count_epoch_summaries_by_level_sql(), "level = ?");
+}
+
+fn test_backfill_builders() -> Boolean {
+    return std::text::contains(backfill_lookup_sql(), "FROM wal_meta WHERE key = ?")
+        && std::text::contains(backfill_update_sql(), "lower(strip_accents(content))")
+        && std::text::contains(backfill_mark_sql(), "INSERT OR REPLACE INTO wal_meta");
+}
+
+fn test_params_json_text_builds_array() -> Boolean {
+    let out = false;
+    let values: List<Text> = ["a", "b"];
+    match params_json_text(values) {
+        case Ok(document): {
+            out = std::text::contains(document, "\"a\"")
+                && std::text::contains(document, "\"b\"")
+                && std::text::starts_with(document, "[");
+        }
+        case Error(_): { out = false; }
+    }
+    let empty: List<Text> = [];
+    match params_json_text(empty) {
+        case Ok(document): { out = out && document == "[]"; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_live_exec_rejects_invalid_dsn_before_network() -> Boolean with net {
+    let out = false;
+    match live_exec("sqlite:///tmp/x.db", "SELECT 1", "[]") {
+        case Ok(_): { out = false; }
+        case Error(reason): { out = std::text::contains(reason, "PostgreSQL URI"); }
+    }
+    match live_query("", "SELECT 1", "[]") {
+        case Ok(_): { out = false; }
+        case Error(reason): { out = out && std::text::contains(reason, "SYNAP_KRONOS_DSN"); }
+    }
+    match live_init_schema("http://localhost") {
+        case Ok(_): { out = false; }
+        case Error(_): { out = out; }
+    }
+    return out;
+}

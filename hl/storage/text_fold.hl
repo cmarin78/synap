@@ -1,0 +1,220 @@
+// text_fold.hl — deterministic text normalization and SQL helpers.
+//
+// Mirrors:
+//   src/storage/episodic_log.py::fold_text       (NFKD + strip marks + lower)
+//   src/storage/episodic_log.py::_like_pattern   (re.escape + %/_ wildcards)
+//   src/storage/kronos_wal.py::_translate_placeholders (? -> $N outside literals)
+//
+// Helios std::text::to_lower is Unicode-aware; accent folding is an explicit
+// Spanish/Latin-1 map because the platform exposes no NFKD normalizer. The
+// fold is deterministic and idempotent.
+
+fn fold_accents(text: Text, variants: List<Text>, replacement: Text) -> Text {
+    let out = text;
+    let i = 0;
+    let count = std::list::len(variants);
+    while i < count {
+        out = std::text::replace(out, std::list::get(variants, i), replacement);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn fold_text(text: Text) -> Text {
+    let out = std::text::to_lower(text);
+    out = fold_accents(out, ["á", "à", "â", "ä", "ã", "å"], "a");
+    out = fold_accents(out, ["é", "è", "ê", "ë"], "e");
+    out = fold_accents(out, ["í", "ì", "î", "ï"], "i");
+    out = fold_accents(out, ["ó", "ò", "ô", "ö", "õ"], "o");
+    out = fold_accents(out, ["ú", "ù", "û", "ü"], "u");
+    out = fold_accents(out, ["ñ"], "n");
+    out = fold_accents(out, ["ç"], "c");
+    out = fold_accents(out, ["ý", "ÿ"], "y");
+    return out;
+}
+
+// -- SQL placeholder translation ------------------------------------------
+
+fn find_from(text: Text, needle: Text, start: Integer) -> Integer {
+    let out = -1;
+    if start >= 0 && start <= std::text::length(text) {
+        match std::text::index_of_from(text, needle, start) {
+            case Ok(index): { out = index; }
+            case Error(_): { out = -1; }
+        }
+    }
+    return out;
+}
+
+fn char_at(text: Text, index: Integer) -> Text {
+    let out = "";
+    if index >= 0 && index < std::text::length(text) {
+        out = std::text::slice(text, index, index + 1);
+    }
+    return out;
+}
+
+fn translate_placeholders(sql: Text) -> Text {
+    let out = "";
+    let size = std::text::length(sql);
+    let i = 0;
+    let ordinal = 0;
+    while i < size {
+        let quote = find_from(sql, "'", i);
+        let question = find_from(sql, "?", i);
+        if quote < 0 && question < 0 {
+            out = out + std::text::slice(sql, i, size);
+            i = size;
+        } else if quote >= 0 && (question < 0 || quote < question) {
+            let closing = find_from(sql, "'", quote + 1);
+            let closed = false;
+            while closing >= 0 && !closed {
+                if closing + 1 < size && char_at(sql, closing + 1) == "'" {
+                    // SQL doubled quote: the literal continues.
+                    closing = find_from(sql, "'", closing + 2);
+                } else {
+                    out = out + std::text::slice(sql, i, closing + 1);
+                    i = closing + 1;
+                    closed = true;
+                }
+            }
+            if !closed {
+                // Unterminated literal: preserve the remainder verbatim.
+                out = out + std::text::slice(sql, i, size);
+                i = size;
+            }
+        } else {
+            out = out + std::text::slice(sql, i, question);
+            ordinal = ordinal + 1;
+            out = out + "$" + std::text::from_int(ordinal);
+            i = question + 1;
+        }
+    }
+    return out;
+}
+
+// -- LIKE-pattern compatibility -------------------------------------------
+
+// Character set Python's re.escape() prefixes with a backslash (3.7+).
+fn regex_escape_chars() -> List<Text> {
+    return [
+        " ", "#", "$", "&", "(", ")", "*", "+", "-", ".", "?", "[", "\\",
+        "]", "^", "{", "|", "}", "~", "\t", "\n", "\r", "\x0b", "\x0c",
+    ];
+}
+
+fn like_special_chars() -> List<Text> {
+    let out = regex_escape_chars();
+    std::list::push(out, "%");
+    std::list::push(out, "_");
+    return out;
+}
+
+fn next_like_special(text: Text, start: Integer) -> Integer {
+    let out = -1;
+    let specials = like_special_chars();
+    let i = 0;
+    let count = std::list::len(specials);
+    while i < count {
+        let found = find_from(text, std::list::get(specials, i), start);
+        if found >= 0 && (out < 0 || found < out) {
+            out = found;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn like_pattern(term: Text) -> Text {
+    let out = "";
+    let size = std::text::length(term);
+    let i = 0;
+    while i <= size {
+        let position = next_like_special(term, i);
+        if position < 0 {
+            out = out + std::text::slice(term, i, size);
+            i = size + 1;
+        } else {
+            out = out + std::text::slice(term, i, position);
+            let ch = char_at(term, position);
+            if ch == "%" {
+                out = out + ".*";
+            } else if ch == "_" {
+                out = out + ".";
+            } else {
+                out = out + "\\" + ch;
+            }
+            i = position + 1;
+            if i == size {
+                // A trailing special was consumed; finish with the loop guard.
+                i = size + 1;
+            }
+        }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_fold_text_lowercases_and_folds_spanish_accents() -> Boolean {
+    return fold_text("CAFÉ NAÏVE") == "cafe naive"
+        && fold_text("¡HOLA, NIÑO!") == "¡hola, nino!"
+        && fold_text("ÁÉÍÓÚÜÑ") == "aeiouun"
+        && fold_text("¿Qué altitud…?") == "¿que altitud…?";
+}
+
+fn test_fold_text_is_deterministic_and_idempotent() -> Boolean {
+    let once = fold_text("  Corrupción de Credenciales  ");
+    return once == "  corrupcion de credenciales  "
+        && fold_text(once) == once
+        && fold_text("") == "";
+}
+
+fn test_translate_placeholders_numbers_ordinals() -> Boolean {
+    return translate_placeholders("WHERE a = ? AND b = ?") == "WHERE a = $1 AND b = $2"
+        && translate_placeholders("SELECT ?") == "SELECT $1"
+        && translate_placeholders("SELECT 1") == "SELECT 1"
+        && translate_placeholders("") == "";
+}
+
+fn test_translate_placeholders_skips_single_quoted_literals() -> Boolean {
+    return translate_placeholders("trim(content) LIKE '%?' OR trim(content) LIKE '¿%' AND x = ?")
+            == "trim(content) LIKE '%?' OR trim(content) LIKE '¿%' AND x = $1"
+        && translate_placeholders("SELECT 'a?b' , ? , 'c?'")
+            == "SELECT 'a?b' , $1 , 'c?'";
+}
+
+fn test_translate_placeholders_honors_doubled_quotes() -> Boolean {
+    return translate_placeholders("SELECT 'it''s ?' WHERE x = ?")
+            == "SELECT 'it''s ?' WHERE x = $1"
+        && translate_placeholders("SELECT 'a''b''?''c' , ?")
+            == "SELECT 'a''b''?''c' , $1";
+}
+
+fn test_translate_placeholders_handles_unterminated_literal() -> Boolean {
+    return translate_placeholders("SELECT 'unterminated ?") == "SELECT 'unterminated ?";
+}
+
+fn test_translate_placeholders_handles_unicode_literals() -> Boolean {
+    return translate_placeholders("SELECT 'café?' WHERE x = ?")
+        == "SELECT 'café?' WHERE x = $1";
+}
+
+fn test_like_pattern_matches_python_re_escape() -> Boolean {
+    return like_pattern("cafe") == "cafe"
+        && like_pattern("a.b") == "a\\.b"
+        && like_pattern("50%_x") == "50.*.x"
+        && like_pattern("a-b (c)") == "a\\-b\\ \\(c\\)"
+        && like_pattern("[x]+") == "\\[x\\]\\+"
+        && like_pattern("a?b") == "a\\?b"
+        && like_pattern("x|y^z$") == "x\\|y\\^z\\$"
+        && like_pattern("a\\b") == "a\\\\b";
+}
+
+fn test_like_pattern_preserves_wildcard_semantics() -> Boolean {
+    let pattern = like_pattern("cafe%naive");
+    return std::regex::is_match(pattern, "cafe and naive")
+        && !std::regex::is_match(pattern, "decaf")
+        && std::regex::is_match(like_pattern("a_b"), "axb")
+        && !std::regex::is_match(like_pattern("a_b"), "ab");
+}
