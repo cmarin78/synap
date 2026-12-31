@@ -24,7 +24,12 @@ if [[ "$BUILD" -eq 1 ]]; then
   mkdir -p "$ROOT/target"
   for f in "${HL_FILES[@]}"; do
     if grep -qE '^fn main\(' "$f"; then
+      rel="${f#$ROOT/hl/}"
       name="$(basename "$f" .hl)"
+      # hl/gateway/main.hl is the synap-gateway entry point.
+      if [[ "$rel" == "gateway/main.hl" ]]; then
+        name="gateway"
+      fi
       echo "building target/synap-${name} from ${f#$ROOT/}"
       helios build "$f" -o "$ROOT/target/synap-${name}"
     fi

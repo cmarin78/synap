@@ -1,0 +1,294 @@
+// static.hl — static UI serving with fail-closed traversal and symlink
+// guards.
+
+import json_util;
+import config;
+
+fn static_error_reply(status: Integer, message: Text) -> config::Reply {
+    return config::json_reply(status, "{\"error\":" + json_util::json_quote(message) + "}");
+}
+
+fn is_symlink_error(reason: Text) -> Boolean {
+    if std::text::contains(reason, "symbolic links") {
+        return true;
+    }
+    if std::text::contains(reason, "Too many levels") {
+        return true;
+    }
+    return false;
+}
+
+// Walk every prefix under the static root with O_NOFOLLOW semantics:
+// from_mmap refuses symlinks anywhere in the prefix, so a symlink inside the
+// root can never escape to a file outside it. Intermediate prefixes must be
+// real directories (from_mmap answers "not a regular file"); the final file
+// may be an empty regular file. Any other failure fails closed.
+fn path_within_root(root: Text, parts: List<Text>) -> Boolean with fs {
+    let acc = root;
+    let total = std::list::len(parts);
+    let i = 0;
+    while i < total {
+        acc = acc + "/" + std::list::get(parts, i);
+        let last = i + 1 == total;
+        match std::bytes::from_mmap(acc) {
+            case Ok(handle): {
+                std::bytes::free(handle);
+                if !last {
+                    return false;
+                }
+            }
+            case Error(reason): {
+                if is_symlink_error(reason) {
+                    return false;
+                }
+                if last {
+                    if !std::text::contains(reason, "is empty") {
+                        return false;
+                    }
+                } else {
+                    if !std::text::contains(reason, "not a regular file") {
+                        return false;
+                    }
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return true;
+}
+
+fn static_relpath(path: Text) -> Result<Text, Text> {
+    if !std::text::starts_with(path, "/static/") {
+        return Error("not found");
+    }
+    let rel = std::text::slice(path, 8, std::text::length(path));
+    if rel == "" {
+        return Error("not found");
+    }
+    if std::text::starts_with(rel, "/") || std::text::contains(rel, "\\") {
+        return Error("forbidden");
+    }
+    // Fail closed on any percent-encoding (blocks %2e%2e, %2f and %00).
+    if std::text::contains(rel, "%") {
+        return Error("forbidden");
+    }
+    let parts = std::text::split(rel, "/");
+    let i = 0;
+    let count = std::list::len(parts);
+    while i < count {
+        let segment = std::list::get(parts, i);
+        if segment == "" || segment == "." || segment == ".." {
+            return Error("forbidden");
+        }
+        i = i + 1;
+    }
+    return Ok(rel);
+}
+
+fn file_extension(rel: Text) -> Text {
+    let segments = std::text::split(rel, "/");
+    let count = std::list::len(segments);
+    let name = "";
+    if count > 0 {
+        name = std::list::get(segments, count - 1);
+    }
+    let pieces = std::text::split(name, ".");
+    let n = std::list::len(pieces);
+    let out = "";
+    if n > 1 {
+        out = std::text::to_lower(std::list::get(pieces, n - 1));
+    }
+    return out;
+}
+
+fn is_text_asset(rel: Text) -> Boolean {
+    let ext = file_extension(rel);
+    if ext == "html" || ext == "htm" || ext == "css" || ext == "js" || ext == "mjs" {
+        return true;
+    }
+    if ext == "json" || ext == "svg" {
+        return true;
+    }
+    return false;
+}
+
+fn content_type_for(rel: Text) -> Text {
+    let ext = file_extension(rel);
+    if ext == "html" || ext == "htm" {
+        return "text/html; charset=utf-8";
+    }
+    if ext == "css" {
+        return "text/css; charset=utf-8";
+    }
+    if ext == "js" || ext == "mjs" {
+        return "text/javascript; charset=utf-8";
+    }
+    if ext == "json" {
+        return "application/json; charset=utf-8";
+    }
+    if ext == "svg" {
+        return "image/svg+xml";
+    }
+    if ext == "png" {
+        return "image/png";
+    }
+    if ext == "jpg" || ext == "jpeg" {
+        return "image/jpeg";
+    }
+    if ext == "ico" {
+        return "image/x-icon";
+    }
+    if ext == "woff2" {
+        return "font/woff2";
+    }
+    if ext == "webp" {
+        return "image/webp";
+    }
+    return "application/octet-stream";
+}
+
+fn serve_static_file(root: Text, rel: Text, cache_control: Text) -> config::Reply with fs {
+    let parts = std::text::split(rel, "/");
+    if !path_within_root(root, parts) {
+        return static_error_reply(404, "not found");
+    }
+    let full = root + "/" + rel;
+    let headers = [
+        "Content-Type: " + content_type_for(rel),
+        "Cache-Control: " + cache_control,
+    ];
+    if is_text_asset(rel) {
+        match std::filesystem::read_text(full) {
+            case Ok(text): {
+                return record config::Reply {
+                    status: 200,
+                    headers: headers,
+                    body: text,
+                    body_bytes: config::empty_bytes(),
+                    is_binary: false,
+                };
+            }
+            case Error(_): {
+                return static_error_reply(404, "not found");
+            }
+        }
+    }
+    match std::filesystem::read_bytes(full) {
+        case Ok(bytes): {
+            return record config::Reply {
+                status: 200,
+                headers: headers,
+                body: "",
+                body_bytes: bytes,
+                is_binary: true,
+            };
+        }
+        case Error(_): {
+            return static_error_reply(404, "not found");
+        }
+    }
+}
+
+fn static_route(cfg: config::Config, path: Text) -> config::Reply with fs {
+    if path == "/" {
+        return serve_static_file(cfg.static_dir, "index.html", "no-cache");
+    }
+    if path == "/voice" {
+        return serve_static_file(cfg.static_dir, "voice.html", "no-cache");
+    }
+    if path == "/static" {
+        return static_error_reply(404, "not found");
+    }
+    match static_relpath(path) {
+        case Ok(rel): {
+            return serve_static_file(cfg.static_dir, rel, "public, max-age=3600");
+        }
+        case Error(reason): {
+            if reason == "forbidden" {
+                return static_error_reply(403, "forbidden");
+            }
+            return static_error_reply(404, "not found");
+        }
+    }
+}
+
+// -- pure guards and content-type tests ------------------------------------
+
+fn test_static_relpath_accepts_asset() -> Boolean {
+    let out = false;
+    match static_relpath("/static/js/app.js") {
+        case Ok(rel): {
+            out = rel == "js/app.js";
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn test_static_relpath_rejects_traversal() -> Boolean {
+    let dotdot = false;
+    match static_relpath("/static/../secret") {
+        case Ok(_): {
+            dotdot = false;
+        }
+        case Error(reason): {
+            dotdot = reason == "forbidden";
+        }
+    }
+    let encoded = false;
+    match static_relpath("/static/%2e%2e/secret") {
+        case Ok(_): {
+            encoded = false;
+        }
+        case Error(reason): {
+            encoded = reason == "forbidden";
+        }
+    }
+    let backslash = false;
+    match static_relpath("/static/a\\b") {
+        case Ok(_): {
+            backslash = false;
+        }
+        case Error(reason): {
+            backslash = reason == "forbidden";
+        }
+    }
+    let empty_segment = false;
+    match static_relpath("/static/a//b") {
+        case Ok(_): {
+            empty_segment = false;
+        }
+        case Error(reason): {
+            empty_segment = reason == "forbidden";
+        }
+    }
+    let outside = false;
+    match static_relpath("/assets/app.js") {
+        case Ok(_): {
+            outside = false;
+        }
+        case Error(reason): {
+            outside = reason == "not found";
+        }
+    }
+    return dotdot && encoded && backslash && empty_segment && outside;
+}
+
+fn test_file_extension() -> Boolean {
+    return file_extension("js/app.JS") == "js"
+        && file_extension("voice.html") == "html"
+        && file_extension("LICENSE") == "";
+}
+
+fn test_asset_classification() -> Boolean {
+    return is_text_asset("index.html")
+        && is_text_asset("app.mjs")
+        && !is_text_asset("logo.png")
+        && content_type_for("style.css") == "text/css; charset=utf-8"
+        && content_type_for("app.js") == "text/javascript; charset=utf-8"
+        && content_type_for("logo.png") == "image/png"
+        && content_type_for("font.woff2") == "font/woff2"
+        && content_type_for("data.bin") == "application/octet-stream";
+}

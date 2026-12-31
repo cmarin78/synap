@@ -1,0 +1,185 @@
+// main.hl — standalone resident pure-Helios HTTP gateway for Synap.
+//
+// Run:
+//   synap-gateway [--host 127.0.0.1] [--port 8080]
+//                 [--upstream http://127.0.0.1:8000]
+//                 [--gpu-url http://127.0.0.1:8081]
+//                 [--cpu-url http://127.0.0.1:8082]
+//                 [--static-dir src/gateway/static]
+//
+// Hot routes served in-process (zero subprocess spawn per probe):
+//   GET /health              -> gateway liveness
+//   GET /api/cluster/status  -> live GPU/CPU probe, same JSON shape as FastAPI
+//   GET /v1/models           -> served model list from the GPU master
+//   POST /v1/chat/completions -> direct to --gpu-url (bypasses Python FastAPI)
+//   POST /v1/completions      -> direct to --gpu-url (bypasses Python FastAPI)
+//                                ("stream": true streams SSE chunks live)
+//   GET /                    -> static index.html (fail-closed path guard)
+//   GET /voice               -> static voice.html (fail-closed path guard)
+//   GET /static/<relpath>    -> static asset under --static-dir
+// Anything else is transparently reverse-proxied to --upstream (502 JSON
+// fail-closed when the upstream is unreachable). GET /api/tools stays on that
+// path because Python owns the live MCP tool registry.
+//
+// Modules: json_util (pure helpers), config (Config/Reply and CLI env),
+// probes (HTTP probes and status bodies), proxy (reverse proxy and SSE),
+// static (static UI with traversal/symlink guards).
+
+import json_util;
+import config;
+import probes;
+import proxy;
+import static;
+
+fn route(cfg: config::Config, req: Text) -> config::Reply with net, fs {
+    let method = json_util::map_text(req, "method");
+    let path = json_util::map_text(req, "path");
+    let out = config::json_reply(502, proxy::bad_gateway_body("upstream unreachable"));
+    if method == "GET" && path == "/health" {
+        out = config::json_reply(200, probes::health_body(cfg));
+    } else if method == "GET" && path == "/api/cluster/status" {
+        out = config::json_reply(200, probes::cluster_status_body(cfg));
+    } else if method == "GET" && path == "/v1/models" {
+        out = proxy::models_reply(cfg, req);
+    } else if method == "GET" && (path == "/" || path == "/voice" || path == "/static" || std::text::starts_with(path, "/static/")) {
+        out = static::static_route(cfg, path);
+    } else if proxy::is_inference_route(method, path) {
+        out = proxy::proxy_to(cfg.gpu_url, req, "gpu unreachable");
+    } else if method == "GET" && path == "/api/tools" {
+        // Python owns the live MCP tool registry: never fabricate a list here.
+        out = proxy::proxy_reply(cfg, req);
+    } else {
+        out = proxy::proxy_reply(cfg, req);
+    }
+    return out;
+}
+
+fn reply_headers(reply: config::Reply) -> List<Text> {
+    let out: List<Text> = [];
+    let i = 0;
+    let count = std::list::len(reply.headers);
+    while i < count {
+        let line = std::list::get(reply.headers, i);
+        if proxy::safe_header_line(line) {
+            std::list::push(out, line);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn respond(server: Text, req: Text, reply: config::Reply) with net {
+    let id = json_util::map_text(req, "id");
+    if id == "" {
+        return;
+    }
+    let headers = reply_headers(reply);
+    if reply.is_binary {
+        match std::http::respond_async_bytes(server, id, reply.status, headers, reply.body_bytes) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                print("synap-gateway: respond failed: " + reason);
+            }
+        }
+    } else {
+        match std::http::respond_async(server, id, reply.status, headers, reply.body) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                print("synap-gateway: respond failed: " + reason);
+            }
+        }
+    }
+}
+
+fn handle_request(cfg: config::Config, server: Text, req: Text) with net, fs {
+    let method = json_util::map_text(req, "method");
+    let path = json_util::map_text(req, "path");
+    if proxy::is_inference_route(method, path) && proxy::body_wants_stream(json_util::map_text(req, "body")) {
+        match proxy::stream_inference(cfg, server, req, path) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                respond(server, req, config::json_reply(502, proxy::bad_gateway_body(reason)));
+            }
+        }
+    } else {
+        let reply = route(cfg, req);
+        respond(server, req, reply);
+    }
+}
+
+fn main() with net, sys, fs {
+    let argv = std::env::args();
+    let cfg = std::runtime::promote(config::parse_config(argv));
+    let server = match std::http::serve_init(cfg.host, cfg.port) {
+        case Ok(handle): std::runtime::promote(handle);
+        case Error(reason): {
+            print("synap-gateway: cannot listen: " + reason);
+            return;
+        }
+    };
+    match std::process::trap_signal(2) {
+        case Ok(_): {
+        }
+        case Error(_): {
+        }
+    }
+    match std::process::trap_signal(15) {
+        case Ok(_): {
+        }
+        case Error(_): {
+        }
+    }
+    print("synap-gateway listening on http://" + cfg.host + ":" + std::text::join_ints([cfg.port], ""));
+    let running = true;
+    while running {
+        let stop = false;
+        match std::process::check_signal(2) {
+            case Ok(flag): {
+                if flag {
+                    stop = true;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        match std::process::check_signal(15) {
+            case Ok(flag): {
+                if flag {
+                    stop = true;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        if stop {
+            running = false;
+        } else {
+            match std::http::serve_step(server, 100) {
+                case Ok(requests): {
+                    let i = 0;
+                    let count = std::list::len(requests);
+                    while i < count {
+                        let req = std::list::get(requests, i);
+                        handle_request(cfg, server, req);
+                        i = i + 1;
+                    }
+                }
+                case Error(reason): {
+                    print("synap-gateway: step failed: " + reason);
+                    running = false;
+                }
+            }
+        }
+        std::runtime::arena_tick();
+    }
+    match std::http::serve_close(server) {
+        case Ok(_): {
+        }
+        case Error(reason): {
+            print("synap-gateway: close failed: " + reason);
+        }
+    }
+}

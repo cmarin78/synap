@@ -6,253 +6,34 @@
 //   synap-probes model <base_url>   -> {"model": "<alias|path>"} | {"model": null}
 //
 // Fail-closed on invalid arguments, URLs, non-200 responses and non-JSON.
+// Shares fetch_body, probe_slots, bool_text, json_quote and serde helpers
+// with the gateway modules under hl/gateway/.
 
-fn strip_trailing_slashes(url: Text) -> Text {
-    let out = url;
-    while std::text::ends_with(out, "/") {
-        let n = std::text::length(out);
-        if n <= 0 {
-            break;
-        }
-        out = std::text::slice(out, 0, n - 1);
-    }
-    return out;
-}
-
-fn bool_text(flag: Boolean) -> Text {
-    let out = "false";
-    if flag {
-        out = "true";
-    }
-    return out;
-}
-
-fn json_text(value: Text) -> Text {
-    let out = "null";
-    match std::serde::json_encode(value) {
-        case Ok(document): {
-            out = document;
-        }
-        case Error(_): {
-            out = "null";
-        }
-    }
-    return out;
-}
-
-fn json_string(text: Text) -> Text {
-    let out = "\"\"";
-    match std::serde::json_encode(std::serde::text(text)) {
-        case Ok(document): {
-            out = document;
-        }
-        case Error(_): {
-            out = "\"\"";
-        }
-    }
-    return out;
-}
-
-fn is_kind(value: Text, wanted: Text) -> Boolean {
-    let out = false;
-    match std::serde::kind(value) {
-        case Ok(kind): {
-            out = kind == wanted;
-        }
-        case Error(_): {
-            out = false;
-        }
-    }
-    return out;
-}
-
-fn truthy(value: Text) -> Boolean {
-    let kind = match std::serde::kind(value) {
-        case Ok(name): name;
-        case Error(_): return false;
-    };
-    if kind == "null" {
-        return false;
-    }
-    if kind == "boolean" {
-        match std::serde::as_boolean(value) {
-            case Ok(flag): return flag;
-            case Error(_): return false;
-        }
-    }
-    if kind == "integer" {
-        match std::serde::as_integer(value) {
-            case Ok(number): return number != 0;
-            case Error(_): return false;
-        }
-    }
-    if kind == "real" {
-        match std::serde::as_real(value) {
-            case Ok(number): return number != 0.0;
-            case Error(_): return false;
-        }
-    }
-    if kind == "text" {
-        match std::serde::as_text(value) {
-            case Ok(text): return text != "";
-            case Error(_): return false;
-        }
-    }
-    if kind == "list" || kind == "object" {
-        match std::serde::len(value) {
-            case Ok(length): return length > 0;
-            case Error(_): return false;
-        }
-    }
-    return false;
-}
-
-fn member_json(value: Text, key: Text) -> Text {
-    let out = "null";
-    match std::serde::get(value, key) {
-        case Ok(member): {
-            out = json_text(member);
-        }
-        case Error(_): {
-            out = "null";
-        }
-    }
-    return out;
-}
-
-fn member_truthy(value: Text, key: Text) -> Boolean {
-    let out = false;
-    match std::serde::get(value, key) {
-        case Ok(member): {
-            out = truthy(member);
-        }
-        case Error(_): {
-            out = false;
-        }
-    }
-    return out;
-}
-
-fn member_string(value: Text, key: Text) -> Text {
-    let out = "";
-    match std::serde::get(value, key) {
-        case Ok(member): {
-            match std::serde::as_text(member) {
-                case Ok(text): { out = text; }
-                case Error(_): { out = ""; }
-            }
-        }
-        case Error(_): {
-            out = "";
-        }
-    }
-    return out;
-}
-
-fn fetch_body(url: Text) -> Result<Text, Text> with net {
-    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
-    let out: Result<Text, Text> = Error("unreachable");
-    match std::http::request("GET", url, "", headers) {
-        case Ok(answer): {
-            let status = match std::map::get_text(answer, "status") {
-                case Ok(value): value;
-                case Error(_): "";
-            };
-            let code = match std::text::parse_int(status) {
-                case Ok(value): value;
-                case Error(_): -1;
-            };
-            if code == 200 {
-                match std::map::get_text(answer, "body") {
-                    case Ok(body): { out = Ok(body); }
-                    case Error(reason): { out = Error(reason); }
-                }
-            } else {
-                out = Error("the server did not answer 200");
-            }
-        }
-        case Error(reason): {
-            out = Error(reason);
-        }
-    }
-    return out;
-}
+import "./gateway/probes.hl";
+import "./gateway/json_util.hl";
 
 fn health_result(base: Text) -> Text with net {
-    let out = "{\"ok\": false}";
-    match fetch_body(base + "/health") {
-        case Ok(_): {
-            out = "{\"ok\": true}";
-        }
-        case Error(_): {
-            out = "{\"ok\": false}";
-        }
-    }
-    return out;
+    return "{\"ok\": " + json_util::bool_text(probes::probe_health(base)) + "}";
 }
 
 fn slots_result(base: Text) -> Text with net {
-    let out = "[]";
-    match fetch_body(base + "/slots") {
-        case Ok(body): {
-            match std::serde::json_decode(body) {
-                case Ok(root): {
-                    if is_kind(root, "list") {
-                        let count = match std::serde::len(root) {
-                            case Ok(number): number;
-                            case Error(_): -1;
-                        };
-                        if count >= 0 {
-                            out = "[";
-                            let emitted = 0;
-                            let index = 0;
-                            while index < count {
-                                match std::serde::at(root, index) {
-                                    case Ok(slot): {
-                                        if is_kind(slot, "object") {
-                                            if emitted > 0 {
-                                                out = out + ", ";
-                                            }
-                                            let id = member_json(slot, "id");
-                                            let flag = bool_text(member_truthy(slot, "is_processing"));
-                                            let n_ctx = member_json(slot, "n_ctx");
-                                            out = out + "{\"id\": " + id + ", \"is_processing\": " + flag + ", \"n_ctx\": " + n_ctx + "}";
-                                            emitted = emitted + 1;
-                                        }
-                                    }
-                                    case Error(_): {
-                                    }
-                                }
-                                index = index + 1;
-                            }
-                            out = out + "]";
-                        }
-                    }
-                }
-                case Error(_): {
-                }
-            }
-        }
-        case Error(_): {
-        }
-    }
-    return out;
+    return probes::probe_slots(base);
 }
 
 fn model_result(base: Text) -> Text with net {
     let out = "{\"model\": null}";
-    match fetch_body(base + "/props") {
+    match probes::fetch_body(base + "/props") {
         case Ok(body): {
             match std::serde::json_decode(body) {
                 case Ok(props): {
-                    if is_kind(props, "object") {
-                        let alias = member_string(props, "model_alias");
+                    if json_util::is_kind(props, "object") {
+                        let alias = json_util::member_string(props, "model_alias");
                         if alias != "" {
-                            out = "{\"model\": " + json_string(alias) + "}";
+                            out = "{\"model\": " + json_util::json_quote(alias) + "}";
                         } else {
-                            let path = member_string(props, "model_path");
+                            let path = json_util::member_string(props, "model_path");
                             if path != "" {
-                                out = "{\"model\": " + json_string(path) + "}";
+                                out = "{\"model\": " + json_util::json_quote(path) + "}";
                             }
                         }
                     }
@@ -271,10 +52,11 @@ fn main() with net, sys {
     let argv = std::env::args();
     if std::list::len(argv) != 2 {
         print("{\"ok\": false}");
+        std::process::exit(2);
         return;
     }
     let command = std::list::get(argv, 0);
-    let base = strip_trailing_slashes(std::list::get(argv, 1));
+    let base = json_util::strip_trailing_slashes(std::list::get(argv, 1));
     if command == "health" {
         print(health_result(base));
     } else if command == "slots" {
@@ -283,5 +65,6 @@ fn main() with net, sys {
         print(model_result(base));
     } else {
         print("{\"ok\": false}");
+        std::process::exit(2);
     }
 }

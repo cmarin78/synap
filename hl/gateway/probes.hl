@@ -1,0 +1,234 @@
+// probes.hl — HTTP probes and cluster status bodies shared by the gateway
+// and the standalone synap-probes CLI.
+
+import json_util;
+import config;
+
+// -- HTTP probes -----------------------------------------------------------
+
+fn fetch_body(url: Text) -> Result<Text, Text> with net {
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    let out: Result<Text, Text> = Error("unreachable");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let status = json_util::map_text(answer, "status");
+            let code = match std::text::parse_int(status) {
+                case Ok(value): value;
+                case Error(_): -1;
+            };
+            if code == 200 {
+                match std::map::get_text(answer, "body") {
+                    case Ok(body): {
+                        out = Ok(body);
+                    }
+                    case Error(reason): {
+                        out = Error(reason);
+                    }
+                }
+            } else {
+                out = Error("the server did not answer 200");
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn probe_health(base: Text) -> Boolean with net {
+    let out = false;
+    match fetch_body(base + "/health") {
+        case Ok(_): {
+            out = true;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn probe_model(base: Text) -> Text with net {
+    let out = "";
+    let found = false;
+    match fetch_body(base + "/props") {
+        case Ok(body): {
+            match std::json::get(body, "model_alias") {
+                case Ok(alias): {
+                    if alias != "" && alias != "null" {
+                        out = alias;
+                        found = true;
+                    }
+                }
+                case Error(_): {
+                }
+            }
+            if !found {
+                match std::json::get(body, "model_path") {
+                    case Ok(path): {
+                        if path != "" && path != "null" {
+                            out = path;
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_slots(base: Text) -> Text with net {
+    let out = "[]";
+    match fetch_body(base + "/slots") {
+        case Ok(body): {
+            match std::serde::json_decode(body) {
+                case Ok(root): {
+                    if json_util::is_kind(root, "list") {
+                        let count = match std::serde::len(root) {
+                            case Ok(number): number;
+                            case Error(_): -1;
+                        };
+                        if count >= 0 {
+                            out = "[";
+                            let emitted = 0;
+                            let index = 0;
+                            while index < count {
+                                match std::serde::at(root, index) {
+                                    case Ok(slot): {
+                                        if json_util::is_kind(slot, "object") {
+                                            if emitted > 0 {
+                                                out = out + ", ";
+                                            }
+                                            let id = json_util::member_json(slot, "id");
+                                            let flag = json_util::bool_text(json_util::member_truthy(slot, "is_processing"));
+                                            let n_ctx = json_util::member_json(slot, "n_ctx");
+                                            out = out + "{\"id\": " + id + ", \"is_processing\": " + flag + ", \"n_ctx\": " + n_ctx + "}";
+                                            emitted = emitted + 1;
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                                index = index + 1;
+                            }
+                            out = out + "]";
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_prefix_cache(gpu_url: Text, cpu_url: Text) -> Real with net {
+    let cached = 0.0;
+    let processed = 0.0;
+    let urls = [gpu_url + "/metrics", cpu_url + "/metrics"];
+    let i = 0;
+    while i < std::list::len(urls) {
+        let url = std::list::get(urls, i);
+        match fetch_body(url) {
+            case Ok(body): {
+                let lines = std::text::split(body, "\n");
+                let j = 0;
+                while j < std::list::len(lines) {
+                    let line = std::text::trim(std::list::get(lines, j));
+                    if std::text::starts_with(line, "llamacpp:prompt_tokens_cached_total ") {
+                        cached = cached + json_util::metric_value(line);
+                    } else if std::text::starts_with(line, "llamacpp:prompt_tokens_total ") {
+                        processed = processed + json_util::metric_value(line);
+                    }
+                    j = j + 1;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        i = i + 1;
+    }
+    let denominator = cached + processed;
+    let out = 0.0;
+    if denominator > 0.0 {
+        out = json_util::round4(cached / denominator);
+    }
+    return out;
+}
+
+// -- Route bodies ----------------------------------------------------------
+
+fn health_body(cfg: config::Config) -> Text {
+    let out = "{\"status\":\"ok\"";
+    out = out + ",\"engine\":\"synap-gateway-hl\"";
+    out = out + ",\"service\":\"synap-gateway\"";
+    out = out + ",\"target_server\":" + json_util::json_quote(cfg.upstream);
+    out = out + ",\"model\":" + json_util::json_quote(cfg.main_model);
+    out = out + ",\"gpu_master\":" + json_util::json_quote(cfg.gpu_url);
+    out = out + ",\"cpu_pool\":" + json_util::json_quote(cfg.cpu_url);
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + "}";
+    return out;
+}
+
+fn cluster_status_body(cfg: config::Config) -> Text with net {
+    let gpu_ok = probe_health(cfg.gpu_url);
+    let cpu_slots = probe_slots(cfg.cpu_url);
+    let cpu_ok = probe_health(cfg.cpu_url);
+    let gpu_model = "";
+    if gpu_ok {
+        gpu_model = probe_model(cfg.gpu_url);
+    }
+    let cpu_model = "";
+    if cpu_ok {
+        cpu_model = probe_model(cfg.cpu_url);
+    }
+    let gpu_shown = cfg.main_model;
+    let gpu_source = "configured";
+    if gpu_model != "" {
+        gpu_shown = gpu_model;
+        gpu_source = "measured";
+    }
+    let cpu_shown = cfg.worker_model;
+    let cpu_source = "configured";
+    if cpu_model != "" {
+        cpu_shown = cpu_model;
+        cpu_source = "measured";
+    }
+    let hit_rate = probe_prefix_cache(cfg.gpu_url, cfg.cpu_url);
+    let gpu_share = json_util::round4(38.0 / 78.0);
+    let cpu_share = json_util::round4(40.0 / 78.0);
+    let out = "{";
+    out = out + "\"gpu_master\":{";
+    out = out + "\"endpoint\":" + json_util::json_quote(cfg.gpu_url);
+    out = out + ",\"online\":" + json_util::bool_text(gpu_ok);
+    out = out + ",\"model\":" + json_util::json_quote(gpu_shown);
+    out = out + ",\"model_source\":" + json_util::json_quote(gpu_source);
+    out = out + ",\"device\":" + json_util::json_quote(cfg.gpu_label);
+    out = out + ",\"device_source\":\"configured\"}";
+    out = out + ",\"cpu_pool\":{";
+    out = out + "\"endpoint\":" + json_util::json_quote(cfg.cpu_url);
+    out = out + ",\"online\":" + json_util::bool_text(cpu_ok);
+    out = out + ",\"model\":" + json_util::json_quote(cpu_shown);
+    out = out + ",\"model_source\":" + json_util::json_quote(cpu_source);
+    out = out + ",\"device\":" + json_util::json_quote(cfg.cpu_label);
+    out = out + ",\"device_source\":\"configured\"";
+    out = out + ",\"slots\":" + cpu_slots + "}";
+    out = out + ",\"routing\":{";
+    out = out + "\"policy\":\"weighted-fair-queueing\"";
+    out = out + ",\"gpu_master\":{\"endpoint\":" + json_util::json_quote(cfg.gpu_url) + ",\"weight\":38.0,\"share\":" + std::text::from_real(gpu_share) + "}";
+    out = out + ",\"cpu_pool\":{\"endpoint\":" + json_util::json_quote(cfg.cpu_url) + ",\"slots\":4,\"weight\":10.0,\"share\":" + std::text::from_real(cpu_share) + "}";
+    out = out + ",\"prefix_cache_hit_rate\":" + std::text::from_real(hit_rate);
+    out = out + ",\"recent_decisions\":[]}";
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + "}";
+    return out;
+}

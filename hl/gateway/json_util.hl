@@ -1,0 +1,244 @@
+// json_util.hl — pure JSON, text and metric helpers shared by the gateway
+// and the standalone cluster probes. No effects, no imports.
+
+fn strip_trailing_slashes(url: Text) -> Text {
+    let out = url;
+    while std::text::ends_with(out, "/") {
+        let n = std::text::length(out);
+        if n <= 0 {
+            break;
+        }
+        out = std::text::slice(out, 0, n - 1);
+    }
+    return out;
+}
+
+fn bool_text(flag: Boolean) -> Text {
+    let out = "false";
+    if flag {
+        out = "true";
+    }
+    return out;
+}
+
+fn json_quote(value: Text) -> Text {
+    let out = "\"\"";
+    match std::serde::json_encode(std::serde::text(value)) {
+        case Ok(document): {
+            out = document;
+        }
+        case Error(_): {
+            out = "\"\"";
+        }
+    }
+    return out;
+}
+
+fn round4(value: Real) -> Real {
+    return std::math::round(value * 10000.0) / 10000.0;
+}
+
+fn map_text(map: Text, key: Text) -> Text {
+    let out = "";
+    match std::map::get_text(map, key) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn metric_value(line: Text) -> Real {
+    let out = 0.0;
+    let tokens = std::text::split(std::text::trim(line), " ");
+    let count = std::list::len(tokens);
+    if count > 0 {
+        let last = std::list::get(tokens, count - 1);
+        match std::text::parse_real(last) {
+            case Ok(value): {
+                out = value;
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+// -- std::serde helpers for reading the /slots list ------------------------
+
+fn is_kind(value: Text, wanted: Text) -> Boolean {
+    let out = false;
+    match std::serde::kind(value) {
+        case Ok(kind): {
+            out = kind == wanted;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn truthy(value: Text) -> Boolean {
+    let kind = match std::serde::kind(value) {
+        case Ok(name): name;
+        case Error(_): return false;
+    };
+    if kind == "null" {
+        return false;
+    }
+    if kind == "boolean" {
+        match std::serde::as_boolean(value) {
+            case Ok(flag): return flag;
+            case Error(_): return false;
+        }
+    }
+    if kind == "integer" {
+        match std::serde::as_integer(value) {
+            case Ok(number): return number != 0;
+            case Error(_): return false;
+        }
+    }
+    if kind == "real" {
+        match std::serde::as_real(value) {
+            case Ok(number): return number != 0.0;
+            case Error(_): return false;
+        }
+    }
+    if kind == "text" {
+        match std::serde::as_text(value) {
+            case Ok(text): return text != "";
+            case Error(_): return false;
+        }
+    }
+    if kind == "list" || kind == "object" {
+        match std::serde::len(value) {
+            case Ok(length): return length > 0;
+            case Error(_): return false;
+        }
+    }
+    return false;
+}
+
+fn member_json(value: Text, key: Text) -> Text {
+    let out = "null";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::json_encode(member) {
+                case Ok(document): {
+                    out = document;
+                }
+                case Error(_): {
+                    out = "null";
+                }
+            }
+        }
+        case Error(_): {
+            out = "null";
+        }
+    }
+    return out;
+}
+
+fn member_truthy(value: Text, key: Text) -> Boolean {
+    let out = false;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            out = truthy(member);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn member_string(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                    out = "";
+                }
+            }
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_strip_trailing_slashes() -> Boolean {
+    return strip_trailing_slashes("http://127.0.0.1:8000///") == "http://127.0.0.1:8000"
+        && strip_trailing_slashes("///") == ""
+        && strip_trailing_slashes("/api") == "/api";
+}
+
+fn test_bool_text() -> Boolean {
+    return bool_text(true) == "true" && bool_text(false) == "false";
+}
+
+fn test_json_quote() -> Boolean {
+    return json_quote("hi") == "\"hi\"" && json_quote("") == "\"\"";
+}
+
+fn test_round4() -> Boolean {
+    let rounded = round4(1.23456);
+    return rounded > 1.2345 && rounded < 1.2347 && round4(2.0) == 2.0;
+}
+
+fn test_map_text() -> Boolean {
+    let m = std::map::insert_text(std::map::new(), "k", "v");
+    return map_text(m, "k") == "v" && map_text(m, "missing") == "";
+}
+
+fn test_metric_value() -> Boolean {
+    return metric_value("llamacpp:prompt_tokens_cached_total 42") == 42.0
+        && metric_value("x 1.5") == 1.5
+        && metric_value("x nope") == 0.0
+        && metric_value("") == 0.0;
+}
+
+fn test_is_kind() -> Boolean {
+    return is_kind(std::serde::null(), "null")
+        && is_kind(std::serde::text("x"), "text")
+        && !is_kind(std::serde::integer(0), "text");
+}
+
+fn test_truthy() -> Boolean {
+    let empty: List<Text> = [];
+    return truthy(std::serde::boolean(true))
+        && !truthy(std::serde::boolean(false))
+        && truthy(std::serde::integer(1))
+        && !truthy(std::serde::integer(0))
+        && truthy(std::serde::real(0.5))
+        && !truthy(std::serde::real(0.0))
+        && truthy(std::serde::text("x"))
+        && !truthy(std::serde::text(""))
+        && !truthy(std::serde::null())
+        && !truthy(std::serde::list(empty));
+}
+
+fn test_members() -> Boolean {
+    let obj = std::serde::object(
+        ["s", "n", "t"],
+        [std::serde::text("hi"), std::serde::integer(2), std::serde::boolean(false)]
+    );
+    return member_json(obj, "s") == "\"hi\""
+        && member_string(obj, "s") == "hi"
+        && member_truthy(obj, "s")
+        && !member_truthy(obj, "t")
+        && member_json(obj, "missing") == "null"
+        && member_string(obj, "missing") == ""
+        && !member_truthy(obj, "missing");
+}

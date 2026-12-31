@@ -1,0 +1,179 @@
+// config.hl — shared gateway configuration and HTTP reply contracts.
+//
+// `Reply`, `empty_bytes` and `json_reply` live here (not in main.hl) so that
+// proxy.hl and static.hl can share the response type without importing main.
+
+import json_util;
+
+struct Config {
+    host: Text,
+    port: Integer,
+    upstream: Text,
+    gpu_url: Text,
+    cpu_url: Text,
+    main_model: Text,
+    worker_model: Text,
+    gpu_label: Text,
+    cpu_label: Text,
+    search_json: Text,
+    static_dir: Text,
+}
+
+struct Reply {
+    status: Integer,
+    headers: List<Text>,
+    body: Text,
+    body_bytes: List<Integer>,
+    is_binary: Boolean,
+}
+
+fn empty_bytes() -> List<Integer> {
+    let out: List<Integer> = [];
+    return out;
+}
+
+fn json_reply(status: Integer, body: Text) -> Reply {
+    return record Reply {
+        status: status,
+        headers: ["Content-Type: application/json"],
+        body: body,
+        body_bytes: empty_bytes(),
+        is_binary: false,
+    };
+}
+
+fn env_or(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn build_search_json() -> Text with sys {
+    let configured = env_or("SYNAP_SEARCH_PROVIDER", "auto");
+    let brave = env_or("SYNAP_BRAVE_SEARCH_API_KEY", "") != "";
+    let tavily = env_or("SYNAP_TAVILY_SEARCH_API_KEY", "") != "";
+    let langsearch = env_or("SYNAP_LANGSEARCH_API_KEY", "") != "";
+    let active = "searxng";
+    let chain = "[\"searxng\"]";
+    if configured == "auto" {
+        let parts = "";
+        if brave {
+            active = "brave";
+            parts = parts + "\"brave\", ";
+        }
+        if tavily {
+            if active == "searxng" {
+                active = "tavily";
+            }
+            parts = parts + "\"tavily\", ";
+        }
+        if langsearch {
+            if active == "searxng" {
+                active = "langsearch";
+            }
+            parts = parts + "\"langsearch\", ";
+        }
+        chain = "[" + parts + "\"searxng\"]";
+    } else if configured == "brave" {
+        if brave {
+            active = "brave";
+            chain = "[\"brave\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else if configured == "tavily" {
+        if tavily {
+            active = "tavily";
+            chain = "[\"tavily\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else if configured == "langsearch" {
+        if langsearch {
+            active = "langsearch";
+            chain = "[\"langsearch\"]";
+        } else {
+            active = "searxng";
+            chain = "[\"searxng\"]";
+        }
+    } else {
+        active = "searxng";
+        chain = "[\"searxng\"]";
+    }
+    let out = "{\"configured_provider\":" + json_util::json_quote(configured);
+    out = out + ",\"active_provider\":" + json_util::json_quote(active);
+    out = out + ",\"api_key_configured\":{\"brave\":" + json_util::bool_text(brave);
+    out = out + ",\"tavily\":" + json_util::bool_text(tavily);
+    out = out + ",\"langsearch\":" + json_util::bool_text(langsearch) + "}";
+    out = out + ",\"fallback_chain\":" + chain + "}";
+    return out;
+}
+
+fn parse_config(argv: List<Text>) -> Config with sys {
+    let host = "127.0.0.1";
+    let port = 8080;
+    let upstream = "http://127.0.0.1:8000";
+    let gpu_url = env_or("SYNAP_GPU_MASTER_URL", "http://127.0.0.1:8081");
+    let cpu_url = env_or("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082");
+    let static_dir = "src/gateway/static";
+    let count = std::list::len(argv);
+    let i = 0;
+    while i < count {
+        let flag = std::list::get(argv, i);
+        if flag == "--host" && i + 1 < count {
+            host = std::list::get(argv, i + 1);
+            i = i + 1;
+        } else if flag == "--port" && i + 1 < count {
+            match std::text::parse_int(std::list::get(argv, i + 1)) {
+                case Ok(value): {
+                    port = value;
+                }
+                case Error(_): {
+                    print("synap-gateway: invalid --port");
+                }
+            }
+            i = i + 1;
+        } else if flag == "--upstream" && i + 1 < count {
+            upstream = json_util::strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--gpu-url" && i + 1 < count {
+            gpu_url = json_util::strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--cpu-url" && i + 1 < count {
+            cpu_url = json_util::strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--static-dir" && i + 1 < count {
+            static_dir = json_util::strip_trailing_slashes(std::list::get(argv, i + 1));
+            i = i + 1;
+        } else if flag == "--help" || flag == "-h" {
+            print("usage: synap-gateway [--host HOST] [--port PORT] [--upstream URL] [--gpu-url URL] [--cpu-url URL] [--static-dir PATH]");
+            i = count;
+        } else if flag != "" {
+            print("synap-gateway: unknown argument: " + flag);
+        }
+        i = i + 1;
+    }
+    let main_model = env_or("SYNAP_MAIN_MODEL", "Qwen2.5-14B-Instruct-Q4_K_M");
+    let worker_model = env_or("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0");
+    let gpu_label = env_or("SYNAP_HARDWARE_GPU_LABEL", "GPU Master");
+    let cpu_label = env_or("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool");
+    let search_json = build_search_json();
+    return record Config {
+        host: host,
+        port: port,
+        upstream: upstream,
+        gpu_url: gpu_url,
+        cpu_url: cpu_url,
+        main_model: main_model,
+        worker_model: worker_model,
+        gpu_label: gpu_label,
+        cpu_label: cpu_label,
+        search_json: search_json,
+        static_dir: static_dir,
+    };
+}
