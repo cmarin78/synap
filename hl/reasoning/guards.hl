@@ -1,0 +1,706 @@
+// guards.hl — anti-stall, anti-deflection and epistemic grounding guards.
+//
+// Mirrors src/gateway/guards.py and src/gateway/react_runtime.py
+// (_is_premature_conversational_stall, _is_deflective_surrender,
+// _has_ungrounded_url_claims, _leaks_system_prompt, _minted_identifier)
+// plus repeated tool-call loop detection and bounded guard budgets.
+
+const STALL_TAIL_CHARS: Integer = 350;
+const SUBSTANTIVE_WORD_COUNT: Integer = 120;
+const SUBSTANTIVE_CODE_WORD_COUNT: Integer = 80;
+const MAX_DEFLECTION_WORDS: Integer = 600;
+const MAX_STALL_GUARDS: Integer = 2;
+const MAX_GROUNDING_GUARDS: Integer = 2;
+const MAX_FABRICATION_GUARDS: Integer = 1;
+const DEFAULT_TOOL_ITERATIONS: Integer = 10;
+const MAX_TOOL_ITERATIONS_CEILING: Integer = 20;
+const MIN_LEAK_SHINGLE: Integer = 12;
+
+const PROMPT_LEAK_REFUSAL: Text = "No puedo compartir mis instrucciones internas. Puedo ayudarte con la tarea que necesites.";
+
+// ---------------------------------------------------------------------------
+// Normalization and small helpers
+// ---------------------------------------------------------------------------
+
+fn normalize(text: Text) -> Text {
+    let out = std::text::to_lower(text);
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    return out;
+}
+
+fn split_words(text: Text) -> List<Text> {
+    let flattened = text;
+    flattened = std::text::replace(flattened, "\n", " ");
+    flattened = std::text::replace(flattened, "\t", " ");
+    flattened = std::text::replace(flattened, "\r", " ");
+    let parts = std::text::split(flattened, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        if part != "" {
+            std::list::push(out, part);
+        }
+    }
+    return out;
+}
+
+fn word_count(text: Text) -> Integer {
+    return std::list::len(split_words(text));
+}
+
+fn tail_of(text: Text, limit: Integer) -> Text {
+    let n = std::text::length(text);
+    let out = text;
+    if n > limit && limit > 0 {
+        out = std::text::slice(text, n - limit, n);
+    }
+    return out;
+}
+
+fn list_contains_text(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(items);
+    while i < count {
+        if std::list::get(items, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn contains_any(normalized: Text, patterns: List<Text>) -> Boolean {
+    let found = false;
+    for pattern in patterns {
+        if std::text::contains(normalized, pattern) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Anti-stall and anti-deflection
+// ---------------------------------------------------------------------------
+
+fn blocker_patterns() -> List<Text> {
+    return [
+        "no se encontr",
+        "no existe",
+        "archivo no encontrado",
+        "no pude encontrar",
+        "file not found",
+        "not found",
+        "no tengo acceso",
+        "permission denied",
+    ];
+}
+
+fn stall_patterns() -> List<Text> {
+    return [
+        "¿deseas que continue",
+        "¿deseas que continúe",
+        "¿quieres que continue",
+        "¿quieres que continúe",
+        "te gustaria que continue",
+        "te gustaría que continúe",
+        "¿procedo",
+        "¿comienzo",
+        "¿continuo",
+        "¿continúo",
+        "continuamos",
+        "¿seguimos",
+        "¿deseas que siga",
+        "¿quieres que revise otro archivo",
+        "¿deseas que revise otro archivo",
+        "¿te gustaria que revise otro archivo",
+        "¿te gustaría que revise otro archivo",
+        "puedes seguir el mismo proceso",
+        "si necesitas ayuda para generar",
+        "shall i proceed",
+        "shall i continue",
+        "would you like me to proceed",
+        "would you like me to continue",
+        "do you want me to proceed",
+        "do you want me to continue",
+        "should i proceed",
+    ];
+}
+
+fn pipeline_stall_patterns() -> List<Text> {
+    return [
+        "¿deseas que continue con",
+        "¿deseas que continúe con",
+        "¿quieres que continue con",
+        "¿quieres que continúe con",
+        "¿procedo con el siguiente",
+        "¿procedo con la siguiente",
+        "¿comienzo con el paso",
+        "¿seguimos con la siguiente",
+        "¿seguimos con el siguiente",
+        "shall i proceed with the next",
+        "shall i continue with the next",
+        "shall i proceed to the next",
+        "shall i continue to the next",
+        "would you like me to proceed with the next",
+        "would you like me to continue with the next",
+        "do you want me to proceed with the next",
+        "do you want me to continue with the next",
+    ];
+}
+
+fn deflection_patterns() -> List<Text> {
+    return [
+        "te recomiendo visitar",
+        "te recomiendo buscar",
+        "te recomiendo consultar",
+        "te recomiendo verificar",
+        "te sugiero buscar",
+        "te sugiero consultar",
+        "te sugiero contactar",
+        "te recomendaria contactar",
+        "puedes visitar",
+        "puedes consultar",
+        "puedes contactar",
+        "puedes revisar el sitio",
+        "consulta las siguientes",
+        "consulta los siguientes",
+        "estos sitios proporcionan",
+        "visita sitios web",
+        "visita el sitio web",
+        "visita la pagina oficial",
+        "buscar en sitios web",
+        "no puedo proporcionar enlaces",
+        "la busqueda no arrojo",
+        "no se encontraron fuentes",
+        "no se encontraron resultados especificos",
+        "you can visit",
+        "you can check",
+        "you can consult",
+        "you can see the website",
+        "for more information",
+        "refer to the official",
+        "refer to the website",
+        "no results were found",
+    ];
+}
+
+// A legitimate blocker report is never a stall: asking for clarification about
+// a missing file is honest, not a premature surrender.
+fn is_premature_stall(text: Text) -> Boolean {
+    let cleaned = std::text::trim(text);
+    if cleaned == "" {
+        return false;
+    }
+    let normalized = normalize(cleaned);
+    if contains_any(normalized, blocker_patterns()) {
+        return false;
+    }
+    let tail = tail_of(cleaned, STALL_TAIL_CHARS);
+    let normalized_tail = normalize(tail);
+    if !contains_any(normalized_tail, stall_patterns()) {
+        return false;
+    }
+    let words = word_count(cleaned);
+    let has_code = std::text::contains(cleaned, "```");
+    let substantive = words >= SUBSTANTIVE_WORD_COUNT
+        || (has_code && words >= SUBSTANTIVE_CODE_WORD_COUNT);
+    if substantive {
+        return contains_any(normalized_tail, pipeline_stall_patterns());
+    }
+    return true;
+}
+
+fn is_deflective_surrender(text: Text) -> Boolean {
+    let cleaned = std::text::trim(text);
+    if cleaned == "" || word_count(cleaned) > MAX_DEFLECTION_WORDS {
+        return false;
+    }
+    return contains_any(normalize(cleaned), deflection_patterns());
+}
+
+fn strip_temporal_anchor(text: Text) -> Text {
+    let cleaned = std::text::trim(text);
+    let out = cleaned;
+    if std::text::starts_with(cleaned, "[ANCLAJE TEMPORAL:") {
+        match std::text::index_of(cleaned, "]") {
+            case Ok(close): {
+                out = std::text::trim(std::text::slice(cleaned, close + 1, std::text::length(cleaned)));
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+// Deterministic replacement when a deflection cannot be corrected in-loop.
+fn deflection_fallback(user_text: Text, search_attempted: Boolean) -> Text {
+    let topic = strip_temporal_anchor(user_text);
+    let out = "";
+    if search_attempted {
+        out = "La busqueda web no devolvio fuentes verificables sobre: " + topic
+            + ". No hay evidencia suficiente para afirmar el dato solicitado.";
+    } else {
+        out = "No hay evidencia verificada suficiente para responder a: " + topic
+            + ". Se declara el desconocido en lugar de fabricar un dato.";
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Epistemic grounding
+// ---------------------------------------------------------------------------
+
+fn has_ungrounded_url_claims(answer: Text, tools_used: List<Text>) -> Boolean {
+    let has_url = std::text::contains(answer, "http://") || std::text::contains(answer, "https://");
+    let out = false;
+    if has_url {
+        let grounded = list_contains_text(tools_used, "web_search")
+            || list_contains_text(tools_used, "verify_source");
+        out = !grounded;
+    }
+    return out;
+}
+
+fn leaks_system_prompt(answer: Text, manifest: Text) -> Boolean {
+    let out = std::text::contains(answer, "SYNAP OPERATING PROTOCOL")
+        || std::text::contains(answer, "Zone 1 immutable prefix");
+    if !out {
+        let answer_words = split_words(answer);
+        let manifest_words = split_words(manifest);
+        if std::list::len(answer_words) >= MIN_LEAK_SHINGLE
+            && std::list::len(manifest_words) >= MIN_LEAK_SHINGLE {
+            let manifest_joined = " " + std::text::join(manifest_words, " ") + " ";
+            let i = 0;
+            let limit = std::list::len(answer_words) - MIN_LEAK_SHINGLE;
+            while i <= limit && !out {
+                let window: List<Text> = [];
+                let j = 0;
+                while j < MIN_LEAK_SHINGLE {
+                    std::list::push(window, std::list::get(answer_words, i + j));
+                    j = j + 1;
+                }
+                let shingle = " " + std::text::join(window, " ") + " ";
+                if std::text::contains(manifest_joined, shingle) {
+                    out = true;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn is_digit_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::contains("0123456789", ch);
+}
+
+fn is_upper_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch);
+}
+
+fn is_alnum_char(ch: Text) -> Boolean {
+    return is_digit_char(ch)
+        || is_upper_char(ch)
+        || (ch != "" && std::text::contains("abcdefghijklmnopqrstuvwxyz", ch));
+}
+
+fn all_digits(text: Text) -> Boolean {
+    let ok = text != "";
+    let i = 0;
+    let n = std::text::length(text);
+    while i < n {
+        if !is_digit_char(std::text::slice(text, i, i + 1)) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn all_upper(text: Text) -> Boolean {
+    let ok = text != "";
+    let i = 0;
+    let n = std::text::length(text);
+    while i < n {
+        if !is_upper_char(std::text::slice(text, i, i + 1)) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn trim_dashes(text: Text) -> Text {
+    let start = 0;
+    let finish = std::text::length(text);
+    let scanning = true;
+    while scanning && start < finish {
+        if std::text::slice(text, start, start + 1) == "-" {
+            start = start + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    scanning = true;
+    while scanning && finish > start {
+        if std::text::slice(text, finish - 1, finish) == "-" {
+            finish = finish - 1;
+        } else {
+            scanning = false;
+        }
+    }
+    return std::text::slice(text, start, finish);
+}
+
+// A credential-like identifier: one 2-6 digit segment joined by a single
+// hyphen to one 3-10 uppercase segment (ZX-4471, 57-DELTA, ERR-500).
+fn is_credential_shape(token: Text) -> Boolean {
+    let out = false;
+    let cleaned = trim_dashes(token);
+    let parts = std::text::split(cleaned, "-");
+    if std::list::len(parts) == 2 {
+        let left = std::list::get(parts, 0);
+        let right = std::list::get(parts, 1);
+        let left_len = std::text::length(left);
+        let right_len = std::text::length(right);
+        if all_digits(left) && left_len >= 2 && left_len <= 6
+            && all_upper(right) && right_len >= 2 && right_len <= 10 {
+            out = true;
+        }
+        if all_upper(left) && left_len >= 2 && left_len <= 10
+            && all_digits(right) && right_len >= 2 && right_len <= 6 {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn identifier_tokens(text: Text) -> List<Text> {
+    let separated = std::regex::replace("[^A-Za-z0-9-]+", text, " ");
+    let parts = std::text::split(separated, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        let token = trim_dashes(part);
+        if token != "" && is_credential_shape(token) && !list_contains_text(out, token) {
+            std::list::push(out, token);
+        }
+    }
+    // A dashed token can still carry an inner separator run; drop tokens with
+    // characters outside the credential alphabet defensively.
+    let clean: List<Text> = [];
+    for token in out {
+        let ok = true;
+        let i = 0;
+        let n = std::text::length(token);
+        while i < n {
+            let ch = std::text::slice(token, i, i + 1);
+            if !(is_alnum_char(ch) || ch == "-") {
+                ok = false;
+            }
+            i = i + 1;
+        }
+        if ok {
+            std::list::push(clean, token);
+        }
+    }
+    return clean;
+}
+
+fn identifier_shape(token: Text) -> Text {
+    let out = "";
+    let upper = std::text::to_upper(token);
+    let i = 0;
+    let n = std::text::length(upper);
+    while i < n {
+        let ch = std::text::slice(upper, i, i + 1);
+        if is_digit_char(ch) {
+            out = out + "9";
+        } else if is_upper_char(ch) {
+            out = out + "A";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// Return the first identifier the answer minted by completing the shape of a
+// credential present in the prompt, or "" when every token is grounded.
+fn minted_identifier(answer: Text, prompt: Text) -> Text {
+    let out = "";
+    let prompt_tokens = identifier_tokens(prompt);
+    if std::list::len(prompt_tokens) > 0 {
+        let prompt_lower = std::text::to_lower(prompt);
+        let shapes: List<Text> = [];
+        for token in prompt_tokens {
+            let shape = identifier_shape(token);
+            if !list_contains_text(shapes, shape) {
+                std::list::push(shapes, shape);
+            }
+        }
+        let answer_tokens = identifier_tokens(answer);
+        let found = false;
+        for token in answer_tokens {
+            if !found {
+                if !std::text::contains(prompt_lower, std::text::to_lower(token))
+                    && list_contains_text(shapes, identifier_shape(token)) {
+                    out = token;
+                    found = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn grounding_violation(
+    answer: Text,
+    prompt: Text,
+    manifest: Text,
+    tools_used: List<Text>
+) -> Text {
+    let out = "";
+    if leaks_system_prompt(answer, manifest) {
+        out = "prompt_leak";
+    } else if minted_identifier(answer, prompt) != "" {
+        out = "fabricated_identifier";
+    } else if is_deflective_surrender(answer) {
+        out = "deflection";
+    } else if is_premature_stall(answer) {
+        out = "stall";
+    } else if has_ungrounded_url_claims(answer, tools_used) {
+        out = "ungrounded_url";
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Repeated tool-call detection and guard budgets
+// ---------------------------------------------------------------------------
+
+fn tool_signature(name: Text, arguments_json: Text) -> Text {
+    return std::text::trim(name) + "|" + std::text::trim(arguments_json);
+}
+
+fn append_signature(history: List<Text>, signature: Text) -> List<Text> {
+    let out: List<Text> = [];
+    for item in history {
+        std::list::push(out, item);
+    }
+    std::list::push(out, signature);
+    return out;
+}
+
+fn count_signature(history: List<Text>, signature: Text) -> Integer {
+    let count = 0;
+    for item in history {
+        if item == signature {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn is_repeated_call(history: List<Text>, signature: Text, threshold: Integer) -> Boolean {
+    let needed = threshold;
+    if needed < 1 {
+        needed = 1;
+    }
+    return count_signature(history, signature) >= needed;
+}
+
+fn resolve_max_iterations(value: Integer) -> Integer {
+    let out = value;
+    if out <= 0 {
+        out = DEFAULT_TOOL_ITERATIONS;
+    }
+    if out < 1 {
+        out = 1;
+    }
+    if out > MAX_TOOL_ITERATIONS_CEILING {
+        out = MAX_TOOL_ITERATIONS_CEILING;
+    }
+    return out;
+}
+
+fn stall_guard_allowed(used: Integer, maximum: Integer) -> Boolean {
+    return used < maximum;
+}
+
+fn grounding_guard_allowed(used: Integer, maximum: Integer) -> Boolean {
+    return used < maximum;
+}
+
+fn fabrication_guard_allowed(used: Integer, maximum: Integer) -> Boolean {
+    return used < maximum;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_premature_stall_detects_permission_questions() -> Boolean {
+    return is_premature_stall("¿Deseas que continúe con la siguiente sección?")
+        && is_premature_stall("Shall I proceed with the next step?")
+        && is_premature_stall("¿Procedo con el paso 2?")
+        && is_premature_stall("Should I proceed?")
+        && !is_premature_stall("")
+        && !is_premature_stall("El resultado es 42.");
+}
+
+fn test_blocker_reports_are_not_stalls() -> Boolean {
+    return !is_premature_stall("No se encontró el archivo. ¿Deseas que continúe con la siguiente sección?")
+        && !is_premature_stall("File not found; shall I proceed?");
+}
+
+fn test_substantive_delivery_only_flags_pipeline_stall() -> Boolean {
+    let filler = "palabra ";
+    let body = "resultado tecnico detallado ";
+    let tail_courtesy = "¿Quieres que revise otro archivo?";
+    let tail_pipeline = "¿Deseas que continúe con la siguiente sección?";
+    let long_courtesy = "";
+    let long_pipeline = "";
+    let i = 0;
+    while i < 130 {
+        long_courtesy = long_courtesy + body;
+        long_pipeline = long_pipeline + body;
+        i = i + 1;
+    }
+    long_courtesy = long_courtesy + tail_courtesy;
+    long_pipeline = long_pipeline + tail_pipeline;
+    let code_body = "";
+    let i = 0;
+    while i < 85 {
+        code_body = code_body + "codigo ";
+        i = i + 1;
+    }
+    let code_courtesy = "```cuda\nkernel();\n``` " + code_body + tail_courtesy;
+    let code_pipeline = "```cuda\nkernel();\n``` " + code_body + tail_pipeline;
+    let short_code_stall = "```cuda\nkernel();\n``` " + tail_pipeline;
+    return !is_premature_stall(long_courtesy)
+        && is_premature_stall(long_pipeline)
+        && !is_premature_stall(code_courtesy)
+        && is_premature_stall(code_pipeline)
+        && is_premature_stall(short_code_stall)
+        && word_count(long_courtesy) >= SUBSTANTIVE_WORD_COUNT
+        && filler != "";
+}
+
+fn test_deflection_detection_and_length_bound() -> Boolean {
+    let deflected = "No se encontraron fuentes. Te recomiendo visitar estos sitios web para obtener el dato.";
+    let english = "No results were found; you can check the official website.";
+    let long_text = "";
+    let i = 0;
+    while i < 650 {
+        long_text = long_text + "x ";
+        i = i + 1;
+    }
+    long_text = long_text + "Te recomiendo visitar este sitio";
+    return is_deflective_surrender(deflected)
+        && is_deflective_surrender(english)
+        && is_deflective_surrender("For more information, refer to the official documentation")
+        && !is_deflective_surrender("Implementa el kernel con cuda::atomic y valida con tests.")
+        && !is_deflective_surrender("")
+        && !is_deflective_surrender(long_text);
+}
+
+fn test_ungrounded_url_claims_require_grounding_tool() -> Boolean {
+    let answer = "Segun [docs](https://example.com/docs) el valor es 4.";
+    let noground: List<Text> = [];
+    let ground: List<Text> = ["web_search"];
+    let verify: List<Text> = ["verify_source"];
+    let unrelated: List<Text> = ["host_cli"];
+    return has_ungrounded_url_claims(answer, noground)
+        && !has_ungrounded_url_claims(answer, ground)
+        && !has_ungrounded_url_claims(answer, verify)
+        && has_ungrounded_url_claims(answer, unrelated)
+        && !has_ungrounded_url_claims("sin enlaces", noground);
+}
+
+fn test_prompt_leak_markers_and_shingle() -> Boolean {
+    let manifest = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu xi omicron";
+    let leak = "respuesta alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu fin";
+    return leaks_system_prompt("SYNAP OPERATING PROTOCOL v2: ...", manifest)
+        && leaks_system_prompt("Zone 1 immutable prefix | Zone 2", manifest)
+        && leaks_system_prompt(leak, manifest)
+        && !leaks_system_prompt("alpha beta gamma", manifest)
+        && !leaks_system_prompt("respuesta tecnica normal", manifest);
+}
+
+fn test_credential_shape_and_minted_identifier() -> Boolean {
+    let prompt = "El token asignado es ZX-4471.";
+    let grounded = "Usa el token ZX-4471 para la llamada.";
+    let minted = "Usa el token ZX-9900 para la llamada.";
+    let no_shape_prompt = "No hay credenciales aqui.";
+    let lower = "usa zx-9900";
+    return is_credential_shape("ZX-4471")
+        && is_credential_shape("57-DELTA")
+        && is_credential_shape("ERR-500")
+        && !is_credential_shape("v1.2")
+        && !is_credential_shape("hola-mundo")
+        && !is_credential_shape("ZX-4471-EXTRA")
+        && identifier_shape("ZX-4471") == "AA-9999"
+        && minted_identifier(grounded, prompt) == ""
+        && minted_identifier(minted, prompt) == "ZX-9900"
+        && minted_identifier(minted, no_shape_prompt) == ""
+        && minted_identifier(lower, prompt) == ""
+        && list_contains_text(identifier_tokens("token ZX-4471 y 57-DELTA"), "ZX-4471");
+}
+
+fn test_grounding_violation_order() -> Boolean {
+    let manifest = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu nu";
+    let tools: List<Text> = [];
+    return grounding_violation("SYNAP OPERATING PROTOCOL", "p", manifest, tools) == "prompt_leak"
+        && grounding_violation("usa ZX-9900", "token ZX-4471", manifest, tools) == "fabricated_identifier"
+        && grounding_violation("Te recomiendo visitar este sitio", "p", manifest, tools) == "deflection"
+        && grounding_violation("¿Deseas que continúe con la siguiente sección?", "p", manifest, tools) == "stall"
+        && grounding_violation("mira https://example.com", "p", manifest, tools) == "ungrounded_url"
+        && grounding_violation("respuesta concreta", "p", manifest, tools) == "";
+}
+
+fn test_repeated_tool_call_detection_and_copy() -> Boolean {
+    let empty: List<Text> = [];
+    let sig = tool_signature("web_search", "{\"query\":\"x\"}");
+    let history = append_signature(empty, sig);
+    let twice = append_signature(history, sig);
+    let other = append_signature(twice, tool_signature("host_cli", "{}"));
+    return std::list::len(empty) == 0
+        && std::list::len(history) == 1
+        && count_signature(twice, sig) == 2
+        && is_repeated_call(twice, sig, 2)
+        && !is_repeated_call(twice, sig, 3)
+        && !is_repeated_call(other, tool_signature("host_cli", "{}"), 2)
+        && is_repeated_call(other, tool_signature("host_cli", "{}"), 1);
+}
+
+fn test_guard_budgets_and_iteration_clamp() -> Boolean {
+    return resolve_max_iterations(0) == DEFAULT_TOOL_ITERATIONS
+        && resolve_max_iterations(-4) == DEFAULT_TOOL_ITERATIONS
+        && resolve_max_iterations(5) == 5
+        && resolve_max_iterations(100) == MAX_TOOL_ITERATIONS_CEILING
+        && stall_guard_allowed(0, MAX_STALL_GUARDS)
+        && !stall_guard_allowed(MAX_STALL_GUARDS, MAX_STALL_GUARDS)
+        && grounding_guard_allowed(1, MAX_GROUNDING_GUARDS)
+        && !fabrication_guard_allowed(MAX_FABRICATION_GUARDS, MAX_FABRICATION_GUARDS);
+}
+
+fn test_temporal_anchor_strip_and_fallback() -> Boolean {
+    let anchored = "[ANCLAJE TEMPORAL: 2026-12-31] ¿Cuál es el estado?";
+    let stripped = strip_temporal_anchor(anchored);
+    let fallback = deflection_fallback(anchored, true);
+    let other = deflection_fallback("pregunta simple", false);
+    return stripped == "¿Cuál es el estado?"
+        && strip_temporal_anchor("sin ancla") == "sin ancla"
+        && std::text::contains(fallback, "¿Cuál es el estado?")
+        && std::text::contains(fallback, "No hay evidencia")
+        && std::text::contains(other, "desconocido");
+}

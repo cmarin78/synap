@@ -1,0 +1,1651 @@
+// react_parser.hl — strict tool-call parser, stream chunk accumulator and
+// observation/telemetry formatting helpers for the ReAct loop.
+//
+// Mirrors src/gateway/react_core/parser.py, stream_parser.py, formatting.py
+// and exploration.py as pure functions. Arguments are carried as canonical
+// JSON text (Helios has no arbitrary map value), and ids use a local sha256
+// digest instead of blake2b.
+
+const TOOL_CALL_MARKER: Text = "<tool_call>";
+const TOOL_CALL_END: Text = "</tool_call>";
+const MAX_PARSED_CALLS: Integer = 32;
+const MAX_STREAM_ROUNDS: Integer = 64;
+const MAX_EVENT_CHARS: Integer = 4000;
+
+const WEB_SEARCH_SYNTHESIS_CONTRACT: Text = "CONTRATO DE SINTESIS: responde usando title/snippet de los resultados. Si ninguna fuente afirma el dato pedido, enumera exactamente que evidencia falto y NO presentes un dato de memoria como confirmado. Nunca inventes versiones, fechas, claves ni identificadores.";
+const WEB_SEARCH_NO_REPEAT_GUIDANCE: Text = "NO repitas esa misma query: ya fue ejecutada y devolvio cero fuentes. Reformula con 2-4 terminos clave distintos o declara explicitamente que no hubo evidencia web.";
+
+struct ToolCall {
+    name: Text,
+    arguments_json: Text,
+    raw: Text,
+    id: Text,
+}
+
+struct ExtractedJson {
+    found: Boolean,
+    body: Text,
+    end_index: Integer,
+}
+
+struct ParsedJsonObject {
+    ok: Boolean,
+    value: Text,
+    error: Text,
+}
+
+struct BareHit {
+    found: Boolean,
+    end_index: Integer,
+    call: ToolCall,
+}
+
+struct StreamState {
+    buffer: Text,
+    calls: List<ToolCall>,
+}
+
+struct StreamResult {
+    state: StreamState,
+    safe: Text,
+}
+
+struct StreamEvent {
+    kind: Text,
+    begin_index: Integer,
+    stop_index: Integer,
+    call: ToolCall,
+}
+
+// ---------------------------------------------------------------------------
+// Constants and small helpers
+// ---------------------------------------------------------------------------
+
+fn default_known_tools() -> List<Text> {
+    return [
+        "web_search",
+        "verify_source",
+        "host_cli",
+        "docker_sandbox",
+        "deep_reasoning",
+        "ocr",
+        "record_dead_end",
+        "spawn_subagent",
+        "git_clone",
+        "git_inspect",
+        "workspace_index",
+        "workspace_map",
+        "workspace_query",
+        "workspace_inspect",
+        "workspace_write",
+        "workspace_exec",
+    ];
+}
+
+fn empty_call() -> ToolCall {
+    return record ToolCall { name: "", arguments_json: "{}", raw: "", id: "" };
+}
+
+fn is_space_char(ch: Text) -> Boolean {
+    return ch == " " || ch == "\n" || ch == "\t" || ch == "\r";
+}
+
+fn list_contains_text(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(items);
+    while i < count {
+        if std::list::get(items, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn copy_calls(items: List<ToolCall>) -> List<ToolCall> {
+    let out: List<ToolCall> = [];
+    for item in items {
+        std::list::push(out, item);
+    }
+    return out;
+}
+
+fn json_escape(text: Text) -> Text {
+    let out = "";
+    let i = 0;
+    let n = std::text::length(text);
+    while i < n {
+        let ch = std::text::slice(text, i, i + 1);
+        if ch == "\\" {
+            out = out + "\\\\";
+        } else if ch == "\"" {
+            out = out + "\\\"";
+        } else if ch == "\n" {
+            out = out + "\\n";
+        } else if ch == "\t" {
+            out = out + "\\t";
+        } else if ch == "\r" {
+            out = out + "\\r";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn json_quote(text: Text) -> Text {
+    return "\"" + json_escape(text) + "\"";
+}
+
+fn format_2(value: Real) -> Text {
+    let bounded = value;
+    if bounded < 0.0 {
+        bounded = 0.0;
+    }
+    let cents = std::math::to_int(std::math::round(bounded * 100.0));
+    let whole = cents / 100;
+    let frac = cents % 100;
+    let frac_text = std::text::from_int(frac);
+    if frac < 10 {
+        frac_text = "0" + frac_text;
+    }
+    return std::text::from_int(whole) + "." + frac_text;
+}
+
+fn is_valid_identifier(name: Text) -> Boolean {
+    return name != "" && std::regex::is_match("^[A-Za-z0-9_-]+$", name);
+}
+
+fn strip_fence(text: Text) -> Text {
+    let out = std::text::trim(text);
+    if std::text::starts_with(out, "```") {
+        match std::text::index_of(out, "\n") {
+            case Ok(line_end): {
+                out = std::text::trim(std::text::slice(out, line_end + 1, std::text::length(out)));
+            }
+            case Error(_): {
+                out = "";
+            }
+        }
+    }
+    if std::text::ends_with(out, "```") {
+        let n = std::text::length(out);
+        if n >= 3 {
+            out = std::text::trim(std::text::slice(out, 0, n - 3));
+        }
+    }
+    return out;
+}
+
+fn extract_balanced_json(text: Text) -> ExtractedJson {
+    let empty = record ExtractedJson { found: false, body: "", end_index: 0 };
+    match std::text::index_of(text, "{") {
+        case Ok(start): {
+            let n = std::text::length(text);
+            let depth = 0;
+            let in_string = false;
+            let escaped = false;
+            let i = start;
+            while i < n {
+                let ch = std::text::slice(text, i, i + 1);
+                if escaped {
+                    escaped = false;
+                } else if ch == "\\" {
+                    escaped = true;
+                } else if ch == "\"" {
+                    in_string = !in_string;
+                } else if !in_string {
+                    if ch == "{" {
+                        depth = depth + 1;
+                    } else if ch == "}" {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            return record ExtractedJson {
+                                found: true,
+                                body: std::text::slice(text, start, i + 1),
+                                end_index: i + 1,
+                            };
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return empty;
+}
+
+fn decode_object_from_body(text: Text) -> ParsedJsonObject {
+    let out = record ParsedJsonObject { ok: false, value: "", error: "the body is not a JSON object" };
+    match std::serde::json_decode(text) {
+        case Ok(value): {
+            match std::serde::kind(value) {
+                case Ok(kind): {
+                    if kind == "object" {
+                        out = record ParsedJsonObject { ok: true, value: value, error: "" };
+                    } else {
+                        out = record ParsedJsonObject { ok: false, value: "", error: "the JSON value is not an object" };
+                    }
+                }
+                case Error(reason): {
+                    out = record ParsedJsonObject { ok: false, value: "", error: reason };
+                }
+            }
+        }
+        case Error(reason): {
+            out = record ParsedJsonObject { ok: false, value: "", error: reason };
+        }
+    }
+    return out;
+}
+
+fn decode_object(raw: Text) -> ParsedJsonObject {
+    let cleaned = strip_fence(raw);
+    let out = record ParsedJsonObject { ok: false, value: "", error: "empty tool-call block" };
+    if cleaned == "" {
+        out = record ParsedJsonObject { ok: false, value: "", error: "empty tool-call block" };
+    } else {
+        let parsed = decode_object_from_body(cleaned);
+        if parsed.ok {
+            out = parsed;
+        } else {
+            let extracted = extract_balanced_json(cleaned);
+            if extracted.found {
+                let parsed2 = decode_object_from_body(extracted.body);
+                if parsed2.ok {
+                    out = parsed2;
+                } else {
+                    out = record ParsedJsonObject { ok: false, value: "", error: parsed2.error };
+                }
+            } else {
+                out = record ParsedJsonObject { ok: false, value: "", error: parsed.error };
+            }
+        }
+    }
+    return out;
+}
+
+fn is_json_valid(text: Text) -> Boolean {
+    let ok = false;
+    match std::serde::json_decode(text) {
+        case Ok(_): {
+            ok = true;
+        }
+        case Error(_): {
+        }
+    }
+    return ok;
+}
+
+// ---------------------------------------------------------------------------
+// Argument normalization and call construction
+// ---------------------------------------------------------------------------
+
+fn json_encode_object_with_input(value: Text) -> Text {
+    let out = "{\"input\": null}";
+    let encoded = "null";
+    match std::serde::json_encode(value) {
+        case Ok(document): {
+            encoded = document;
+        }
+        case Error(_): {
+        }
+    }
+    out = "{\"input\": " + encoded + "}";
+    return out;
+}
+
+fn normalize_arguments_json(raw: Text) -> Text {
+    let trimmed = std::text::trim(raw);
+    let out = "{}";
+    if trimmed != "" {
+        let decoded = false;
+        match std::serde::json_decode(trimmed) {
+            case Ok(value): {
+                match std::serde::kind(value) {
+                    case Ok(kind): {
+                        decoded = true;
+                        if kind == "object" {
+                            match std::serde::json_encode(value) {
+                                case Ok(document): {
+                                    out = document;
+                                }
+                                case Error(_): {
+                                    out = "{}";
+                                }
+                            }
+                        } else {
+                            out = json_encode_object_with_input(value);
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+        if !decoded {
+            out = "{\"input\": " + json_quote(trimmed) + "}";
+        }
+    }
+    return out;
+}
+
+fn build_call_id(name: Text, arguments_json: Text) -> Text {
+    let digest = std::crypto::sha256(name + "|" + arguments_json);
+    return "call_" + name + "_" + std::text::slice(digest, 0, 16);
+}
+
+fn make_call(name: Text, arguments_json: Text, raw: Text) -> ToolCall {
+    return record ToolCall {
+        name: name,
+        arguments_json: arguments_json,
+        raw: raw,
+        id: build_call_id(name, arguments_json),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Block parsing
+// ---------------------------------------------------------------------------
+
+fn member_text(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn has_member(value: Text, key: Text) -> Boolean {
+    let found = false;
+    match std::serde::get(value, key) {
+        case Ok(_): {
+            found = true;
+        }
+        case Error(_): {
+        }
+    }
+    return found;
+}
+
+// Serialize a member as an arguments payload: a text member carries raw JSON
+// text, any other member carries its own JSON encoding.
+fn member_arguments(value: Text, key: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("missing arguments member");
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::kind(member) {
+                case Ok(kind): {
+                    if kind == "text" {
+                        match std::serde::as_text(member) {
+                            case Ok(text): {
+                                out = Ok(text);
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    } else {
+                        match std::serde::json_encode(member) {
+                            case Ok(document): {
+                                out = Ok(document);
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn trim_call_prefix(text: Text) -> Text {
+    let out = std::text::trim(text);
+    let trimming = true;
+    let rounds = 0;
+    while trimming && rounds < 8 {
+        let n = std::text::length(out);
+        if n > 0 && std::text::contains(" (:=`[", std::text::slice(out, n - 1, n)) {
+            out = std::text::trim(std::text::slice(out, 0, n - 1));
+        } else {
+            trimming = false;
+        }
+        rounds = rounds + 1;
+    }
+    return out;
+}
+
+fn parse_tool_call_block(block: Text, default_name: Text) -> Result<ToolCall, Text> {
+    let out: Result<ToolCall, Text> = Error("empty tool-call block");
+    let text = strip_fence(block);
+    if text != "" {
+        let inferred = std::text::trim(default_name);
+        let payload_ok = false;
+        let payload = "";
+        match std::text::index_of(text, "{") {
+            case Ok(prefix_end): {
+                let prefix = trim_call_prefix(std::text::slice(text, 0, prefix_end));
+                if is_valid_identifier(prefix) {
+                    inferred = prefix;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        let parsed = decode_object(text);
+        if parsed.ok {
+            payload = parsed.value;
+            payload_ok = true;
+        } else {
+            let extracted = extract_balanced_json(text);
+            if extracted.found {
+                // Locate the brace directly to infer the shorthand prefix.
+                let brace_pos = 0;
+                match std::text::index_of(text, "{") {
+                    case Ok(pos): {
+                        brace_pos = pos;
+                    }
+                    case Error(_): {
+                    }
+                }
+                let prefix = trim_call_prefix(std::text::slice(text, 0, brace_pos));
+                if is_valid_identifier(prefix) {
+                    inferred = prefix;
+                }
+                let parsed2 = decode_object_from_body(extracted.body);
+                if parsed2.ok {
+                    payload = parsed2.value;
+                    payload_ok = true;
+                }
+            }
+        }
+        if payload_ok {
+            let name = std::text::trim(member_text(payload, "name"));
+            let tool_alias = std::text::trim(member_text(payload, "tool"));
+            if name == "" {
+                name = tool_alias;
+            }
+            let function_value = "";
+            let has_function = false;
+            match std::serde::get(payload, "function") {
+                case Ok(member): {
+                    match std::serde::kind(member) {
+                        case Ok(kind): {
+                            if kind == "object" {
+                                function_value = member;
+                                has_function = true;
+                            }
+                        }
+                        case Error(_): {
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+            if name == "" && has_function {
+                name = std::text::trim(member_text(function_value, "name"));
+            }
+            if name == "" {
+                name = inferred;
+            }
+            if is_valid_identifier(name) {
+                let arguments_raw = "{}";
+                let argument_found = false;
+                if has_member(payload, "arguments") {
+                    match member_arguments(payload, "arguments") {
+                        case Ok(raw): {
+                            arguments_raw = raw;
+                            argument_found = true;
+                        }
+                        case Error(_): {
+                        }
+                    }
+                } else if has_member(payload, "parameters") {
+                    match member_arguments(payload, "parameters") {
+                        case Ok(raw): {
+                            arguments_raw = raw;
+                            argument_found = true;
+                        }
+                        case Error(_): {
+                        }
+                    }
+                } else if has_member(payload, "args") {
+                    match member_arguments(payload, "args") {
+                        case Ok(raw): {
+                            arguments_raw = raw;
+                            argument_found = true;
+                        }
+                        case Error(_): {
+                        }
+                    }
+                }
+                if !argument_found && has_function && has_member(function_value, "arguments") {
+                    match member_arguments(function_value, "arguments") {
+                        case Ok(raw): {
+                            arguments_raw = raw;
+                            argument_found = true;
+                        }
+                        case Error(_): {
+                        }
+                    }
+                }
+                if !argument_found && inferred != "" && name == inferred {
+                    match std::serde::json_encode(payload) {
+                        case Ok(document): {
+                            arguments_raw = document;
+                        }
+                        case Error(_): {
+                            arguments_raw = "{}";
+                        }
+                    }
+                }
+                let arguments_json = normalize_arguments_json(arguments_raw);
+                out = Ok(make_call(name, arguments_json, text));
+            } else {
+                out = Error("missing or invalid tool name");
+            }
+        } else {
+            out = Error("the tool-call block is not valid JSON");
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Bare tool-call scanning
+// ---------------------------------------------------------------------------
+
+fn skip_spaces_from(text: Text, start: Integer) -> Integer {
+    let i = start;
+    let n = std::text::length(text);
+    let scanning = true;
+    while i < n && scanning {
+        let ch = std::text::slice(text, i, i + 1);
+        if ch == " " || ch == "\n" || ch == "\t" || ch == "\r" {
+            i = i + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    return i;
+}
+
+fn bare_at(text: Text, start: Integer, known_tools: List<Text>) -> BareHit {
+    let miss = record BareHit { found: false, end_index: 0, call: empty_call() };
+    let out = miss;
+    let n = std::text::length(text);
+    if start >= 0 && start < n {
+        let ch = std::text::slice(text, start, start + 1);
+        // Case 1: bare/JSON object whose name is a known tool.
+        if ch == "{" {
+            let extracted = extract_balanced_json(std::text::slice(text, start, n));
+            if extracted.found {
+                let parsed = decode_object_from_body(extracted.body);
+                if parsed.ok {
+                    let name = std::text::trim(member_text(parsed.value, "name"));
+                    if name == "" {
+                        name = std::text::trim(member_text(parsed.value, "tool"));
+                    }
+                    if name == "" && has_member(parsed.value, "function") {
+                        match std::serde::get(parsed.value, "function") {
+                            case Ok(fn_value): {
+                                match std::serde::kind(fn_value) {
+                                    case Ok(fn_kind): {
+                                        if fn_kind == "object" {
+                                            name = std::text::trim(member_text(fn_value, "name"));
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                    if name != "" && list_contains_text(known_tools, name) {
+                        let finish = start + extracted.end_index;
+                        if finish < n && std::text::slice(text, finish, finish + 1) == ")" {
+                            finish = finish + 1;
+                        }
+                        match parse_tool_call_block(std::text::slice(text, start, finish), "") {
+                            case Ok(tool_call): {
+                                out = record BareHit { found: true, end_index: finish, call: tool_call };
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !out.found {
+            // Case 2: name{...} or (name){...} shorthand starting at a boundary.
+            let boundary = start == 0 || is_space_char(std::text::slice(text, start - 1, start));
+            if boundary {
+                for tool_name in known_tools {
+                    if !out.found {
+                        let name_len = std::text::length(tool_name);
+                        if start + name_len <= n
+                            && std::text::slice(text, start, start + name_len) == tool_name {
+                            let j = skip_spaces_from(text, start + name_len);
+                            let after = j;
+                            if j < n && std::text::contains(")]`*", std::text::slice(text, j, j + 1)) {
+                                j = skip_spaces_from(text, j + 1);
+                            }
+                            if j < n && (std::text::slice(text, j, j + 1) == "("
+                                || std::text::slice(text, j, j + 1) == ":") {
+                                j = skip_spaces_from(text, j + 1);
+                            }
+                            if j < n && std::text::slice(text, j, j + 1) == "{" {
+                                let extracted = extract_balanced_json(std::text::slice(text, j, n));
+                                if extracted.found {
+                                    let finish = j + extracted.end_index;
+                                    let raw = std::text::slice(text, start, finish);
+                                    match parse_tool_call_block(raw, tool_name) {
+                                        case Ok(tool_call): {
+                                            out = record BareHit { found: true, end_index: finish, call: tool_call };
+                                        }
+                                        case Error(_): {
+                                        }
+                                    }
+                                }
+                            } else if after == j {
+                                // no-op
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn scan_bare_calls(text: Text, known_tools: List<Text>) -> List<ToolCall> {
+    let out: List<ToolCall> = [];
+    let i = 0;
+    let n = std::text::length(text);
+    let guard = 0;
+    while i < n && guard < 512 && std::list::len(out) < MAX_PARSED_CALLS {
+        let hit = bare_at(text, i, known_tools);
+        if hit.found && hit.end_index > i {
+            std::list::push(out, hit.call);
+            i = hit.end_index;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Tagged tool calls
+// ---------------------------------------------------------------------------
+
+struct MarkerHit {
+    found: Boolean,
+    index: Integer,
+    open_marker: Text,
+    close_marker: Text,
+}
+
+fn earliest_marker(text: Text, start: Integer) -> MarkerHit {
+    let hit = record MarkerHit { found: false, index: 0, open_marker: "", close_marker: "" };
+    let opens: List<Text> = [TOOL_CALL_MARKER, "<toolcall>", "<call>"];
+    let closes: List<Text> = [TOOL_CALL_END, "</toolcall>", "</call>"];
+    let i = 0;
+    let count = std::list::len(opens);
+    while i < count {
+        let open_marker = std::list::get(opens, i);
+        match std::text::index_of_from(text, open_marker, start) {
+            case Ok(pos): {
+                if !hit.found || pos < hit.index {
+                    hit = record MarkerHit {
+                        found: true,
+                        index: pos,
+                        open_marker: open_marker,
+                        close_marker: std::list::get(closes, i),
+                    };
+                }
+            }
+            case Error(_): {
+            }
+        }
+        i = i + 1;
+    }
+    return hit;
+}
+
+fn parse_tool_calls(text: Text, known_tools: List<Text>) -> List<ToolCall> {
+    let out: List<ToolCall> = [];
+    let tools = known_tools;
+    if std::list::len(tools) == 0 {
+        tools = default_known_tools();
+    }
+    let pos = 0;
+    let n = std::text::length(text);
+    let rounds = 0;
+    while pos < n && rounds < MAX_STREAM_ROUNDS && std::list::len(out) < MAX_PARSED_CALLS {
+        rounds = rounds + 1;
+        let marker = earliest_marker(text, pos);
+        if !marker.found {
+            for item in scan_bare_calls(std::text::slice(text, pos, n), tools) {
+                std::list::push(out, item);
+            }
+            pos = n;
+        } else {
+            if marker.index > pos {
+                for item in scan_bare_calls(std::text::slice(text, pos, marker.index), tools) {
+                    std::list::push(out, item);
+                }
+            }
+            let content_start = marker.index + std::text::length(marker.open_marker);
+            match std::text::index_of_from(text, marker.close_marker, content_start) {
+                case Ok(close_pos): {
+                    let block = std::text::slice(text, content_start, close_pos);
+                    match parse_tool_call_block(block, "") {
+                        case Ok(tool_call): {
+                            std::list::push(out, tool_call);
+                        }
+                        case Error(_): {
+                        }
+                    }
+                    pos = close_pos + std::text::length(marker.close_marker);
+                }
+                case Error(_): {
+                    let rest = std::text::slice(text, content_start, n);
+                    let extracted = extract_balanced_json(rest);
+                    if extracted.found {
+                        let brace_pos = std::text::length(rest) - std::text::length(extracted.body);
+                        // Keep the prefix before the brace so shorthand names work.
+                        let prefix = std::text::slice(rest, 0, brace_pos);
+                        let combined = prefix + extracted.body;
+                        match parse_tool_call_block(combined, "") {
+                            case Ok(tool_call): {
+                                std::list::push(out, tool_call);
+                            }
+                            case Error(_): {
+                            }
+                        }
+                        pos = content_start + extracted.end_index;
+                    } else {
+                        pos = n;
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// OpenAI payload parsing
+// ---------------------------------------------------------------------------
+
+fn parse_openai_tool_calls(payload: Text) -> List<ToolCall> {
+    let out: List<ToolCall> = [];
+    let parsed = decode_object_from_body(std::text::trim(payload));
+    if parsed.ok {
+        match std::serde::get(parsed.value, "choices") {
+            case Ok(choices): {
+                match std::serde::kind(choices) {
+                    case Ok(kind): {
+                        if kind == "list" {
+                            let choice_count = match std::serde::len(choices) {
+                                case Ok(number): number;
+                                case Error(_): 0;
+                            };
+                            if choice_count > 16 {
+                                choice_count = 16;
+                            }
+                            let c = 0;
+                            while c < choice_count && std::list::len(out) < MAX_PARSED_CALLS {
+                                match std::serde::at(choices, c) {
+                                    case Ok(choice): {
+                                        let source = "";
+                                        let has_source = false;
+                                        if has_member(choice, "delta") {
+                                            source = choice;
+                                            has_source = true;
+                                        } else if has_member(choice, "message") {
+                                            source = choice;
+                                            has_source = true;
+                                        }
+                                        if has_source {
+                                            let container = "";
+                                            if has_member(choice, "delta") {
+                                                match std::serde::get(choice, "delta") {
+                                                    case Ok(delta): {
+                                                        match std::serde::kind(delta) {
+                                                            case Ok(delta_kind): {
+                                                                if delta_kind == "object" {
+                                                                    container = delta;
+                                                                }
+                                                            }
+                                                            case Error(_): {
+                                                            }
+                                                        }
+                                                    }
+                                                    case Error(_): {
+                                                    }
+                                                }
+                                            } else {
+                                                match std::serde::get(choice, "message") {
+                                                    case Ok(message): {
+                                                        match std::serde::kind(message) {
+                                                            case Ok(message_kind): {
+                                                                if message_kind == "object" {
+                                                                    container = message;
+                                                                }
+                                                            }
+                                                            case Error(_): {
+                                                            }
+                                                        }
+                                                    }
+                                                    case Error(_): {
+                                                    }
+                                                }
+                                            }
+                                            if container != "" && has_member(container, "tool_calls") {
+                                                match std::serde::get(container, "tool_calls") {
+                                                    case Ok(raw_calls): {
+                                                        match std::serde::kind(raw_calls) {
+                                                            case Ok(calls_kind): {
+                                                                if calls_kind == "list" {
+                                                                    let call_count = match std::serde::len(raw_calls) {
+                                                                        case Ok(number): number;
+                                                                        case Error(_): 0;
+                                                                    };
+                                                                    if call_count > 16 {
+                                                                        call_count = 16;
+                                                                    }
+                                                                    let i = 0;
+                                                                    while i < call_count && std::list::len(out) < MAX_PARSED_CALLS {
+                                                                        match std::serde::at(raw_calls, i) {
+                                                                            case Ok(raw_call): {
+                                                                                let function_value = "";
+                                                                                let has_fn = false;
+                                                                                match std::serde::get(raw_call, "function") {
+                                                                                    case Ok(fn_value): {
+                                                                                        match std::serde::kind(fn_value) {
+                                                                                            case Ok(fn_kind): {
+                                                                                                if fn_kind == "object" {
+                                                                                                    function_value = fn_value;
+                                                                                                    has_fn = true;
+                                                                                                }
+                                                                                            }
+                                                                                            case Error(_): {
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                    case Error(_): {
+                                                                                    }
+                                                                                }
+                                                                                if has_fn {
+                                                                                    let name = std::text::trim(member_text(function_value, "name"));
+                                                                                    if is_valid_identifier(name) {
+                                                                                        let arguments_raw = "{}";
+                                                                                        if has_member(function_value, "arguments") {
+                                                                                            match member_arguments(function_value, "arguments") {
+                                                                                                case Ok(raw): {
+                                                                                                    arguments_raw = raw;
+                                                                                                }
+                                                                                                case Error(_): {
+                                                                                                }
+                                                                                            }
+                                                                                        }
+                                                                                        let arguments_json = normalize_arguments_json(arguments_raw);
+                                                                                        let call_id = std::text::trim(member_text(raw_call, "id"));
+                                                                                        if call_id == "" {
+                                                                                            call_id = build_call_id(name, arguments_json);
+                                                                                        }
+                                                                                        match std::serde::json_encode(function_value) {
+                                                                                            case Ok(raw_fn): {
+                                                                                                std::list::push(out, record ToolCall {
+                                                                                                    name: name,
+                                                                                                    arguments_json: arguments_json,
+                                                                                                    raw: raw_fn,
+                                                                                                    id: call_id,
+                                                                                                });
+                                                                                            }
+                                                                                            case Error(_): {
+                                                                                                std::list::push(out, record ToolCall {
+                                                                                                    name: name,
+                                                                                                    arguments_json: arguments_json,
+                                                                                                    raw: "",
+                                                                                                    id: call_id,
+                                                                                                });
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                }
+                                                                            }
+                                                                            case Error(_): {
+                                                                            }
+                                                                        }
+                                                                        i = i + 1;
+                                                                    }
+                                                                }
+                                                            }
+                                                            case Error(_): {
+                                                            }
+                                                        }
+                                                    }
+                                                    case Error(_): {
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                                c = c + 1;
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Stream chunk accumulator
+// ---------------------------------------------------------------------------
+
+fn init_stream() -> StreamState {
+    let calls: List<ToolCall> = [];
+    return record StreamState { buffer: "", calls: calls };
+}
+
+fn tag_prefix_hold(text: Text) -> Integer {
+    let tags: List<Text> = [
+        TOOL_CALL_MARKER,
+        TOOL_CALL_END,
+        "<toolcall>",
+        "</toolcall>",
+        "<call>",
+        "</call>",
+    ];
+    let hold = 0;
+    let n = std::text::length(text);
+    for tag in tags {
+        let tag_len = std::text::length(tag);
+        let max_prefix = tag_len;
+        let i = 1;
+        while i < max_prefix {
+            if n >= i && std::text::slice(text, n - i, n) == std::text::slice(tag, 0, i) {
+                if i > hold {
+                    hold = i;
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return hold;
+}
+
+fn tool_prefix_hold(text: Text, known_tools: List<Text>) -> Integer {
+    let hold = 0;
+    let n = std::text::length(text);
+    if n == 0 {
+        return 0;
+    }
+    for tool_name in known_tools {
+        let name_len = std::text::length(tool_name);
+        let search_from = 0;
+        let last = -1;
+        let rounds = 0;
+        let scanning = true;
+        while scanning && rounds < 64 {
+            rounds = rounds + 1;
+            match std::text::index_of_from(text, tool_name, search_from) {
+                case Ok(pos): {
+                    let boundary = pos == 0 || is_space_char(std::text::slice(text, pos - 1, pos));
+                    if boundary {
+                        last = pos;
+                    }
+                    search_from = pos + name_len;
+                    if search_from >= n {
+                        scanning = false;
+                    }
+                }
+                case Error(_): {
+                    scanning = false;
+                }
+            }
+        }
+        if last >= 0 && n - last > 0 {
+            let suffix = std::text::slice(text, last, n);
+            let looks_like_start = std::text::contains(suffix, "{")
+                || std::text::contains(suffix, "(")
+                || std::text::contains(suffix, ":")
+                || std::text::contains(suffix, "`")
+                || std::text::contains(suffix, "[")
+                || std::text::length(suffix) <= name_len + 2;
+            if looks_like_start && n - last > hold {
+                hold = n - last;
+            }
+        }
+    }
+    return hold;
+}
+
+fn first_stream_event(text: Text, known_tools: List<Text>) -> StreamEvent {
+    let none = record StreamEvent { kind: "", begin_index: 0, stop_index: 0, call: empty_call() };
+    let out = none;
+    let n = std::text::length(text);
+    let marker = earliest_marker(text, 0);
+    let marker_start = -1;
+    let marker_complete = false;
+    let marker_end = 0;
+    let marker_call = empty_call();
+    if marker.found {
+        marker_start = marker.index;
+        let content_start = marker.index + std::text::length(marker.open_marker);
+        match std::text::index_of_from(text, marker.close_marker, content_start) {
+            case Ok(close_pos): {
+                match parse_tool_call_block(std::text::slice(text, content_start, close_pos), "") {
+                    case Ok(tool_call): {
+                        marker_call = tool_call;
+                        marker_complete = true;
+                        marker_end = close_pos + std::text::length(marker.close_marker);
+                    }
+                    case Error(_): {
+                        marker_complete = true;
+                        marker_end = close_pos + std::text::length(marker.close_marker);
+                    }
+                }
+            }
+            case Error(_): {
+                let rest = std::text::slice(text, content_start, n);
+                let extracted = extract_balanced_json(rest);
+                if extracted.found {
+                    let brace_pos = std::text::length(rest) - std::text::length(extracted.body);
+                    let prefix = std::text::slice(rest, 0, brace_pos);
+                    match parse_tool_call_block(prefix + extracted.body, "") {
+                        case Ok(tool_call): {
+                            marker_call = tool_call;
+                            marker_complete = true;
+                            marker_end = content_start + extracted.end_index;
+                        }
+                        case Error(_): {
+                            marker_complete = true;
+                            marker_end = content_start + extracted.end_index;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let bare_start = -1;
+    let bare_end = 0;
+    let bare_call = empty_call();
+    let i = 0;
+    let guard = 0;
+    while i < n && bare_start < 0 && guard < 512 {
+        guard = guard + 1;
+        if marker_start >= 0 && i >= marker_start {
+            i = n;
+        } else {
+            let hit = bare_at(text, i, known_tools);
+            if hit.found && hit.end_index > i {
+                bare_start = i;
+                bare_end = hit.end_index;
+                bare_call = hit.call;
+            } else {
+                i = i + 1;
+            }
+        }
+    }
+    // Prefer the earliest complete or pending event.
+    if marker_start >= 0 && (bare_start < 0 || marker_start <= bare_start) {
+        if marker_complete {
+            out = record StreamEvent {
+                kind: "complete",
+                begin_index: marker_start,
+                stop_index: marker_end,
+                call: marker_call,
+            };
+        } else {
+            out = record StreamEvent {
+                kind: "incomplete",
+                begin_index: marker_start,
+                stop_index: 0,
+                call: empty_call(),
+            };
+        }
+    } else if bare_start >= 0 {
+        out = record StreamEvent {
+            kind: "complete",
+            begin_index: bare_start,
+            stop_index: bare_end,
+            call: bare_call,
+        };
+    }
+    return out;
+}
+
+fn append_stream_call(calls: List<ToolCall>, call: ToolCall) -> List<ToolCall> {
+    let out = copy_calls(calls);
+    if call.name != "" && std::list::len(out) < MAX_PARSED_CALLS {
+        std::list::push(out, call);
+    }
+    return out;
+}
+
+fn stream_feed(state: StreamState, chunk: Text, known_tools: List<Text>) -> StreamResult {
+    let tools = known_tools;
+    if std::list::len(tools) == 0 {
+        tools = default_known_tools();
+    }
+    let buffer = state.buffer + chunk;
+    let calls = copy_calls(state.calls);
+    let safe = "";
+    let looping = true;
+    let rounds = 0;
+    while looping && rounds < MAX_STREAM_ROUNDS {
+        rounds = rounds + 1;
+        let event = first_stream_event(buffer, tools);
+        if event.kind == "complete" && event.stop_index > event.begin_index {
+            safe = safe + std::text::slice(buffer, 0, event.begin_index);
+            calls = append_stream_call(calls, event.call);
+            buffer = std::text::slice(buffer, event.stop_index, std::text::length(buffer));
+        } else if event.kind == "incomplete" {
+            safe = safe + std::text::slice(buffer, 0, event.begin_index);
+            buffer = std::text::slice(buffer, event.begin_index, std::text::length(buffer));
+            looping = false;
+        } else {
+            let n = std::text::length(buffer);
+            let hold_tags = tag_prefix_hold(buffer);
+            let hold_tools = tool_prefix_hold(buffer, tools);
+            let hold = hold_tags;
+            if hold_tools > hold {
+                hold = hold_tools;
+            }
+            if hold > n {
+                hold = n;
+            }
+            safe = safe + std::text::slice(buffer, 0, n - hold);
+            buffer = std::text::slice(buffer, n - hold, n);
+            looping = false;
+        }
+    }
+    return record StreamResult {
+        state: record StreamState { buffer: buffer, calls: calls },
+        safe: safe,
+    };
+}
+
+fn stream_flush(state: StreamState, known_tools: List<Text>) -> StreamResult {
+    let tools = known_tools;
+    if std::list::len(tools) == 0 {
+        tools = default_known_tools();
+    }
+    let calls = copy_calls(state.calls);
+    let remaining = state.buffer;
+    for item in parse_tool_calls(remaining, tools) {
+        calls = append_stream_call(calls, item);
+    }
+    let stripped = std::regex::replace("</?(?:tool_call|toolcall|call)>", remaining, "");
+    let safe = strip_role_markers(stripped);
+    return record StreamResult {
+        state: record StreamState { buffer: "", calls: calls },
+        safe: safe,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Masking, formatting and telemetry helpers
+// ---------------------------------------------------------------------------
+
+fn is_role_prefix(prefix: Text) -> Boolean {
+    let upper = std::text::to_upper(prefix);
+    return upper == "TOOL"
+        || upper == "ASSISTANT"
+        || upper == "USER"
+        || upper == "SYSTEM";
+}
+
+fn strip_role_markers(text: Text) -> Text {
+    let lines = std::text::split(text, "\n");
+    let kept: List<Text> = [];
+    for line in lines {
+        let trimmed = std::text::trim(line);
+        let drop = false;
+        let out_line = line;
+        if std::text::starts_with(trimmed, "[OBSERVATION") {
+            drop = true;
+        } else if std::text::starts_with(trimmed, "[") {
+            match std::text::index_of(trimmed, "]") {
+                case Ok(close): {
+                    let inside = std::text::slice(trimmed, 1, close);
+                    if is_role_prefix(inside) {
+                        out_line = std::text::slice(trimmed, close + 1, std::text::length(trimmed));
+                        out_line = std::text::trim(out_line);
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        if !drop {
+            std::list::push(kept, out_line);
+        }
+    }
+    return std::text::trim(std::text::join(kept, "\n"));
+}
+
+fn strip_tool_calls(text: Text, known_tools: List<Text>) -> Text {
+    let tools = known_tools;
+    if std::list::len(tools) == 0 {
+        tools = default_known_tools();
+    }
+    let working = text;
+    let rounds = 0;
+    let changed = true;
+    while changed && rounds < MAX_STREAM_ROUNDS {
+        changed = false;
+        rounds = rounds + 1;
+        let marker = earliest_marker(working, 0);
+        if marker.found {
+            let content_start = marker.index + std::text::length(marker.open_marker);
+            match std::text::index_of_from(working, marker.close_marker, content_start) {
+                case Ok(close_pos): {
+                    let finish = close_pos + std::text::length(marker.close_marker);
+                    working = std::text::slice(working, 0, marker.index)
+                        + std::text::slice(working, finish, std::text::length(working));
+                    changed = true;
+                }
+                case Error(_): {
+                    let rest = std::text::slice(working, content_start, std::text::length(working));
+                    let extracted = extract_balanced_json(rest);
+                    if extracted.found {
+                        let finish = content_start + extracted.end_index;
+                        working = std::text::slice(working, 0, marker.index)
+                            + std::text::slice(working, finish, std::text::length(working));
+                        changed = true;
+                    } else {
+                        working = std::text::slice(working, 0, marker.index);
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if !changed {
+            // Remove the first complete bare call span, if any.
+            let n = std::text::length(working);
+            let i = 0;
+            let found_span = -1;
+            let found_end = 0;
+            let guard = 0;
+            while i < n && found_span < 0 && guard < 512 {
+                guard = guard + 1;
+                let hit = bare_at(working, i, tools);
+                if hit.found && hit.end_index > i {
+                    found_span = i;
+                    found_end = hit.end_index;
+                } else {
+                    i = i + 1;
+                }
+            }
+            if found_span >= 0 {
+                working = std::text::slice(working, 0, found_span)
+                    + std::text::slice(working, found_end, n);
+                changed = true;
+            }
+        }
+    }
+    let tags_removed = std::regex::replace("</?(?:tool_call|toolcall|call)>", working, "");
+    return strip_role_markers(tags_removed);
+}
+
+fn truncate_field(value: Text, max_length: Integer) -> Text {
+    let out = value;
+    let limit = max_length;
+    if limit < 0 {
+        limit = 0;
+    }
+    let n = std::text::length(value);
+    if n > limit {
+        let omitted = n - limit;
+        out = std::text::slice(value, 0, limit)
+            + "... [truncated " + std::text::from_int(omitted) + " chars]";
+    }
+    return out;
+}
+
+fn format_observation(tool: Text, status: Text, payload_json: Text) -> Text {
+    return "[OBSERVATION] tool=" + tool + " status=" + status + " " + payload_json;
+}
+
+fn observation_guidance(is_empty: Boolean, attempted_query: Text, duplicate_query: Boolean) -> Text {
+    let out = "";
+    if is_empty {
+        out = "La busqueda no arrojo fuentes externas. " + WEB_SEARCH_NO_REPEAT_GUIDANCE;
+        if attempted_query != "" {
+            out = out + " QUERY YA INTENTADA: " + json_quote(attempted_query) + ".";
+        }
+        if duplicate_query {
+            out = out + " Esa query exacta ya se ejecuto antes en este turno.";
+        }
+    } else {
+        out = WEB_SEARCH_SYNTHESIS_CONTRACT;
+    }
+    return out;
+}
+
+fn tool_call_json(tool_call: ToolCall) -> Text {
+    let arguments_json = normalize_arguments_json(tool_call.arguments_json);
+    return "{\"name\": " + json_quote(tool_call.name) + ", \"arguments\": " + arguments_json + "}";
+}
+
+fn format_tool_call_block(tool_call: ToolCall) -> Text {
+    return TOOL_CALL_MARKER + tool_call_json(tool_call) + TOOL_CALL_END;
+}
+
+fn tool_event_start_json(tool_call: ToolCall) -> Text {
+    let arguments_json = normalize_arguments_json(tool_call.arguments_json);
+    return "{\"type\": \"tool_call_start\", \"tool\": " + json_quote(tool_call.name)
+        + ", \"arguments\": " + arguments_json + "}";
+}
+
+fn embed_output_json(output: Text) -> Text {
+    let out = "null";
+    let trimmed = std::text::trim(output);
+    if trimmed != "" && is_json_valid(trimmed) {
+        out = trimmed;
+    } else if trimmed != "" {
+        out = json_quote(trimmed);
+    }
+    return out;
+}
+
+fn tool_event_result_json(
+    tool_call: ToolCall,
+    status: Text,
+    output_json: Text,
+    duration_ms: Real,
+    error_text: Text
+) -> Text {
+    let error_json = "null";
+    if error_text != "" {
+        error_json = json_quote(error_text);
+    }
+    return "{\"type\": \"tool_call_result\", \"tool\": " + json_quote(tool_call.name)
+        + ", \"status\": " + json_quote(status)
+        + ", \"output\": " + embed_output_json(output_json)
+        + ", \"duration_ms\": " + format_2(duration_ms)
+        + ", \"error\": " + error_json + "}";
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_extract_balanced_json_nested_strings() -> Boolean {
+    let found = extract_balanced_json("x {\"a\": \"}\", \"b\": {\"c\": 1}} y");
+    let missing = extract_balanced_json("sin objeto");
+    return found.found
+        && found.body == "{\"a\": \"}\", \"b\": {\"c\": 1}}"
+        && found.end_index == 27
+        && !missing.found;
+}
+
+fn test_parse_json_block_with_arguments() -> Boolean {
+    let parsed = parse_tool_call_block("{\"name\": \"web_search\", \"arguments\": {\"query\": \"helios\"}}", "");
+    let ok = false;
+    match parsed {
+        case Ok(tool_call): {
+            ok = tool_call.name == "web_search"
+                && std::text::contains(tool_call.arguments_json, "helios")
+                && std::text::starts_with(tool_call.id, "call_web_search_")
+                && std::text::length(tool_call.id) == 32;
+        }
+        case Error(_): {
+        }
+    }
+    return ok;
+}
+
+fn test_parse_function_style_block_and_string_arguments() -> Boolean {
+    let parsed = parse_tool_call_block("{\"function\": {\"name\": \"host_cli\", \"arguments\": \"{\\\"cmd\\\": \\\"ls\\\"}\"}}", "");
+    let ok = false;
+    match parsed {
+        case Ok(tool_call): {
+            ok = tool_call.name == "host_cli"
+                && std::text::contains(tool_call.arguments_json, "\"cmd\"")
+                && tool_call.id != "";
+        }
+        case Error(_): {
+        }
+    }
+    return ok;
+}
+
+fn test_parse_shorthand_block_with_default_name() -> Boolean {
+    let parsed = parse_tool_call_block("web_search{\"query\": \"x\"}", "web_search");
+    let parsed_named = parse_tool_call_block("web_search{\"query\": \"x\"}", "");
+    let ok = false;
+    match parsed {
+        case Ok(tool_call): {
+            ok = tool_call.name == "web_search" && std::text::contains(tool_call.arguments_json, "\"query\"");
+        }
+        case Error(_): {
+        }
+    }
+    let named_ok = false;
+    match parsed_named {
+        case Ok(tool_call): {
+            named_ok = tool_call.name == "web_search";
+        }
+        case Error(_): {
+        }
+    }
+    return ok && named_ok;
+}
+
+fn test_parse_tool_call_block_rejects_invalid() -> Boolean {
+    let empty = parse_tool_call_block("", "");
+    let no_name = parse_tool_call_block("{\"arguments\": {}}", "");
+    let bad_json = parse_tool_call_block("web_search{not json}", "web_search");
+    let empty_ok = match empty { case Ok(_): true; case Error(_): false; };
+    let no_name_ok = match no_name { case Ok(_): true; case Error(_): false; };
+    let bad_ok = match bad_json { case Ok(_): true; case Error(_): false; };
+    return !empty_ok && !no_name_ok && !bad_ok;
+}
+
+fn test_normalize_arguments_variants() -> Boolean {
+    let object_args = normalize_arguments_json("{\"a\": 1}");
+    let scalar_args = normalize_arguments_json("42");
+    let text_args = normalize_arguments_json("not json");
+    let empty_args = normalize_arguments_json("  ");
+    return std::text::contains(object_args, "\"a\"")
+        && std::text::contains(scalar_args, "\"input\": 42")
+        && std::text::contains(text_args, "\"input\": \"not json\"")
+        && empty_args == "{}";
+}
+
+fn test_parse_tagged_and_bare_calls_together() -> Boolean {
+    let text = "intro <tool_call>{\"name\": \"web_search\", \"arguments\": {\"query\": \"a\"}}</tool_call> y luego host_cli{\"cmd\": \"ls\"} fin";
+    let calls = parse_tool_calls(text, default_known_tools());
+    let tags = parse_tool_calls("<toolcall>{\"tool\": \"ocr\", \"args\": {\"path\": \"x\"}}</toolcall>", default_known_tools());
+    let unclosed = parse_tool_calls("<tool_call>{\"name\": \"ocr\", \"arguments\": {}}", default_known_tools());
+    return std::list::len(calls) == 2
+        && calls[0].name == "web_search"
+        && calls[1].name == "host_cli"
+        && std::list::len(tags) == 1
+        && tags[0].name == "ocr"
+        && std::list::len(unclosed) == 1
+        && unclosed[0].name == "ocr";
+}
+
+fn test_parse_bare_json_object_with_known_tool() -> Boolean {
+    let text = "usa {\"name\": \"workspace_map\", \"arguments\": {\"q\": \"x\"}} ya";
+    let calls = parse_tool_calls(text, default_known_tools());
+    let unknown = parse_tool_calls("usa {\"name\": \"not_a_tool\", \"arguments\": {}} ya", default_known_tools());
+    return std::list::len(calls) == 1
+        && calls[0].name == "workspace_map"
+        && std::list::len(unknown) == 0;
+}
+
+fn test_parse_openai_tool_calls_payload() -> Boolean {
+    let payload = "{\"choices\": [{\"delta\": {\"tool_calls\": [{\"id\": \"call_1\", \"function\": {\"name\": \"web_search\", \"arguments\": \"{\\\"query\\\": \\\"x\\\"}\"}}]}}]}";
+    let calls = parse_openai_tool_calls(payload);
+    let empty = parse_openai_tool_calls("{}");
+    let bad = parse_openai_tool_calls("no json");
+    return std::list::len(calls) == 1
+        && calls[0].name == "web_search"
+        && calls[0].id == "call_1"
+        && std::text::contains(calls[0].arguments_json, "query")
+        && std::list::len(empty) == 0
+        && std::list::len(bad) == 0;
+}
+
+fn test_strip_role_markers_removes_markers_and_observation_lines() -> Boolean {
+    let text = "[TOOL] resultado\n[OBSERVATION] tool=x status=ok {}\n[ASSISTANT] respuesta final";
+    let stripped = strip_role_markers(text);
+    return stripped == "resultado\nrespuesta final"
+        && strip_role_markers("texto normal") == "texto normal"
+        && strip_role_markers("") == "";
+}
+
+fn test_strip_tool_calls_removes_tagged_and_bare() -> Boolean {
+    let tagged = "antes <tool_call>{\"name\": \"ocr\", \"arguments\": {}}</tool_call> despues";
+    let bare = "antes web_search{\"query\": \"x\"} despues";
+    let roles = "[TOOL] antes";
+    return strip_tool_calls(tagged, default_known_tools()) == "antes  despues"
+        && strip_tool_calls(bare, default_known_tools()) == "antes  despues"
+        && strip_tool_calls(roles, default_known_tools()) == "antes";
+}
+
+fn test_stream_feed_plain_text_forwards_immediately() -> Boolean {
+    let state = init_stream();
+    let out = stream_feed(state, "hola mundo", default_known_tools());
+    return out.safe == "hola mundo"
+        && out.state.buffer == ""
+        && std::list::len(out.state.calls) == 0
+        && state.buffer == "";
+}
+
+fn test_stream_withholds_split_marker_and_extracts_call() -> Boolean {
+    let tools = default_known_tools();
+    let state = init_stream();
+    let first = stream_feed(state, "hola <tool_c", tools);
+    let second = stream_feed(first.state, "all>{\"name\": \"ocr\", \"arguments\": {\"path\": \"x\"}}</tool_call> fin", tools);
+    return first.safe == "hola "
+        && std::text::contains(first.state.buffer, "<tool_c")
+        && second.safe == " fin"
+        && std::list::len(second.state.calls) == 1
+        && second.state.calls[0].name == "ocr";
+}
+
+fn test_stream_withholds_bare_call_until_complete() -> Boolean {
+    let tools = default_known_tools();
+    let state = init_stream();
+    let first = stream_feed(state, "pre web_search{\"query\": \"x\"", tools);
+    let second = stream_feed(first.state, "} post", tools);
+    return first.safe == "pre "
+        && std::text::contains(first.state.buffer, "web_search")
+        && second.safe == " post"
+        && std::list::len(second.state.calls) == 1
+        && second.state.calls[0].name == "web_search";
+}
+
+fn test_stream_flush_parses_pending_and_strips() -> Boolean {
+    let tools = default_known_tools();
+    let state = init_stream();
+    let fed = stream_feed(state, "texto [TOOL] <tool_call>{\"name\": \"ocr\", \"arguments\": {}}</tool_call>", tools);
+    let flushed = stream_flush(fed.state, tools);
+    let pending_calls: List<ToolCall> = [];
+    let pending = record StreamState {
+        buffer: "[TOOL] pendiente <tool_call>{\"name\": \"ocr\", \"arguments\": {}}</tool_call>",
+        calls: pending_calls,
+    };
+    let flushed_pending = stream_flush(pending, tools);
+    return flushed.state.buffer == ""
+        && std::list::len(flushed.state.calls) == 1
+        && std::text::contains(fed.safe, "texto")
+        && std::text::contains(flushed_pending.safe, "pendiente")
+        && std::list::len(flushed_pending.state.calls) == 1;
+}
+
+fn test_truncate_field_and_format_observation() -> Boolean {
+    let truncated = truncate_field("abcdefghij", 4);
+    let short = truncate_field("abc", 10);
+    let obs = format_observation("web_search", "success", "{\"rows\": 2}");
+    return truncated == "abcd... [truncated 6 chars]"
+        && short == "abc"
+        && obs == "[OBSERVATION] tool=web_search status=success {\"rows\": 2}";
+}
+
+fn test_observation_guidance_empty_and_evidence() -> Boolean {
+    let empty = observation_guidance(true, "query x", true);
+    let evidence = observation_guidance(false, "", false);
+    return std::text::contains(empty, "NO repitas")
+        && std::text::contains(empty, "\"query x\"")
+        && std::text::contains(empty, "query exacta")
+        && std::text::contains(evidence, "CONTRATO DE SINTESIS");
+}
+
+fn test_tool_event_json_is_valid_and_escaped() -> Boolean {
+    let tool_call = make_call("web_search", "{\"query\": \"a\\\"b\"}", "");
+    let start_json = tool_event_start_json(tool_call);
+    let result_json = tool_event_result_json(tool_call, "success", "{\"rows\": [1, 2]}", 12.345, "");
+    let error_json = tool_event_result_json(tool_call, "error", "boom", 0.0, "fallo \"x\"");
+    let call_json = tool_call_json(tool_call);
+    let block = format_tool_call_block(tool_call);
+    let replayed = parse_tool_calls(block, default_known_tools());
+    return is_json_valid(start_json)
+        && is_json_valid(result_json)
+        && is_json_valid(error_json)
+        && is_json_valid(call_json)
+        && std::text::contains(start_json, "\"tool_call_start\"")
+        && std::text::contains(result_json, "\"duration_ms\": 12.35")
+        && std::text::contains(result_json, "\"output\": {\"rows\": [1, 2]}")
+        && std::text::contains(result_json, "\"error\": null")
+        && std::text::contains(error_json, "\"output\": \"boom\"")
+        && std::text::contains(error_json, "\"error\": \"fallo \\\"x\\\"\"")
+        && std::list::len(replayed) == 1
+        && replayed[0].name == "web_search"
+        && std::text::contains(replayed[0].arguments_json, "a\\\"b");
+}
+
+fn test_json_escape_helpers() -> Boolean {
+    return json_quote("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\""
+        && json_quote("") == "\"\""
+        && is_valid_identifier("web_search")
+        && is_valid_identifier("tool-1")
+        && !is_valid_identifier("")
+        && !is_valid_identifier("has space")
+        && !is_valid_identifier("bad.name");
+}

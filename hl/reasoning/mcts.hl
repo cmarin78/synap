@@ -1,0 +1,654 @@
+// mcts.hl — pure Monte Carlo Tree Search primitives plus the epistemic leaf
+// value function of the Python MCTS planner.
+//
+// Mirrors src/reasoning/mcts_planner.py (weights, cop-out penalty, timeout
+// factor, should_branch, branch_universe_id) and adds the UCT selection,
+// backpropagation and bounded expansion state machine used to explore a tree
+// without effects.
+
+const MAX_BRANCH_COUNT: Integer = 8;
+const DEFAULT_BRANCH_COUNT: Integer = 3;
+const BRANCH_FAILURE_THRESHOLD: Integer = 2;
+const MAX_SEARCH_NODES: Integer = 64;
+const MAX_SEARCH_ROUNDS: Integer = 64;
+
+const WEIGHT_OBJECTIVE: Real = 0.5;
+const WEIGHT_DEAD_END: Real = 0.3;
+const WEIGHT_TOOL: Real = 0.2;
+const COP_OUT_PENALTY: Real = 0.7;
+const TIMEOUT_SCORE_FACTOR: Real = 0.25;
+const DEFAULT_EXPLORATION: Real = 1.4142135623730951;
+
+struct MCTSNode {
+    id: Integer,
+    parent: Integer,
+    visits: Integer,
+    value: Real,
+    prior: Real,
+}
+
+struct MCTSState {
+    nodes: List<MCTSNode>,
+    rounds: Integer,
+    max_rounds: Integer,
+    max_nodes: Integer,
+    done: Boolean,
+    reason: Text,
+}
+
+// ---------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------
+
+fn clamp_unit(value: Real) -> Real {
+    let out = value;
+    if out < 0.0 {
+        out = 0.0;
+    }
+    if out > 1.0 {
+        out = 1.0;
+    }
+    return out;
+}
+
+fn clamp_int(value: Integer, low: Integer, high: Integer) -> Integer {
+    let out = value;
+    if out < low {
+        out = low;
+    }
+    if out > high {
+        out = high;
+    }
+    return out;
+}
+
+fn trim_dashes(text: Text) -> Text {
+    let start = 0;
+    let finish = std::text::length(text);
+    let scanning = true;
+    while scanning && start < finish {
+        if std::text::slice(text, start, start + 1) == "-" {
+            start = start + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    scanning = true;
+    while scanning && finish > start {
+        if std::text::slice(text, finish - 1, finish) == "-" {
+            finish = finish - 1;
+        } else {
+            scanning = false;
+        }
+    }
+    return std::text::slice(text, start, finish);
+}
+
+fn branch_universe_id(parent_universe_id: Text, index: Integer, token: Text) -> Text {
+    let slug = std::regex::replace("[^a-zA-Z0-9]+", std::text::to_lower(parent_universe_id), "-");
+    slug = trim_dashes(slug);
+    if slug == "" {
+        slug = "root";
+    }
+    return "univ-mcts-" + slug + "-" + token + "-branch-" + std::text::from_int(index);
+}
+
+fn bounded_branch_count(requested: Integer) -> Integer {
+    return clamp_int(requested, 1, MAX_BRANCH_COUNT);
+}
+
+fn should_branch(failures: Integer, enabled: Boolean, threshold: Integer) -> Boolean {
+    let out = false;
+    if enabled {
+        let needed = threshold;
+        if needed < 1 {
+            needed = 1;
+        }
+        out = failures >= needed;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Leaf value function (epistemic scoring)
+// ---------------------------------------------------------------------------
+
+fn epistemic_score(
+    consistency: Real,
+    dead_end_freedom: Real,
+    tool_feasibility: Real,
+    cop_out: Real,
+    timed_out: Boolean
+) -> Real {
+    let total = WEIGHT_OBJECTIVE * clamp_unit(consistency)
+        + WEIGHT_DEAD_END * clamp_unit(dead_end_freedom)
+        + WEIGHT_TOOL * clamp_unit(tool_feasibility);
+    let penalty = clamp_unit(cop_out);
+    if penalty > 0.0 {
+        total = total - penalty;
+        if total < 0.0 {
+            total = 0.0;
+        }
+    }
+    if timed_out {
+        total = total * TIMEOUT_SCORE_FACTOR;
+    }
+    return total;
+}
+
+fn cop_out_penalty(text: Text) -> Real {
+    let lowered = std::text::to_lower(text);
+    let penalty = 0.0;
+    let patterns: List<Text> = [
+        "buscar en linea",
+        "buscar en línea",
+        "buscar en internet",
+        "consultar la documentacion",
+        "consultar la documentación",
+        "depende de tu caso",
+        "depende del caso",
+        "para obtener mas detalles",
+        "para obtener más detalles",
+        "busca en la web",
+        "como modelo de lenguaje",
+    ];
+    for pattern in patterns {
+        if std::text::contains(lowered, pattern) {
+            penalty = COP_OUT_PENALTY;
+        }
+    }
+    return penalty;
+}
+
+fn freedom_from_penalties(rejected_decisions: Integer, max_origin_penalty: Real) -> Real {
+    let penalty = 0.0;
+    if rejected_decisions > 0 {
+        let rejected = std::math::to_real(rejected_decisions) * 0.25;
+        if rejected > 1.0 {
+            rejected = 1.0;
+        }
+        penalty = penalty + rejected;
+    }
+    let origin = clamp_unit(max_origin_penalty) / 2.0;
+    penalty = penalty + origin;
+    return clamp_unit(1.0 - penalty);
+}
+
+fn tool_feasibility(feasible_calls: Integer, total_calls: Integer) -> Real {
+    let out = 1.0;
+    if total_calls <= 0 {
+        out = 1.0;
+    } else if feasible_calls <= 0 {
+        out = 0.0;
+    } else if feasible_calls >= total_calls {
+        out = 1.0;
+    } else {
+        out = std::math::to_real(feasible_calls) / std::math::to_real(total_calls);
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// UCT tree operations
+// ---------------------------------------------------------------------------
+
+fn expected_value(node: MCTSNode) -> Real {
+    let out = 0.0;
+    if node.visits > 0 {
+        out = node.value / std::math::to_real(node.visits);
+    }
+    return out;
+}
+
+// Unexplored children get their prior plus the exploration bonus scaled by
+// the parent's visit count; explored children use mean reward + c*sqrt(ln(N+1)/n).
+fn uct_score(node: MCTSNode, parent_visits: Integer, c: Real) -> Real {
+    let parent_n = parent_visits;
+    if parent_n < 0 {
+        parent_n = 0;
+    }
+    let log_term = std::math::log(std::math::to_real(parent_n + 1));
+    let bonus = c * std::math::sqrt(log_term);
+    let out = node.prior + bonus;
+    if node.visits > 0 {
+        let mean = node.value / std::math::to_real(node.visits);
+        out = mean + c * std::math::sqrt(log_term / std::math::to_real(node.visits));
+    }
+    return out;
+}
+
+fn find_node_index(nodes: List<MCTSNode>, id: Integer) -> Integer {
+    let found = -1;
+    let i = 0;
+    let count = std::list::len(nodes);
+    while i < count && found < 0 {
+        if std::list::get(nodes, i).id == id {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn parent_visits(nodes: List<MCTSNode>, parent_id: Integer) -> Integer {
+    let out = 0;
+    let index = find_node_index(nodes, parent_id);
+    if index >= 0 {
+        out = std::list::get(nodes, index).visits;
+    }
+    return out;
+}
+
+fn select_child(nodes: List<MCTSNode>, parent_id: Integer, c: Real) -> Integer {
+    let best_id = -1;
+    let best_score = 0.0;
+    let seen = false;
+    let visits = parent_visits(nodes, parent_id);
+    let i = 0;
+    let count = std::list::len(nodes);
+    while i < count {
+        let node = std::list::get(nodes, i);
+        if node.parent == parent_id {
+            let score = uct_score(node, visits, c);
+            if !seen || score > best_score || (score == best_score && node.id < best_id) {
+                seen = true;
+                best_score = score;
+                best_id = node.id;
+            }
+        }
+        i = i + 1;
+    }
+    return best_id;
+}
+
+fn best_child(nodes: List<MCTSNode>, parent_id: Integer) -> Integer {
+    let best_id = -1;
+    let best_value = 0.0;
+    let best_visits = -1;
+    let seen = false;
+    let i = 0;
+    let count = std::list::len(nodes);
+    while i < count {
+        let node = std::list::get(nodes, i);
+        if node.parent == parent_id {
+            let mean = expected_value(node);
+            let better = !seen
+                || mean > best_value
+                || (mean == best_value && node.visits > best_visits)
+                || (mean == best_value && node.visits == best_visits && node.id < best_id);
+            if better {
+                seen = true;
+                best_value = mean;
+                best_visits = node.visits;
+                best_id = node.id;
+            }
+        }
+        i = i + 1;
+    }
+    return best_id;
+}
+
+fn update_node(nodes: List<MCTSNode>, id: Integer, reward: Real) -> List<MCTSNode> {
+    let out: List<MCTSNode> = [];
+    let i = 0;
+    let count = std::list::len(nodes);
+    while i < count {
+        let node = std::list::get(nodes, i);
+        if node.id == id {
+            let old_visits = node.visits;
+            if old_visits < 0 {
+                old_visits = 0;
+            }
+            let new_value = (node.value * std::math::to_real(old_visits) + reward)
+                / std::math::to_real(old_visits + 1);
+            std::list::push(out, record MCTSNode {
+                id: node.id,
+                parent: node.parent,
+                visits: old_visits + 1,
+                value: new_value,
+                prior: node.prior,
+            });
+        } else {
+            std::list::push(out, node);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn backpropagate(nodes: List<MCTSNode>, leaf_id: Integer, reward: Real) -> List<MCTSNode> {
+    let clamped = clamp_unit(reward);
+    let current = leaf_id;
+    let steps = 0;
+    let limit = std::list::len(nodes) + 1;
+    let working = nodes;
+    while current >= 0 && steps < limit {
+        let index = find_node_index(working, current);
+        if index < 0 {
+            current = -1;
+        } else {
+            let node = std::list::get(working, index);
+            working = update_node(working, current, clamped);
+            current = node.parent;
+            steps = steps + 1;
+        }
+    }
+    return working;
+}
+
+// ---------------------------------------------------------------------------
+// Bounded branching state machine
+// ---------------------------------------------------------------------------
+
+fn init_search(root_prior: Real, max_nodes: Integer, max_rounds: Integer) -> MCTSState {
+    let node_cap = clamp_int(max_nodes, 1, MAX_SEARCH_NODES);
+    let round_cap = clamp_int(max_rounds, 1, MAX_SEARCH_ROUNDS);
+    let root = record MCTSNode {
+        id: 0,
+        parent: -1,
+        visits: 0,
+        value: 0.0,
+        prior: clamp_unit(root_prior),
+    };
+    let nodes: List<MCTSNode> = [];
+    std::list::push(nodes, root);
+    return record MCTSState {
+        nodes: nodes,
+        rounds: 0,
+        max_rounds: round_cap,
+        max_nodes: node_cap,
+        done: false,
+        reason: "",
+    };
+}
+
+fn next_node_id(nodes: List<MCTSNode>) -> Integer {
+    let next_id = 0;
+    let i = 0;
+    let count = std::list::len(nodes);
+    while i < count {
+        let id = std::list::get(nodes, i).id;
+        if id >= next_id {
+            next_id = id + 1;
+        }
+        i = i + 1;
+    }
+    return next_id;
+}
+
+fn expand_branch(state: MCTSState, parent_id: Integer, prior: Real) -> Result<MCTSState, Text> {
+    let out: Result<MCTSState, Text> = Error("search is already finished");
+    let count = std::list::len(state.nodes);
+    if !state.done && find_node_index(state.nodes, parent_id) < 0 {
+        out = Error("parent node does not exist");
+    } else if !state.done && count >= state.max_nodes {
+        out = Ok(record MCTSState {
+            nodes: state.nodes,
+            rounds: state.rounds,
+            max_rounds: state.max_rounds,
+            max_nodes: state.max_nodes,
+            done: true,
+            reason: "node_budget",
+        });
+    } else if !state.done {
+        let nodes: List<MCTSNode> = [];
+        for existing in state.nodes {
+            std::list::push(nodes, existing);
+        }
+        std::list::push(nodes, record MCTSNode {
+            id: next_node_id(state.nodes),
+            parent: parent_id,
+            visits: 0,
+            value: 0.0,
+            prior: clamp_unit(prior),
+        });
+        out = Ok(record MCTSState {
+            nodes: nodes,
+            rounds: state.rounds,
+            max_rounds: state.max_rounds,
+            max_nodes: state.max_nodes,
+            done: false,
+            reason: state.reason,
+        });
+    }
+    return out;
+}
+
+fn apply_reward(state: MCTSState, node_id: Integer, reward: Real) -> Result<MCTSState, Text> {
+    let out: Result<MCTSState, Text> = Error("search is already finished");
+    if !state.done && find_node_index(state.nodes, node_id) < 0 {
+        out = Error("node does not exist");
+    } else if !state.done {
+        let nodes = backpropagate(state.nodes, node_id, reward);
+        let rounds = state.rounds + 1;
+        let done = rounds >= state.max_rounds;
+        let reason = "";
+        if done {
+            reason = "max_rounds";
+        }
+        out = Ok(record MCTSState {
+            nodes: nodes,
+            rounds: rounds,
+            max_rounds: state.max_rounds,
+            max_nodes: state.max_nodes,
+            done: done,
+            reason: reason,
+        });
+    }
+    return out;
+}
+
+fn select_promising(state: MCTSState, c: Real) -> Integer {
+    let selected = select_child(state.nodes, 0, c);
+    if selected < 0 {
+        selected = 0;
+    }
+    return selected;
+}
+
+fn search_best_child(state: MCTSState) -> Integer {
+    let selected = best_child(state.nodes, 0);
+    if selected < 0 {
+        selected = 0;
+    }
+    return selected;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_bounded_branch_count_clamps() -> Boolean {
+    return bounded_branch_count(0) == 1
+        && bounded_branch_count(-5) == 1
+        && bounded_branch_count(3) == 3
+        && bounded_branch_count(100) == MAX_BRANCH_COUNT
+        && DEFAULT_BRANCH_COUNT == 3;
+}
+
+fn test_should_branch_threshold() -> Boolean {
+    return !should_branch(1, true, BRANCH_FAILURE_THRESHOLD)
+        && should_branch(2, true, BRANCH_FAILURE_THRESHOLD)
+        && !should_branch(5, false, BRANCH_FAILURE_THRESHOLD)
+        && should_branch(1, true, 0)
+        && should_branch(1, true, -3);
+}
+
+fn test_branch_universe_id_normalizes() -> Boolean {
+    let id = branch_universe_id("univ/Default Main", 2, "abc123");
+    return id == "univ-mcts-univ-default-main-abc123-branch-2"
+        && branch_universe_id("///", 0, "tok") == "univ-mcts-root-tok-branch-0";
+}
+
+fn test_epistemic_score_weights_penalties_and_timeout() -> Boolean {
+    let full = epistemic_score(1.0, 1.0, 1.0, 0.0, false);
+    let cop = epistemic_score(1.0, 1.0, 1.0, 0.7, false);
+    let timed = epistemic_score(1.0, 1.0, 1.0, 0.0, true);
+    let zero = epistemic_score(0.0, 0.0, 0.0, 0.0, false);
+    return std::math::fabs(full - 1.0) < 0.000001
+        && std::math::fabs(cop - 0.3) < 0.000001
+        && std::math::fabs(timed - 0.25) < 0.000001
+        && zero == 0.0;
+}
+
+fn test_cop_out_penalty_is_case_and_accent_aware() -> Boolean {
+    return cop_out_penalty("") == 0.0
+        && cop_out_penalty("Implementa el kernel con cuda::atomic") == 0.0
+        && cop_out_penalty("Puedes BUSCAR EN LÍNEA la version") == COP_OUT_PENALTY
+        && cop_out_penalty("depende del caso") == COP_OUT_PENALTY;
+}
+
+fn test_freedom_and_tool_feasibility() -> Boolean {
+    return freedom_from_penalties(0, 0.0) == 1.0
+        && freedom_from_penalties(4, 0.0) == 0.0
+        && freedom_from_penalties(1, 0.0) == 0.75
+        && freedom_from_penalties(0, 1.0) == 0.5
+        && tool_feasibility(0, 0) == 1.0
+        && tool_feasibility(1, 2) == 0.5
+        && tool_feasibility(0, 3) == 0.0
+        && tool_feasibility(4, 2) == 1.0;
+}
+
+fn test_uct_prefers_exploited_value_and_unvisited_prior() -> Boolean {
+    let high = record MCTSNode { id: 1, parent: 0, visits: 4, value: 3.2, prior: 0.5 };
+    let low = record MCTSNode { id: 2, parent: 0, visits: 4, value: 0.4, prior: 0.5 };
+    let unvisited = record MCTSNode { id: 3, parent: 0, visits: 0, value: 0.0, prior: 0.2 };
+    let nodes: List<MCTSNode> = [high, low, unvisited];
+    let first = select_child(nodes, 0, 0.0);
+    return uct_score(high, 4, DEFAULT_EXPLORATION) > uct_score(low, 4, DEFAULT_EXPLORATION)
+        && uct_score(unvisited, 4, DEFAULT_EXPLORATION) > 0.2
+        && first == 1;
+}
+
+fn test_select_child_tie_breaks_by_lowest_id() -> Boolean {
+    let a = record MCTSNode { id: 7, parent: 0, visits: 2, value: 1.0, prior: 0.5 };
+    let b = record MCTSNode { id: 3, parent: 0, visits: 2, value: 1.0, prior: 0.5 };
+    let nodes: List<MCTSNode> = [a, b];
+    return select_child(nodes, 0, DEFAULT_EXPLORATION) == 3
+        && select_child(nodes, 99, DEFAULT_EXPLORATION) == -1;
+}
+
+fn test_backpropagate_updates_path_visits_and_mean() -> Boolean {
+    let root = record MCTSNode { id: 0, parent: -1, visits: 0, value: 0.0, prior: 0.5 };
+    let child = record MCTSNode { id: 1, parent: 0, visits: 0, value: 0.0, prior: 0.5 };
+    let leaf = record MCTSNode { id: 2, parent: 1, visits: 0, value: 0.0, prior: 0.5 };
+    let other = record MCTSNode { id: 3, parent: 0, visits: 0, value: 0.0, prior: 0.5 };
+    let nodes: List<MCTSNode> = [root, child, leaf, other];
+    let updated = backpropagate(nodes, 2, 1.0);
+    let updated2 = backpropagate(updated, 2, 0.5);
+    let root2 = std::list::get(updated2, 0);
+    let leaf2 = std::list::get(updated2, 2);
+    let other2 = std::list::get(updated2, 3);
+    return root2.visits == 2
+        && root2.value == 0.75
+        && leaf2.visits == 2
+        && leaf2.value == 0.75
+        && other2.visits == 0
+        && other2.value == 0.0;
+}
+
+fn test_backpropagate_clamps_reward_and_unknown_leaf() -> Boolean {
+    let root = record MCTSNode { id: 0, parent: -1, visits: 0, value: 0.0, prior: 0.5 };
+    let nodes: List<MCTSNode> = [root];
+    let high = backpropagate(nodes, 0, 5.0);
+    let low = backpropagate(nodes, 0, -3.0);
+    let unknown = backpropagate(nodes, 42, 1.0);
+    return std::list::get(high, 0).value == 1.0
+        && std::list::get(low, 0).value == 0.0
+        && std::list::get(unknown, 0).visits == 0;
+}
+
+fn test_best_child_prefers_mean_then_visits_then_id() -> Boolean {
+    let root = record MCTSNode { id: 0, parent: -1, visits: 10, value: 5.0, prior: 0.5 };
+    let a = record MCTSNode { id: 1, parent: 0, visits: 2, value: 1.8, prior: 0.5 }; // mean 0.9
+    let b = record MCTSNode { id: 2, parent: 0, visits: 4, value: 3.4, prior: 0.5 }; // mean 0.85
+    let c = record MCTSNode { id: 3, parent: 0, visits: 2, value: 1.8, prior: 0.5 }; // tie with a
+    let nodes: List<MCTSNode> = [root, a, b, c];
+    let none: List<MCTSNode> = [root];
+    return best_child(nodes, 0) == 1 && best_child(none, 0) == -1;
+}
+
+fn test_expansion_respects_node_budget() -> Boolean {
+    let state = init_search(0.5, 2, 8);
+    let expanded = match expand_branch(state, 0, 0.7) {
+        case Ok(next): next;
+        case Error(_): state;
+    };
+    let count_after_first = std::list::len(expanded.nodes);
+    let full = match expand_branch(expanded, 0, 0.7) {
+        case Ok(next): next;
+        case Error(_): expanded;
+    };
+    let blocked = match expand_branch(full, 0, 0.7) {
+        case Ok(next): next;
+        case Error(_): full;
+    };
+    let bad = expand_branch(state, 99, 0.5);
+    let bad_ok = match bad {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return count_after_first == 2
+        && std::list::len(full.nodes) == 2
+        && full.done
+        && full.reason == "node_budget"
+        && blocked.done
+        && std::list::len(blocked.nodes) == 2
+        && !bad_ok;
+}
+
+fn test_apply_reward_terminates_at_max_rounds() -> Boolean {
+    let state = init_search(0.5, 8, 2);
+    let expanded = match expand_branch(state, 0, 0.8) {
+        case Ok(next): next;
+        case Error(_): state;
+    };
+    let one = match apply_reward(expanded, 1, 0.9) {
+        case Ok(next): next;
+        case Error(_): expanded;
+    };
+    let two = match apply_reward(one, 1, 0.4) {
+        case Ok(next): next;
+        case Error(_): one;
+    };
+    let after = apply_reward(two, 1, 1.0);
+    let after_ok = match after {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let root = std::list::get(two.nodes, 0);
+    return !one.done
+        && two.done
+        && two.reason == "max_rounds"
+        && two.rounds == 2
+        && root.visits == 2
+        && root.value == 0.65
+        && !after_ok;
+}
+
+fn test_select_promising_and_best_child_fallbacks() -> Boolean {
+    let empty = init_search(0.5, 4, 4);
+    let expanded = match expand_branch(empty, 0, 0.9) {
+        case Ok(next): next;
+        case Error(_): empty;
+    };
+    let scored = match apply_reward(expanded, 1, 0.8) {
+        case Ok(next): next;
+        case Error(_): expanded;
+    };
+    return select_promising(empty, DEFAULT_EXPLORATION) == 0
+        && search_best_child(empty) == 0
+        && select_promising(scored, DEFAULT_EXPLORATION) == 1
+        && search_best_child(scored) == 1
+        && std::list::get(scored.nodes, 1).parent == 0;
+}
+
+fn test_init_search_clamps_budgets() -> Boolean {
+    let state = init_search(2.0, 500, 0);
+    return std::list::len(state.nodes) == 1
+        && state.max_nodes == MAX_SEARCH_NODES
+        && state.max_rounds == 1
+        && state.nodes[0].prior == 1.0
+        && !state.done
+        && state.reason == "";
+}

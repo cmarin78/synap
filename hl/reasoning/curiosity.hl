@@ -1,0 +1,593 @@
+// curiosity.hl — epistemic gap detection, question prioritization,
+// deduplication and bounded curiosity budget.
+//
+// Mirrors src/reasoning/curiosity_engine.py and the DoubtDetector of
+// src/reasoning/reflective_investigator.py (speculative markers, domain
+// boundary terms, cue ids, priorities and topic truncation).
+
+const MAX_SEEDS_BUDGET: Integer = 32;
+const DEFAULT_SEEDS_BUDGET: Integer = 8;
+const MAX_TOPIC_CHARS: Integer = 120;
+const MIN_NEXT_DOUBT_CHARS: Integer = 13;
+const PRIORITY_DOMAIN_BOUNDARY: Real = 0.8;
+const PRIORITY_SPECULATIVE: Real = 0.5;
+const PRIORITY_NEXT_DOUBT: Real = 0.88;
+const DEFAULT_UNIVERSE: Text = "univ-default";
+
+struct GapAssessment {
+    has_speculative: Boolean,
+    is_domain_boundary: Boolean,
+    requires_verification: Boolean,
+    confidence_penalty: Real,
+    rationale: Text,
+}
+
+struct CuriositySeed {
+    topic: Text,
+    domain: Text,
+    rationale: Text,
+    priority: Real,
+    source_universe: Text,
+}
+
+// ---------------------------------------------------------------------------
+// Text normalization and markers
+// ---------------------------------------------------------------------------
+
+fn fold_accents(text: Text) -> Text {
+    let out = text;
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "à", "a");
+    out = std::text::replace(out, "ä", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "è", "e");
+    out = std::text::replace(out, "ë", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ì", "i");
+    out = std::text::replace(out, "ï", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ò", "o");
+    out = std::text::replace(out, "ö", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ù", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    out = std::text::replace(out, "ç", "c");
+    return out;
+}
+
+fn normalize(text: Text) -> Text {
+    return fold_accents(std::text::to_lower(text));
+}
+
+fn speculative_markers() -> List<Text> {
+    return [
+        "me parece que",
+        "creo que",
+        "se me ocurre que",
+        "tal vez una libreria como",
+        "quizas con",
+        "posiblemente usando",
+        "deberia funcionar con",
+        "podria ser que",
+        "supongo que",
+        "i think that",
+        "maybe a library like",
+        "perhaps with",
+        "it seems that",
+    ];
+}
+
+fn domain_boundary_terms() -> List<Text> {
+    return [
+        "cuda",
+        "gpu",
+        "shared memory",
+        "memoria compartida",
+        "race condition",
+        "condicion de carrera",
+        "pcie",
+        "lock-free",
+        "kernel driver",
+        "dma",
+        "zero-copy",
+        "atomic",
+        "memory_order",
+        "memory barrier",
+        "barrera de memoria",
+        "cacheline",
+        "unified memory",
+    ];
+}
+
+fn matching_markers(text: Text, markers: List<Text>) -> List<Text> {
+    let normalized = normalize(text);
+    let found: List<Text> = [];
+    for marker in markers {
+        if std::text::contains(normalized, marker) {
+            std::list::push(found, marker);
+        }
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Gap detection
+// ---------------------------------------------------------------------------
+
+fn assess_gap(text: Text) -> GapAssessment {
+    if std::text::trim(text) == "" {
+        return record GapAssessment {
+            has_speculative: false,
+            is_domain_boundary: false,
+            requires_verification: false,
+            confidence_penalty: 0.0,
+            rationale: "Empty text carries no claim.",
+        };
+    }
+    let speculative = matching_markers(text, speculative_markers());
+    let boundary = matching_markers(text, domain_boundary_terms());
+    let has_speculative = std::list::len(speculative) > 0;
+    let is_boundary = std::list::len(boundary) > 0;
+    let penalty = 0.0;
+    let parts: List<Text> = [];
+    if has_speculative {
+        penalty = penalty + 0.4;
+        std::list::push(parts, "Speculative phrasing detected: " + std::text::join(speculative, ", "));
+    }
+    if is_boundary {
+        std::list::push(parts, "Technical domain boundary requires empirical/external grounding.");
+        if has_speculative {
+            penalty = penalty + 0.3;
+        }
+    }
+    if std::list::len(parts) == 0 {
+        std::list::push(parts, "Well-grounded formulation without unverified claims.");
+    }
+    return record GapAssessment {
+        has_speculative: has_speculative,
+        is_domain_boundary: is_boundary,
+        requires_verification: has_speculative || is_boundary,
+        confidence_penalty: penalty,
+        rationale: std::text::join(parts, "; "),
+    };
+}
+
+fn gap_priority(assessment: GapAssessment) -> Real {
+    let priority = PRIORITY_SPECULATIVE;
+    if assessment.is_domain_boundary {
+        priority = PRIORITY_DOMAIN_BOUNDARY;
+    }
+    return priority;
+}
+
+// ---------------------------------------------------------------------------
+// Topics, keys and seeds
+// ---------------------------------------------------------------------------
+
+fn extract_topic(text: Text) -> Text {
+    let out = "";
+    let lines = std::text::split(text, "\n");
+    let found = false;
+    let i = 0;
+    let count = std::list::len(lines);
+    while i < count && !found {
+        let line = std::text::trim(std::list::get(lines, i));
+        if line != "" {
+            out = line;
+            found = true;
+        }
+        i = i + 1;
+    }
+    if std::text::length(out) > MAX_TOPIC_CHARS {
+        let head = std::text::slice(out, 0, MAX_TOPIC_CHARS);
+        let last_space = -1;
+        let j = 0;
+        let n = std::text::length(head);
+        while j < n {
+            if std::text::slice(head, j, j + 1) == " " {
+                last_space = j;
+            }
+            j = j + 1;
+        }
+        if last_space > 0 {
+            out = std::text::slice(head, 0, last_space);
+        } else {
+            out = head;
+        }
+    }
+    return out;
+}
+
+fn collapse_spaces(text: Text) -> Text {
+    let tokens = std::text::split(text, " ");
+    let kept: List<Text> = [];
+    for token in tokens {
+        if token != "" {
+            std::list::push(kept, token);
+        }
+    }
+    return std::text::join(kept, " ");
+}
+
+fn topic_key(topic: Text) -> Text {
+    return collapse_spaces(normalize(std::text::trim(topic)));
+}
+
+fn topic_domain(topic: Text) -> Text {
+    let key = topic_key(topic);
+    let domain = "system";
+    if std::text::contains(key, "gpu") || std::text::contains(key, "cuda") {
+        domain = "concurrency";
+    }
+    return domain;
+}
+
+fn cue_id(topic: Text) -> Text {
+    let digest = std::crypto::sha256(topic_key(topic));
+    return "cue_" + std::text::slice(digest, 0, 12);
+}
+
+fn list_contains_text(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(items);
+    while i < count {
+        if std::list::get(items, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn is_duplicate(topic: Text, known_keys: List<Text>) -> Boolean {
+    return list_contains_text(known_keys, topic_key(topic));
+}
+
+fn harvest_turn(
+    text: Text,
+    existing_keys: List<Text>,
+    universe_id: Text
+) -> Result<CuriositySeed, Text> {
+    let out: Result<CuriositySeed, Text> = Error("no epistemic gap detected");
+    let assessment = assess_gap(text);
+    if assessment.requires_verification {
+        let topic = extract_topic(text);
+        if topic == "" {
+            out = Error("turn has no candidate topic");
+        } else if is_duplicate(topic, existing_keys) {
+            out = Error("duplicate curiosity topic");
+        } else {
+            let universe = std::text::trim(universe_id);
+            if universe == "" {
+                universe = DEFAULT_UNIVERSE;
+            }
+            out = Ok(record CuriositySeed {
+                topic: topic,
+                domain: topic_domain(topic),
+                rationale: assessment.rationale,
+                priority: gap_priority(assessment),
+                source_universe: universe,
+            });
+        }
+    }
+    return out;
+}
+
+fn dedupe_seeds(seeds: List<CuriositySeed>) -> List<CuriositySeed> {
+    let out: List<CuriositySeed> = [];
+    let seen: List<Text> = [];
+    for seed in seeds {
+        let key = topic_key(seed.topic);
+        if !list_contains_text(seen, key) {
+            std::list::push(seen, key);
+            std::list::push(out, seed);
+        }
+    }
+    return out;
+}
+
+// Stable descending insertion sort by priority; equal priorities keep the
+// input order so selection is deterministic.
+fn prioritize(seeds: List<CuriositySeed>) -> List<CuriositySeed> {
+    let out: List<CuriositySeed> = [];
+    for seed in seeds {
+        let inserted = false;
+        let next: List<CuriositySeed> = [];
+        let i = 0;
+        let count = std::list::len(out);
+        while i < count {
+            let current = std::list::get(out, i);
+            if !inserted && seed.priority > current.priority {
+                std::list::push(next, seed);
+                inserted = true;
+            }
+            std::list::push(next, current);
+            i = i + 1;
+        }
+        if !inserted {
+            std::list::push(next, seed);
+        }
+        out = next;
+    }
+    return out;
+}
+
+fn clamp_budget(budget: Integer) -> Integer {
+    let out = budget;
+    if out < 1 {
+        out = 1;
+    }
+    if out > MAX_SEEDS_BUDGET {
+        out = MAX_SEEDS_BUDGET;
+    }
+    return out;
+}
+
+fn apply_budget(seeds: List<CuriositySeed>, budget: Integer) -> List<CuriositySeed> {
+    let limit = clamp_budget(budget);
+    let ordered = prioritize(dedupe_seeds(seeds));
+    let out: List<CuriositySeed> = [];
+    let i = 0;
+    let count = std::list::len(ordered);
+    while i < count && i < limit {
+        std::list::push(out, std::list::get(ordered, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+fn harvest_turns(
+    texts: List<Text>,
+    existing_keys: List<Text>,
+    universe_id: Text,
+    budget: Integer
+) -> List<CuriositySeed> {
+    let seeds: List<CuriositySeed> = [];
+    let known: List<Text> = [];
+    for key in existing_keys {
+        std::list::push(known, key);
+    }
+    for text in texts {
+        match harvest_turn(text, known, universe_id) {
+            case Ok(seed): {
+                std::list::push(seeds, seed);
+                std::list::push(known, topic_key(seed.topic));
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return apply_budget(seeds, budget);
+}
+
+fn select_next(seeds: List<CuriositySeed>) -> Result<CuriositySeed, Text> {
+    let out: Result<CuriositySeed, Text> = Error("no pending curiosity cue");
+    let ordered = apply_budget(seeds, MAX_SEEDS_BUDGET);
+    if std::list::len(ordered) > 0 {
+        out = Ok(std::list::get(ordered, 0));
+    }
+    return out;
+}
+
+// A new doubt is only sprouted when it carries a real question, matching the
+// Python guard `len(dq) > 12`.
+fn next_doubt_seed(
+    question: Text,
+    domain: Text,
+    rationale: Text,
+    universe_id: Text
+) -> Result<CuriositySeed, Text> {
+    let out: Result<CuriositySeed, Text> = Error("next doubt is too short");
+    let cleaned = std::text::trim(question);
+    if std::text::length(cleaned) >= MIN_NEXT_DOUBT_CHARS {
+        let chosen_domain = std::text::trim(domain);
+        if chosen_domain == "" {
+            chosen_domain = "system";
+        }
+        let chosen_rationale = std::text::trim(rationale);
+        if chosen_rationale == "" {
+            chosen_rationale = "Duda derivada de la investigacion previa";
+        }
+        let universe = std::text::trim(universe_id);
+        if universe == "" {
+            universe = DEFAULT_UNIVERSE;
+        }
+        out = Ok(record CuriositySeed {
+            topic: cleaned,
+            domain: chosen_domain,
+            rationale: chosen_rationale,
+            priority: PRIORITY_NEXT_DOUBT,
+            source_universe: universe,
+        });
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_gap_assessment_empty_and_grounded() -> Boolean {
+    let empty = assess_gap("   ");
+    let grounded = assess_gap("El archivo de configuracion define el puerto 8080.");
+    return !empty.requires_verification
+        && empty.confidence_penalty == 0.0
+        && !grounded.has_speculative
+        && !grounded.is_domain_boundary
+        && !grounded.requires_verification
+        && grounded.confidence_penalty == 0.0
+        && std::text::contains(grounded.rationale, "Well-grounded");
+}
+
+fn test_gap_assessment_speculative_and_boundary_penalties() -> Boolean {
+    let spec = assess_gap("Creo que la solucion usa un buffer.");
+    let boundary = assess_gap("Hay una race condition en la memoria compartida.");
+    let both = assess_gap("Me parece que un kernel de CUDA con shared memory funciona.");
+    return spec.has_speculative
+        && spec.requires_verification
+        && !spec.is_domain_boundary
+        && spec.confidence_penalty == 0.4
+        && !boundary.has_speculative
+        && boundary.is_domain_boundary
+        && boundary.requires_verification
+        && boundary.confidence_penalty == 0.0
+        && both.has_speculative
+        && both.is_domain_boundary
+        && both.confidence_penalty == 0.7
+        && gap_priority(both) == PRIORITY_DOMAIN_BOUNDARY
+        && gap_priority(spec) == PRIORITY_SPECULATIVE;
+}
+
+fn test_gap_assessment_folds_accents() -> Boolean {
+    let assessment = assess_gap("QUIZÁS CON una librería como esa habría una condición de carrera");
+    return assessment.has_speculative
+        && assessment.is_domain_boundary
+        && assessment.confidence_penalty == 0.7;
+}
+
+fn test_extract_topic_first_line_and_truncation() -> Boolean {
+    let multiline = "\n  primera linea del tema  \nsegunda";
+    let short = extract_topic(multiline);
+    let long_text = "palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra palabra";
+    let long = extract_topic(long_text);
+    let no_space = extract_topic("abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz");
+    return short == "primera linea del tema"
+        && std::text::length(long) <= MAX_TOPIC_CHARS
+        && std::text::length(long) > 100
+        && std::text::length(no_space) == MAX_TOPIC_CHARS
+        && extract_topic("   ") == "";
+}
+
+fn test_cue_id_is_deterministic_hex_prefix() -> Boolean {
+    let alpha = cue_id("Memoria   Compartida");
+    let beta = cue_id("memoria compartida");
+    let other = cue_id("otro tema");
+    return alpha == beta
+        && alpha != other
+        && std::text::starts_with(alpha, "cue_")
+        && std::text::length(alpha) == 16;
+}
+
+fn test_topic_domain_detects_concurrency() -> Boolean {
+    return topic_domain("Problema de CUDA kernel") == "concurrency"
+        && topic_domain("GPU memory") == "concurrency"
+        && topic_domain("filesystem layout") == "system";
+}
+
+fn test_harvest_turn_rejects_no_gap_and_duplicates() -> Boolean {
+    let no_keys: List<Text> = [];
+    let none = harvest_turn("lista los archivos del proyecto", no_keys, DEFAULT_UNIVERSE);
+    let none_ok = match none {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let seed = harvest_turn("Creo que CUDA usa shared memory", no_keys, DEFAULT_UNIVERSE);
+    let first_ok = match seed {
+        case Ok(value): {
+            true && value.domain == "concurrency"
+                && value.priority == PRIORITY_DOMAIN_BOUNDARY
+                && value.source_universe == DEFAULT_UNIVERSE;
+        }
+        case Error(_): false;
+    };
+    let duplicate = harvest_turn("Creo que CUDA usa shared memory", [topic_key("creo que cuda usa shared memory")], DEFAULT_UNIVERSE);
+    let dup_ok = match duplicate {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return !none_ok && first_ok && !dup_ok;
+}
+
+fn test_harvest_turns_dedupes_and_respects_budget() -> Boolean {
+    let texts = [
+        "Creo que CUDA usa shared memory",
+        "creo que cuda usa shared memory",
+        "Me parece que la API nueva no existe",
+        "Quizas con una libreria como esa se resuelve",
+        "Creo que otro detalle funciona",
+    ];
+    let no_keys: List<Text> = [];
+    let seeds = harvest_turns(texts, no_keys, "univ-test", 2);
+    let keys = [topic_key("creo que cuda usa shared memory")];
+    let existing = harvest_turns(["Creo que CUDA usa shared memory"], keys, "univ-test", 8);
+    return std::list::len(seeds) == 2
+        && std::list::len(existing) == 0
+        && seeds[0].priority >= seeds[1].priority;
+}
+
+fn test_prioritize_is_descending_and_stable() -> Boolean {
+    let low = record CuriositySeed { topic: "low", domain: "system", rationale: "", priority: 0.2, source_universe: DEFAULT_UNIVERSE };
+    let high_a = record CuriositySeed { topic: "high-a", domain: "system", rationale: "", priority: 0.9, source_universe: DEFAULT_UNIVERSE };
+    let high_b = record CuriositySeed { topic: "high-b", domain: "system", rationale: "", priority: 0.9, source_universe: DEFAULT_UNIVERSE };
+    let seeds: List<CuriositySeed> = [low, high_a, high_b];
+    let ordered = prioritize(seeds);
+    return std::list::len(ordered) == 3
+        && ordered[0].topic == "high-a"
+        && ordered[1].topic == "high-b"
+        && ordered[2].topic == "low"
+        && std::list::len(seeds) == 3;
+}
+
+fn test_dedupe_and_budget_clamp() -> Boolean {
+    let a = record CuriositySeed { topic: "GPU Kernel", domain: "concurrency", rationale: "", priority: 0.4, source_universe: DEFAULT_UNIVERSE };
+    let b = record CuriositySeed { topic: "gpu   kernel", domain: "concurrency", rationale: "", priority: 0.9, source_universe: DEFAULT_UNIVERSE };
+    let c = record CuriositySeed { topic: "otro", domain: "system", rationale: "", priority: 0.7, source_universe: DEFAULT_UNIVERSE };
+    let seeds: List<CuriositySeed> = [a, b, c];
+    let deduped = dedupe_seeds(seeds);
+    let bounded = apply_budget(seeds, 100);
+    let minimum = apply_budget(seeds, 0);
+    return std::list::len(deduped) == 2
+        && deduped[0].priority == 0.4
+        && std::list::len(bounded) == 2
+        && bound_first(bounded) == "otro"
+        && std::list::len(minimum) == 1;
+}
+
+fn bound_first(seeds: List<CuriositySeed>) -> Text {
+    return seeds[0].topic;
+}
+
+fn test_select_next_returns_highest_or_error() -> Boolean {
+    let a = record CuriositySeed { topic: "a", domain: "system", rationale: "", priority: 0.3, source_universe: DEFAULT_UNIVERSE };
+    let b = record CuriositySeed { topic: "b", domain: "system", rationale: "", priority: 0.8, source_universe: DEFAULT_UNIVERSE };
+    let seeds: List<CuriositySeed> = [a, b];
+    let empty: List<CuriositySeed> = [];
+    let selected = select_next(seeds);
+    let got = match selected {
+        case Ok(seed): seed.topic;
+        case Error(_): "";
+    };
+    let none = select_next(empty);
+    let none_ok = match none {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return got == "b" && !none_ok;
+}
+
+fn test_next_doubt_seed_enforces_minimum_length() -> Boolean {
+    let short = next_doubt_seed("doce chars!!", "", "", "");
+    let short_ok = match short {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let long = next_doubt_seed("Como verificar la coherencia de la cache?", "concurrency", "", "univ-x");
+    let long_ok = match long {
+        case Ok(seed): {
+            seed.priority == PRIORITY_NEXT_DOUBT
+                && seed.domain == "concurrency"
+                && seed.source_universe == "univ-x"
+                && seed.rationale != "";
+        }
+        case Error(_): false;
+    };
+    return !short_ok && long_ok;
+}
+
+fn test_is_duplicate_uses_normalized_key() -> Boolean {
+    let keys = [topic_key("GPU   Kernel")];
+    return is_duplicate("gpu kernel", keys)
+        && !is_duplicate("otro tema", keys);
+}

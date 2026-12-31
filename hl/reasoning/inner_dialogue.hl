@@ -1,0 +1,596 @@
+// inner_dialogue.hl — selectable dialectic approach registry and pure turn
+// planner for the inner dialogue engine.
+//
+// Mirrors src/reasoning/inner_dialogue.py (APPROACHES, get_approach, role
+// order, skeptic JSON contract, dead-end objection detection) without the
+// worker/micro-agent effects.
+
+const DEFAULT_APPROACH: Text = "standard";
+
+const ROLE_PROPOSER: Text = "PROPOSER";
+const ROLE_SKEPTIC: Text = "SKEPTIC";
+const ROLE_EMPIRICIST: Text = "EMPIRICIST";
+const ROLE_EXECUTIVE: Text = "EXECUTIVE";
+
+struct RoleSpec {
+    approach: Text,
+    role_name: Text,
+    phase: Text,
+    prompt: Text,
+    uses_reflection: Boolean,
+    synthesis: Boolean,
+}
+
+struct SkepticVerdict {
+    verdict: Text,
+    objection: Text,
+    claim_to_verify: Text,
+    parsed: Boolean,
+}
+
+struct ExtractedObject {
+    found: Boolean,
+    body: Text,
+    end_index: Integer,
+}
+
+// ---------------------------------------------------------------------------
+// Registry
+// ---------------------------------------------------------------------------
+
+fn approach_names() -> List<Text> {
+    return [
+        "standard",
+        "socratic",
+        "hegelian",
+        "steelman",
+        "devil_advocate",
+        "first_principles",
+    ];
+}
+
+fn list_has(values: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(values);
+    while i < count {
+        if std::list::get(values, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn resolve_approach(name: Text) -> Text {
+    let key = std::text::to_lower(std::text::trim(name));
+    let out = DEFAULT_APPROACH;
+    if list_has(approach_names(), key) {
+        out = key;
+    }
+    return out;
+}
+
+fn describe_approach(name: Text) -> Text {
+    let key = resolve_approach(name);
+    let out = "";
+    if key == "standard" {
+        out = "Tesis, antitesis, arbitro empirico y sintesis ejecutiva.";
+    } else if key == "socratic" {
+        out = "Aclarar la premisa, buscar un contraejemplo, examinar la definicion y concluir.";
+    } else if key == "hegelian" {
+        out = "Tesis, antitesis y sintesis que resuelve la contradiccion.";
+    } else if key == "steelman" {
+        out = "Mejor version del argumento contrario, objecion mas fuerte y que sobrevive.";
+    } else if key == "devil_advocate" {
+        out = "Peor caso, modo de fallo y mitigacion.";
+    } else if key == "first_principles" {
+        out = "Descompone hasta supuestos irreducibles y reconstruye.";
+    }
+    return out;
+}
+
+fn approach_roles(name: Text) -> List<Text> {
+    let key = resolve_approach(name);
+    let out: List<Text> = [];
+    if key == "standard" {
+        out = [ROLE_PROPOSER, ROLE_SKEPTIC, ROLE_EMPIRICIST, ROLE_EXECUTIVE];
+    } else if key == "socratic" {
+        out = ["PREMISE", "COUNTEREXAMPLE", "DEFINITION", "CONCLUSION"];
+    } else if key == "hegelian" {
+        out = ["THESIS", "ANTITHESIS", "SYNTHESIS"];
+    } else if key == "steelman" {
+        out = ["STEELMAN", "OBJECTION", "SURVIVOR"];
+    } else if key == "devil_advocate" {
+        out = ["WORST_CASE", "FAILURE_MODE", "MITIGATION"];
+    } else if key == "first_principles" {
+        out = ["ASSUMPTIONS", "REBUILD"];
+    }
+    return out;
+}
+
+// The standard approach only invokes the empiricist when the skeptic
+// challenged the thesis; the other approaches run every declared role.
+fn role_plan(approach: Text, challenged: Boolean) -> List<Text> {
+    let key = resolve_approach(approach);
+    let out: List<Text> = [];
+    let roles = approach_roles(key);
+    let i = 0;
+    let count = std::list::len(roles);
+    while i < count {
+        let role_name = std::list::get(roles, i);
+        let include = true;
+        if key == "standard" && role_name == ROLE_EMPIRICIST && !challenged {
+            include = false;
+        }
+        if include {
+            std::list::push(out, role_name);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn planned_turn_count(approach: Text, challenged: Boolean) -> Integer {
+    return std::list::len(role_plan(approach, challenged));
+}
+
+// ---------------------------------------------------------------------------
+// Role specifications and prompts
+// ---------------------------------------------------------------------------
+
+fn role_prompt(approach: Text, role_name: Text) -> Text {
+    let key = resolve_approach(approach);
+    let out = "";
+    if key == "standard" {
+        if role_name == ROLE_PROPOSER {
+            out = "Propón una solución técnica directa nombrando mecanismos y primitivas concretas (máximo 150 palabras).";
+        } else if role_name == ROLE_SKEPTIC {
+            out = "Audita y cuestiona la propuesta: supuestos falsos, incompatibilidades y condiciones de carrera. Devuelve JSON con verdict, objection y claim_to_verify.";
+        } else if role_name == ROLE_EMPIRICIST {
+            out = "Resuelve la disputa con la evidencia externa recopilada y resume los hechos empíricos (máximo 100 palabras).";
+        } else if role_name == ROLE_EXECUTIVE {
+            out = "Reconcilia el debate en una resolución autoritativa y fundamentada (máximo 120 palabras).";
+        }
+    } else if key == "socratic" {
+        if role_name == "PREMISE" {
+            out = "Aclara la premisa central y reformula el problema como una afirmación precisa y examinable.";
+        } else if role_name == "COUNTEREXAMPLE" {
+            out = "Busca un contraejemplo concreto que refute la premisa y qué evidencia lo sostendría.";
+        } else if role_name == "DEFINITION" {
+            out = "Examina las definiciones involucradas y fija su significado operativo.";
+        } else if role_name == "CONCLUSION" {
+            out = "Concluye qué parte del planteamiento sigue en pie tras el contraejemplo y las definiciones.";
+        }
+    } else if key == "hegelian" {
+        if role_name == "THESIS" {
+            out = "Formula la tesis: la posición afirmativa más fuerte sobre el problema, con su mecanismo concreto.";
+        } else if role_name == "ANTITHESIS" {
+            out = "Construye la antítesis: la contradicción interna que vuelve insostenible la tesis tal como está.";
+        } else if role_name == "SYNTHESIS" {
+            out = "Sintetiza: resuelve la contradicción conservando lo válido de tesis y antítesis.";
+        }
+    } else if key == "steelman" {
+        if role_name == "STEELMAN" {
+            out = "Construye la mejor versión posible del argumento contrario.";
+        } else if role_name == "OBJECTION" {
+            out = "Formula la objeción más fuerte contra esa versión mejorada, con un mecanismo concreto de fallo.";
+        } else if role_name == "SURVIVOR" {
+            out = "Determina qué partes del argumento resisten la objeción y cuáles deben abandonarse.";
+        }
+    } else if key == "devil_advocate" {
+        if role_name == "WORST_CASE" {
+            out = "Describe el peor caso realista del planteamiento.";
+        } else if role_name == "FAILURE_MODE" {
+            out = "Identifica la causa raíz técnica del modo de fallo, no el síntoma.";
+        } else if role_name == "MITIGATION" {
+            out = "Propón la mitigación dirigida a esa causa raíz y cómo verificar que funciona.";
+        }
+    } else if key == "first_principles" {
+        if role_name == "ASSUMPTIONS" {
+            out = "Descompone el problema hasta supuestos irreducibles: hechos, restricciones físicas y decisiones arbitrarias.";
+        } else if role_name == "REBUILD" {
+            out = "Reconstruye desde esos supuestos una solución mínima que no dependa de decisiones arbitrarias.";
+        }
+    }
+    return out;
+}
+
+fn role_uses_reflection(approach: Text, role_name: Text) -> Boolean {
+    let key = resolve_approach(approach);
+    let out = false;
+    if key == "standard" {
+        out = role_name == ROLE_SKEPTIC || role_name == ROLE_EMPIRICIST;
+    } else if key == "socratic" {
+        out = role_name == "COUNTEREXAMPLE" || role_name == "DEFINITION";
+    } else if key == "hegelian" {
+        out = role_name == "ANTITHESIS";
+    } else if key == "steelman" {
+        out = role_name == "OBJECTION";
+    } else if key == "devil_advocate" {
+        out = role_name == "FAILURE_MODE";
+    } else if key == "first_principles" {
+        out = role_name == "ASSUMPTIONS";
+    }
+    return out;
+}
+
+fn role_phase(approach: Text, role_name: Text) -> Text {
+    let key = resolve_approach(approach);
+    let out = "proposal";
+    let roles = approach_roles(key);
+    if !list_has(roles, role_name) {
+        out = "";
+    } else if role_name == ROLE_SKEPTIC || role_name == "COUNTEREXAMPLE" || role_name == "DEFINITION"
+        || role_name == "ANTITHESIS" || role_name == "OBJECTION" || role_name == "FAILURE_MODE" {
+        out = "critique";
+    } else if role_name == ROLE_EMPIRICIST {
+        out = "evidence";
+    } else if role_name == ROLE_EXECUTIVE || role_name == "CONCLUSION" || role_name == "SYNTHESIS"
+        || role_name == "SURVIVOR" || role_name == "MITIGATION" || role_name == "REBUILD" {
+        out = "synthesis";
+    }
+    return out;
+}
+
+fn role_spec(approach: Text, role_name: Text) -> Result<RoleSpec, Text> {
+    let out: Result<RoleSpec, Text> = Error("unknown role '" + role_name + "' for approach '" + resolve_approach(approach) + "'");
+    let key = resolve_approach(approach);
+    if list_has(approach_roles(key), role_name) {
+        let synthesis = key == "standard" && role_name == ROLE_EXECUTIVE;
+        out = Ok(record RoleSpec {
+            approach: key,
+            role_name: role_name,
+            phase: role_phase(key, role_name),
+            prompt: role_prompt(key, role_name),
+            uses_reflection: role_uses_reflection(key, role_name),
+            synthesis: synthesis,
+        });
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Skeptic parsing and resolution helpers
+// ---------------------------------------------------------------------------
+
+fn extract_balanced_json(text: Text) -> ExtractedObject {
+    let empty = record ExtractedObject {
+        found: false,
+        body: "",
+        end_index: 0,
+    };
+    match std::text::index_of(text, "{") {
+        case Ok(start): {
+            let n = std::text::length(text);
+            let depth = 0;
+            let in_string = false;
+            let escaped = false;
+            let i = start;
+            while i < n {
+                let ch = std::text::slice(text, i, i + 1);
+                if escaped {
+                    escaped = false;
+                } else if ch == "\\" {
+                    escaped = true;
+                } else if ch == "\"" {
+                    in_string = !in_string;
+                } else if !in_string {
+                    if ch == "{" {
+                        depth = depth + 1;
+                    } else if ch == "}" {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            return record ExtractedObject {
+                                found: true,
+                                body: std::text::slice(text, start, i + 1),
+                                end_index: i + 1,
+                            };
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return empty;
+}
+
+fn member_text(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+// Unparseable skeptic output falls back to APPROVE, matching the Python
+// engine's graceful default.
+fn parse_skeptic(raw: Text) -> SkepticVerdict {
+    let fallback = record SkepticVerdict {
+        verdict: "APPROVE",
+        objection: "",
+        claim_to_verify: "",
+        parsed: false,
+    };
+    let out = fallback;
+    let text = std::text::trim(raw);
+    if text != "" {
+        let candidate = text;
+        match std::serde::json_decode(text) {
+            case Ok(value): {
+                match std::serde::kind(value) {
+                    case Ok(kind): {
+                        if kind == "object" {
+                            out = parse_skeptic_object(value);
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+                let extracted = extract_balanced_json(text);
+                if extracted.found {
+                    match std::serde::json_decode(extracted.body) {
+                        case Ok(value): {
+                            match std::serde::kind(value) {
+                                case Ok(kind): {
+                                    if kind == "object" {
+                                        out = parse_skeptic_object(value);
+                                    }
+                                }
+                                case Error(_): {
+                                }
+                            }
+                        }
+                        case Error(_): {
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if !out.parsed {
+        out = fallback;
+    }
+    return out;
+}
+
+fn parse_skeptic_object(value: Text) -> SkepticVerdict {
+    let verdict = std::text::to_upper(std::text::trim(member_text(value, "verdict")));
+    if verdict != "APPROVE" && verdict != "CHALLENGE" {
+        return record SkepticVerdict {
+            verdict: "APPROVE",
+            objection: std::text::trim(member_text(value, "objection")),
+            claim_to_verify: std::text::trim(member_text(value, "claim_to_verify")),
+            parsed: true,
+        };
+    }
+    return record SkepticVerdict {
+        verdict: verdict,
+        objection: std::text::trim(member_text(value, "objection")),
+        claim_to_verify: std::text::trim(member_text(value, "claim_to_verify")),
+        parsed: true,
+    };
+}
+
+fn is_dead_end_objection(text: Text) -> Boolean {
+    let lowered = std::text::to_lower(text);
+    let out = std::text::contains(lowered, "no existe")
+        || std::text::contains(lowered, "incompatible")
+        || std::text::contains(lowered, "bloquea")
+        || std::text::contains(lowered, "does not exist")
+        || std::text::contains(lowered, "cannot run");
+    return out;
+}
+
+fn search_query(problem: Text, objection: Text, claim_to_verify: Text) -> Text {
+    let out = "";
+    let claim = std::text::trim(claim_to_verify);
+    if claim != "" {
+        out = claim;
+    } else if std::text::trim(objection) != "" {
+        out = std::text::trim(problem) + " " + std::text::trim(objection);
+    } else {
+        out = std::text::trim(problem);
+    }
+    return out;
+}
+
+fn distilled_resolution(
+    challenged: Boolean,
+    thesis: Text,
+    objection: Text,
+    empirical_evidence: Text
+) -> Text {
+    let out = "";
+    if challenged {
+        out = "[Debate Dialectico Interno - Veredicto: OBJECION VALIDADA]\n"
+            + "Tesis inicial: " + std::text::trim(thesis) + "\n"
+            + "Objecion del Critico: " + std::text::trim(objection) + "\n"
+            + "Dictamen empirico: " + std::text::trim(empirical_evidence) + "\n"
+            + "Directiva ejecutiva: Descartar la premisa objetada y sintetizar la solucion definitiva utilizando las primitivas verificadas.";
+    } else {
+        out = "[Debate Dialectico Interno - Veredicto: TESIS APROBADA]\n"
+            + "Propuesta validada: " + std::text::trim(thesis) + "\n"
+            + "Directiva ejecutiva: Desarrollar con maximo rigor tecnico.";
+    }
+    return out;
+}
+
+fn ephemeral_universe_id(problem: Text, approach: Text, nonce: Text) -> Text {
+    let digest = std::crypto::sha256(resolve_approach(approach) + ":" + problem + ":" + nonce);
+    return "univ-dialectic-" + std::text::slice(digest, 0, 12);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_registry_has_exactly_six_named_approaches() -> Boolean {
+    let names = approach_names();
+    return std::list::len(names) == 6
+        && list_has(names, "standard")
+        && list_has(names, "socratic")
+        && list_has(names, "hegelian")
+        && list_has(names, "steelman")
+        && list_has(names, "devil_advocate")
+        && list_has(names, "first_principles")
+        && DEFAULT_APPROACH == "standard";
+}
+
+fn test_resolve_approach_falls_back_to_standard() -> Boolean {
+    return resolve_approach("SOCrATIC") == "socratic"
+        && resolve_approach("  hegelian ") == "hegelian"
+        && resolve_approach("unknown") == "standard"
+        && resolve_approach("") == "standard"
+        && describe_approach("bogus") == describe_approach("standard")
+        && describe_approach("steelman") != "";
+}
+
+fn same_list(left: List<Text>, right: List<Text>) -> Boolean {
+    let ok = std::list::len(left) == std::list::len(right);
+    if ok {
+        let i = 0;
+        let count = std::list::len(left);
+        while i < count {
+            if std::list::get(left, i) != std::list::get(right, i) {
+                ok = false;
+            }
+            i = i + 1;
+        }
+    }
+    return ok;
+}
+
+fn test_approach_roles_match_contracts() -> Boolean {
+    return same_list(approach_roles("standard"), [ROLE_PROPOSER, ROLE_SKEPTIC, ROLE_EMPIRICIST, ROLE_EXECUTIVE])
+        && same_list(approach_roles("socratic"), ["PREMISE", "COUNTEREXAMPLE", "DEFINITION", "CONCLUSION"])
+        && same_list(approach_roles("hegelian"), ["THESIS", "ANTITHESIS", "SYNTHESIS"])
+        && same_list(approach_roles("steelman"), ["STEELMAN", "OBJECTION", "SURVIVOR"])
+        && same_list(approach_roles("devil_advocate"), ["WORST_CASE", "FAILURE_MODE", "MITIGATION"])
+        && same_list(approach_roles("first_principles"), ["ASSUMPTIONS", "REBUILD"]);
+}
+
+fn test_standard_plan_is_conditional_on_challenge() -> Boolean {
+    let approved = role_plan("standard", false);
+    let challenged = role_plan("standard", true);
+    let other = role_plan("hegelian", false);
+    return std::list::len(approved) == 3
+        && std::list::len(challenged) == 4
+        && !list_has(approved, ROLE_EMPIRICIST)
+        && list_has(challenged, ROLE_EMPIRICIST)
+        && planned_turn_count("standard", false) == 3
+        && planned_turn_count("standard", true) == 4
+        && planned_turn_count("hegelian", false) == 3
+        && std::list::len(other) == 3;
+}
+
+fn test_role_specs_phases_reflection_and_synthesis() -> Boolean {
+    let skeptic = match role_spec("standard", ROLE_SKEPTIC) {
+        case Ok(spec): spec;
+        case Error(_): record RoleSpec { approach: "", role_name: "", phase: "", prompt: "", uses_reflection: false, synthesis: false };
+    };
+    let executive = match role_spec("standard", ROLE_EXECUTIVE) {
+        case Ok(spec): spec;
+        case Error(_): record RoleSpec { approach: "", role_name: "", phase: "", prompt: "", uses_reflection: false, synthesis: false };
+    };
+    let rebuild = match role_spec("first_principles", "REBUILD") {
+        case Ok(spec): spec;
+        case Error(_): record RoleSpec { approach: "", role_name: "", phase: "", prompt: "", uses_reflection: false, synthesis: false };
+    };
+    let missing = role_spec("standard", "MISSING");
+    let missing_ok = match missing {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return skeptic.phase == "critique"
+        && skeptic.uses_reflection
+        && !skeptic.synthesis
+        && skeptic.prompt != ""
+        && executive.phase == "synthesis"
+        && executive.synthesis
+        && !executive.uses_reflection
+        && rebuild.phase == "synthesis"
+        && !rebuild.synthesis
+        && !missing_ok;
+}
+
+fn test_role_phase_covers_every_declared_role() -> Boolean {
+    let ok = true;
+    for name in approach_names() {
+        for role_name in approach_roles(name) {
+            if role_phase(name, role_name) == "" {
+                ok = false;
+            }
+            if role_prompt(name, role_name) == "" {
+                ok = false;
+            }
+        }
+    }
+    return ok && role_phase("standard", "NOPE") == "";
+}
+
+fn test_parse_skeptic_challenge_and_approve() -> Boolean {
+    let challenge = parse_skeptic("```json\n{\"verdict\": \"challenge\", \"objection\": \"la API no existe\", \"claim_to_verify\": \"cudaMallocAsync\"}\n```");
+    let approve = parse_skeptic("{\"verdict\": \"APPROVE\", \"objection\": \"\", \"claim_to_verify\": null}");
+    let junk = parse_skeptic("no json");
+    let unknown = parse_skeptic("{\"verdict\": \"MAYBE\", \"objection\": \"duda\"}");
+    return challenge.parsed
+        && challenge.verdict == "CHALLENGE"
+        && challenge.objection == "la API no existe"
+        && challenge.claim_to_verify == "cudaMallocAsync"
+        && approve.parsed
+        && approve.verdict == "APPROVE"
+        && approve.claim_to_verify == ""
+        && !junk.parsed
+        && junk.verdict == "APPROVE"
+        && unknown.verdict == "APPROVE"
+        && unknown.objection == "duda";
+}
+
+fn test_dead_end_objection_detection() -> Boolean {
+    return is_dead_end_objection("esa libreria no existe en GPU")
+        && is_dead_end_objection("the API does not exist on CUDA")
+        && is_dead_end_objection("esto bloquea el throughput")
+        && !is_dead_end_objection("revisa el nombre de la variable");
+}
+
+fn test_search_query_prefers_claim_then_problem_and_objection() -> Boolean {
+    return search_query("problema", "objecion", "claim") == "claim"
+        && search_query("problema", "objecion", "") == "problema objecion"
+        && search_query(" problema ", "", "") == "problema";
+}
+
+fn test_distilled_resolution_marks_verdict() -> Boolean {
+    let challenged = distilled_resolution(true, "tesis", "objecion", "evidencia");
+    let approved = distilled_resolution(false, "tesis", "", "");
+    return std::text::contains(challenged, "OBJECION VALIDADA")
+        && std::text::contains(challenged, "tesis")
+        && std::text::contains(challenged, "objecion")
+        && std::text::contains(challenged, "evidencia")
+        && std::text::contains(approved, "TESIS APROBADA");
+}
+
+fn test_ephemeral_universe_id_is_deterministic_and_unique_by_nonce() -> Boolean {
+    let first = ephemeral_universe_id("problema", "socratic", "nonce-a");
+    let again = ephemeral_universe_id("problema", "socratic", "nonce-a");
+    let other = ephemeral_universe_id("problema", "socratic", "nonce-b");
+    return first == again
+        && first != other
+        && std::text::starts_with(first, "univ-dialectic-")
+        && std::text::length(first) == 27;
+}
