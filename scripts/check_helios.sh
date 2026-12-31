@@ -31,6 +31,8 @@ if [[ "$BUILD" -eq 1 ]]; then
         name="gateway"
       elif [[ "$rel" == "cli/main.hl" ]]; then
         name="cli"
+      elif [[ "$rel" == "mcp/main.hl" ]]; then
+        name="mcp"
       fi
       echo "building target/synap-${name} from ${f#$ROOT/}"
       helios build "$f" -o "$ROOT/target/synap-${name}"

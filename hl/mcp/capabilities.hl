@@ -1,0 +1,454 @@
+// capabilities.hl — fail-closed mapping from Synap MCP registry capability
+// tags to Helios std::sandbox nano-jail capabilities.
+//
+// Helios v4.23.0 std::sandbox::jail_create accepts exactly five capability
+// names (comma-separated): pure, fs, net, io, sys. Any unknown token rejects
+// the whole jail, so every tag used by hl/mcp/registry.hl must map explicitly
+// and unknown tags must fail closed with Error(...).
+
+import "./registry.hl";
+
+fn sandbox_capability_names() -> List<Text> {
+    return ["pure", "fs", "net", "io", "sys"];
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn is_valid_sandbox_capability(name: Text) -> Boolean {
+    let ok = false;
+    if name != "" && std::text::trim(name) == name {
+        ok = list_contains(sandbox_capability_names(), name);
+    }
+    return ok;
+}
+
+// Least-privilege tag -> capability table. Unknown, empty, uppercase or
+// wildcard tags fall through to Error and are rejected fail-closed.
+fn capability_mapping(tag: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("unknown Synap capability tag '" + tag + "'");
+    if tag == "core" {
+        out = Ok("pure");
+    } else if tag == "reason" {
+        out = Ok("pure");
+    } else if tag == "search" {
+        out = Ok("net");
+    } else if tag == "execute" {
+        out = Ok("sys");
+    } else if tag == "delegate" {
+        out = Ok("sys");
+    } else if tag == "diagnostics" {
+        out = Ok("sys");
+    } else if tag == "workspace" {
+        out = Ok("fs");
+    } else if tag == "write" {
+        out = Ok("fs");
+    } else if tag == "git" {
+        out = Ok("fs");
+    } else if tag == "vision" {
+        out = Ok("fs");
+    } else if tag == "memory" {
+        out = Ok("fs");
+    } else if tag == "code" {
+        out = Ok("fs");
+    }
+    return out;
+}
+
+fn capability_for_tag(tag: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("unknown Synap capability tag '" + tag + "'");
+    match capability_mapping(tag) {
+        case Ok(mapped): {
+            if is_valid_sandbox_capability(mapped) {
+                out = Ok(mapped);
+            } else {
+                out = Error("Synap capability tag '" + tag + "' mapped to invalid sandbox capability '" + mapped + "'");
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+// Registry tools without tags use the `core` fallback (same as
+// registry::register_in_mcp).
+fn tool_tags(tool: registry::ToolDescriptor) -> List<Text> {
+    let out = tool.capabilities;
+    if std::list::len(out) == 0 {
+        out = ["core"];
+    }
+    return out;
+}
+
+fn mapped_capabilities_for_tags(tags: List<Text>) -> Result<List<Text>, Text> {
+    let mapped: List<Text> = [];
+    let failure = "";
+    let failed = false;
+    for tag in tags {
+        match capability_for_tag(tag) {
+            case Ok(capability): {
+                if !failed && !list_contains(mapped, capability) {
+                    std::list::push(mapped, capability);
+                }
+            }
+            case Error(reason): {
+                if !failed {
+                    failure = reason;
+                    failed = true;
+                }
+            }
+        }
+    }
+    let out: Result<List<Text>, Text> = Ok(mapped);
+    if failed {
+        out = Error(failure);
+    }
+    return out;
+}
+
+fn tool_jail_capabilities(tool: registry::ToolDescriptor) -> Result<List<Text>, Text> {
+    return mapped_capabilities_for_tags(tool_tags(tool));
+}
+
+// Strongest mapped capability of a tool, used as std::mcp::tool_register
+// required_cap. Mixed-tag tools (e.g. workspace_exec: workspace/fs +
+// execute/sys) require the highest-privilege capability instead of the first.
+fn capability_rank(capability: Text) -> Integer {
+    let rank = 0;
+    if capability == "io" {
+        rank = 1;
+    } else if capability == "fs" {
+        rank = 2;
+    } else if capability == "net" {
+        rank = 3;
+    } else if capability == "sys" {
+        rank = 4;
+    }
+    return rank;
+}
+
+fn required_capability(tool: registry::ToolDescriptor) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("tool '" + tool.name + "' has no capability");
+    match tool_jail_capabilities(tool) {
+        case Ok(capabilities): {
+            if std::list::len(capabilities) > 0 {
+                let chosen = std::list::get(capabilities, 0);
+                let chosen_rank = capability_rank(chosen);
+                for capability in capabilities {
+                    let candidate_rank = capability_rank(capability);
+                    if candidate_rank > chosen_rank {
+                        chosen = capability;
+                        chosen_rank = candidate_rank;
+                    }
+                }
+                out = Ok(chosen);
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn unknown_capability_tags(tags: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    for tag in tags {
+        let known = false;
+        match capability_mapping(tag) {
+            case Ok(_): { known = true; }
+            case Error(_): { known = false; }
+        }
+        if !known {
+            std::list::push(out, tag);
+        }
+    }
+    return out;
+}
+
+fn validate_capability_tags(tags: List<Text>) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Ok(std::list::len(tags));
+    let unknowns = unknown_capability_tags(tags);
+    if std::list::len(unknowns) > 0 {
+        out = Error("unknown Synap capability tags: " + std::text::join(unknowns, ", "));
+    }
+    return out;
+}
+
+fn join_capabilities(capabilities: List<Text>) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Ok("");
+    let invalid = "";
+    let valid = true;
+    for capability in capabilities {
+        if !is_valid_sandbox_capability(capability) {
+            if valid {
+                invalid = capability;
+            }
+            valid = false;
+        }
+    }
+    if !valid {
+        out = Error("invalid sandbox capability '" + invalid + "'");
+    } else if std::list::len(capabilities) > 0 {
+        out = Ok(std::text::join(capabilities, ","));
+    }
+    return out;
+}
+
+// Capability string for the server-wide nano-jail: the union of every
+// registry tool's mapped capabilities plus the `pure` baseline, in
+// deterministic first-seen order.
+fn jail_capabilities_for_tools(tools: List<registry::ToolDescriptor>) -> Result<Text, Text> {
+    let union: List<Text> = ["pure"];
+    let failure = "";
+    let failed = false;
+    for tool in tools {
+        match tool_jail_capabilities(tool) {
+            case Ok(capabilities): {
+                for capability in capabilities {
+                    if !failed && !list_contains(union, capability) {
+                        std::list::push(union, capability);
+                    }
+                }
+            }
+            case Error(reason): {
+                if !failed {
+                    failure = reason;
+                    failed = true;
+                }
+            }
+        }
+    }
+    let out: Result<Text, Text> = Ok("");
+    if failed {
+        out = Error(failure);
+    } else {
+        out = join_capabilities(union);
+    }
+    return out;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_sandbox_capability_names() -> Boolean {
+    let names = sandbox_capability_names();
+    let valid_count = 0;
+    for name in names {
+        if is_valid_sandbox_capability(name) {
+            valid_count = valid_count + 1;
+        }
+    }
+    let rejected = 0;
+    for bad in ["", "core", "search", "workspace", "execute", "PURE", "fs,net", "pure ", " fs", "*", "admin", "process"] {
+        if !is_valid_sandbox_capability(bad) {
+            rejected = rejected + 1;
+        }
+    }
+    return std::list::len(names) == 5
+        && valid_count == 5
+        && rejected == 12
+        && std::text::join(names, ",") == "pure,fs,net,io,sys";
+}
+
+fn test_tag_mapping_is_least_privilege_and_fail_closed() -> Boolean {
+    let pairs_ok = true;
+    let expected_tags = ["core", "reason", "search", "execute", "delegate", "diagnostics", "workspace", "write", "git", "vision", "memory", "code"];
+    let expected_caps = ["pure", "pure", "net", "sys", "sys", "sys", "fs", "fs", "fs", "fs", "fs", "fs"];
+    let total = std::list::len(expected_tags);
+    let index = 0;
+    while index < total {
+        let tag = std::list::get(expected_tags, index);
+        let want = std::list::get(expected_caps, index);
+        match capability_for_tag(tag) {
+            case Ok(capability): {
+                if capability != want || !is_valid_sandbox_capability(capability) {
+                    pairs_ok = false;
+                }
+            }
+            case Error(_): { pairs_ok = false; }
+        }
+        index = index + 1;
+    }
+    let rejected = 0;
+    for bad in ["", "unknown", "network", "database", "*", "PURE", "search ", "fs,net", "gpu"] {
+        match capability_for_tag(bad) {
+            case Ok(_): { pairs_ok = false; }
+            case Error(_): { rejected = rejected + 1; }
+        }
+    }
+    return pairs_ok && rejected == 9;
+}
+
+fn test_every_registry_tool_resolves_cleanly() -> Boolean {
+    let tools = registry::builtin_registry();
+    let all_tags: List<Text> = [];
+    let resolved = 0;
+    let tag_count = 0;
+    let required_ok = true;
+    for tool in tools {
+        for tag in tool.capabilities {
+            std::list::push(all_tags, tag);
+            tag_count = tag_count + 1;
+        }
+        match tool_jail_capabilities(tool) {
+            case Ok(capabilities): {
+                let valid = std::list::len(capabilities) > 0;
+                for capability in capabilities {
+                    if !is_valid_sandbox_capability(capability) {
+                        valid = false;
+                    }
+                }
+                if valid {
+                    resolved = resolved + 1;
+                }
+            }
+            case Error(_): { required_ok = false; }
+        }
+        match required_capability(tool) {
+            case Ok(capability): {
+                if !is_valid_sandbox_capability(capability) {
+                    required_ok = false;
+                }
+            }
+            case Error(_): { required_ok = false; }
+        }
+    }
+    let zero_unknown = std::list::len(unknown_capability_tags(all_tags)) == 0;
+    let validated_ok = false;
+    match validate_capability_tags(all_tags) {
+        case Ok(count): { validated_ok = count == 26; }
+        case Error(_): { validated_ok = false; }
+    }
+    let union_ok = false;
+    let jail_ok = false;
+    match jail_capabilities_for_tools(tools) {
+        case Ok(text): {
+            union_ok = text == "pure,net,sys,fs";
+            match std::sandbox::jail_create("capabilities-test", text, 65536, 1000) {
+                case Ok(handle): {
+                    jail_ok = std::sandbox::jail_check_cap(handle, "pure")
+                        && std::sandbox::jail_check_cap(handle, "fs")
+                        && std::sandbox::jail_check_cap(handle, "net")
+                        && std::sandbox::jail_check_cap(handle, "sys")
+                        && !std::sandbox::jail_check_cap(handle, "io");
+                    std::sandbox::jail_close(handle);
+                }
+                case Error(_): { jail_ok = false; }
+            }
+        }
+        case Error(_): { union_ok = false; }
+    }
+    return std::list::len(tools) == 17
+        && resolved == 17
+        && required_ok
+        && tag_count == 26
+        && zero_unknown
+        && validated_ok
+        && union_ok
+        && jail_ok;
+}
+
+fn test_required_capability_selection() -> Boolean {
+    let tools = registry::builtin_registry();
+    let ok = true;
+    let checks = [
+        ["web_search", "net"],
+        ["host_cli", "sys"],
+        ["orchestra_sandbox", "sys"],
+        ["deep_reasoning", "pure"],
+        ["ocr", "fs"],
+        ["spawn_subagent", "sys"],
+        ["git_clone", "fs"],
+        ["workspace_write", "fs"],
+        ["workspace_exec", "sys"],
+    ];
+    for pair in checks {
+        let name = std::list::get(pair, 0);
+        let want = std::list::get(pair, 1);
+        match registry::find_tool(tools, name) {
+            case Ok(tool): {
+                match required_capability(tool) {
+                    case Ok(capability): {
+                        if capability != want {
+                            ok = false;
+                        }
+                    }
+                    case Error(_): { ok = false; }
+                }
+            }
+            case Error(_): { ok = false; }
+        }
+    }
+    return ok;
+}
+
+fn test_unknown_tags_fail_closed() -> Boolean {
+    let mapped_failed = match mapped_capabilities_for_tags(["search", "bogus"]) {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "unknown Synap capability tag 'bogus'");
+    };
+    let validate_failed = match validate_capability_tags(["workspace", "bogus", "bogus2"]) {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "bogus")
+            && std::text::contains(reason, "bogus2");
+    };
+    let no_tags: List<Text> = [];
+    let empty_failed = match mapped_capabilities_for_tags(no_tags) {
+        case Ok(caps): std::list::len(caps) == 0;
+        case Error(_): false;
+    };
+    let join_failed = match join_capabilities(["pure", "core"]) {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "invalid sandbox capability 'core'");
+    };
+    let unknown_fields: List<Text> = [];
+    let unknown_tool = record registry::ToolDescriptor {
+        name: "bogus_tool",
+        capabilities: ["search", "wildcard_*"],
+        description: "test",
+        required_fields: unknown_fields,
+        schema_json: "{}",
+    };
+    let tool_failed = match tool_jail_capabilities(unknown_tool) {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "wildcard_*");
+    };
+    let required_failed = match required_capability(unknown_tool) {
+        case Ok(_): false;
+        case Error(_): true;
+    };
+    let jail_failed = match jail_capabilities_for_tools([unknown_tool]) {
+        case Ok(_): false;
+        case Error(_): true;
+    };
+    let no_capabilities: List<Text> = [];
+    let no_required: List<Text> = [];
+    let empty_tool = record registry::ToolDescriptor {
+        name: "core_tool",
+        capabilities: no_capabilities,
+        description: "test",
+        required_fields: no_required,
+        schema_json: "{}",
+    };
+    let core_fallback = match required_capability(empty_tool) {
+        case Ok(capability): capability == "pure";
+        case Error(_): false;
+    };
+    return mapped_failed
+        && validate_failed
+        && empty_failed
+        && join_failed
+        && tool_failed
+        && required_failed
+        && jail_failed
+        && core_fallback;
+}

@@ -12,6 +12,11 @@ the live blockers below are closed.
   **Blocker 2** on 2026-12-31 with `./scripts/verify_kronos_live.sh` against an
   isolated `kronos --serve` (KRONOS 2.0.0). Target contract Helios v4.23.0;
   workspace binary reports v4.24.0.
+- Wave 11 update: branch `hl/11-mcp-stdio-driver` (base `cf0d3ef`) closed
+  **Blocker 5** on 2026-12-31: native `target/synap-mcp` (2,280,440 B) speaks
+  newline-delimited JSON-RPC 2.0 over stdio inside one open nano-jail, with
+  fail-closed registry-tag to sandbox-capability mapping. Live piped stdio
+  smoke: 7/7 checks PASS (see section 3.6).
 - No merge to `main`, no git tag and no background daemon were left by this
   branch; `v0.1-python` is an operator action in the pre-merge checklist.
 
@@ -19,7 +24,7 @@ the live blockers below are closed.
 
 | Surface | Implementation | Cutover status | Evidence / remaining condition |
 | :--- | :--- | :--- | :--- |
-| Pure contracts under `hl/` | 51 `.hl` files, 31,194 lines, sibling-only imports | **100% pure Helios** | `./scripts/check_helios.sh --build`: 0 diagnostics; 482/482 tests pass |
+| Pure contracts under `hl/` | 58 `.hl` files, 36,124 lines, sibling-only imports | **100% pure Helios** | `./scripts/check_helios.sh --build`: 0 diagnostics; 544/544 tests pass |
 | `synap-gateway` | `hl/gateway/main.hl` native binary (`std::http`, `std::fs`) | **Helios binary; mock E2E PASS** | Mock Infernus E2E: health, cluster status, proxy, SSE, traversal 403, sensory 503 |
 | `synap-cli` | `hl/cli/main.hl` native binary (`std::http`, `std::fs`) | **Helios binary; mock E2E PASS** | `status --json` parity with gateway, `graph stats --json`, `--help` |
 | `synap-probes` | `hl/probes.hl` native binary (`std::http`) | **Helios binary; mock E2E PASS** | `health`, `slots`, `model` against mock and gateway |
@@ -30,28 +35,28 @@ the live blockers below are closed.
 | TinyASR | `hl/sensory` spec + validation contracts; INT4 Zipformer packs 30–38 MiB/language | **Optional / not shipped** | No ONNX graph/tokenizer/feature extractor bridge in pure Helios; default stays `faster_whisper`; weights absent |
 | Sensory STT/TTS/vision | `hl/sensory/*.hl` contracts; gateway `/api/sensory/*` + audio/vision/presence routes | **Honest 503 readiness** | No fake transcript/voice/face output; `faster-whisper`, Kokoro and SCRFD/ArcFace weights are not installed |
 | Kronos / PG v3 | `hl/storage/kronos_wal.hl` SQL/DSN contracts + `std::db::pg_*` wrappers; `hl/storage/kronos_e2e.hl` native smoke binary | **Verified live (Wave 10B, 2026-12-31)** | `./scripts/verify_kronos_live.sh`: 8/8 checks PASS, `KRONOS_LIVE_RESULT: PASS`; isolated temp data dir + ephemeral port + throwaway random password; 23505/42703/`INSERT OR REPLACE` verified; DuckDB adapter remains Python-side (no DuckDB in `std::db`) |
-| MCP server | `hl/mcp/*.hl` pure contracts + `std::sandbox` jail lifecycle helpers | **Pure contract + jail lifecycle PASS** | `mcp_jail_open`/`mcp_jail_close`/`mcp_jail_dispatch`/`mcp_jail_handle_request` dispatch cleanly without `-32001`; live stdio loop not wired |
+| MCP server | `hl/mcp/*.hl` contracts + `hl/mcp/capabilities.hl` + `hl/mcp/main.hl` native `target/synap-mcp` | **Native stdio driver PASS (Wave 11, 2026-12-31)** | Live piped stdio 7/7 checks PASS: `initialize`, silent notification, `tools/list` (17), pure `tools/call` inside open jail without `-32001`, `-32700` malformed JSON, `-32602` unknown tool/invalid params, EOF exit 0; jail capabilities `pure,net,sys,fs`; see sections 3.6 and 4 |
 | Workspace / core / retrieval | `hl/workspace`, `hl/core`, `hl/retrieval` pure contracts | **100% pure Helios** | 18 + 36 + 34 tests pass; ONNX reranker probe exists, cross-encoder inference needs tokenizer bridge |
 | Gateway ReAct/tool parser | `hl/gateway/react_parser.hl`, `react_runtime.hl` | **100% pure Helios** | 50 gateway tests pass; no network in pure parser/runtime |
 
-### 1.1 Pure-Helios test inventory (all 51 files)
+### 1.1 Pure-Helios test inventory (all 58 files)
 
 | Package | Files | Tests | Notes |
 | :--- | ---: | ---: | :--- |
 | `hl/core` | 4 | 36 | Prompt fragments, 4-zone context, micro-agents, session |
-| `hl/storage` | 4 | 50 | Types, text fold, Kronos WAL contracts, graph activation |
+| `hl/storage` | 5 | 50 | Types, text fold, Kronos WAL contracts, Kronos live e2e, graph activation |
 | `hl/retrieval` | 5 | 34 | Text, lexical BM25, vector, reranker, RRF stack |
 | `hl/pipeline` | 5 | 50 | Unit of work, eviction, Hebbian decay, triples, async worker |
 | `hl/multiverse` | 2 | 25 | Branch forest and dead-end propagation |
 | `hl/reasoning` | 6 | 76 | Critic, MCTS, inner dialogue, curiosity, post-mortem, guards |
-| `hl/gateway` | 8 | 50 | Config, JSON util, probes, proxy, static, ReAct parser/runtime, main |
-| `hl/mcp` | 4 | 32 | Protocol/jail lifecycle, registry, host CLI, web search |
+| `hl/gateway` | 9 | 60 | Config, JSON util, probes, proxy, static, ReAct parser/runtime, UI, main |
+| `hl/mcp` | 6 | 39 | Protocol/jail lifecycle, registry, host CLI, web search, capabilities map, stdio main |
 | `hl/inference` | 3 | 36 | Infernus config, HTTP client, supervisor |
 | `hl/workspace` | 2 | 18 | Path filter and indexer |
 | `hl/sensory` | 3 | 40 | Audio, vision and registry readiness contracts |
-| `hl/cli` | 4 | 35 | Args, slash commands, status, main |
+| `hl/cli` | 7 | 80 | Args, chat, slash commands, status, supervisor, TUI, main |
 | `hl/probes.hl` | 1 | 0 | Standalone binary entry |
-| **Total** | **51** | **482** | 482 passed, 0 failed |
+| **Total** | **58** | **544** | 544 passed, 0 failed |
 
 ## 2. Wave 6 wiring (this branch)
 
@@ -152,8 +157,7 @@ Recorded timings (from the script's `E2E_TIMING` lines):
 - No live Kronos PostgreSQL run in Wave 6; closed in Wave 10B (see section 3.5).
 - No Kokoro / faster-whisper / TinyASR / SCRFD / ArcFace weights; sensory
   routes correctly remain 503.
-- No live MCP stdio loop; only the pure registry/dispatch and nano-jail
-  lifecycle are tested.
+- No live MCP stdio loop in Wave 6; closed in Wave 11 (see section 3.6).
 
 ### 3.5 Wave 10B live Kronos PG v3 E2E (recorded 2026-12-31)
 
@@ -193,6 +197,38 @@ Exact timings (second recorded run; µs unless noted):
 | duplicate PK fail-closed insert | 2,118 µs |
 | ORDER BY 42703 fail-closed query | 2,980 µs |
 | instrumented e2e total | 44,467 µs |
+
+### 3.6 Wave 11 live MCP stdio smoke (recorded 2026-12-31)
+
+Command: piped stdin to `target/synap-mcp` (7 lines: `initialize`,
+`notifications/initialized`, `tools/list`, `tools/call` on pure
+`deep_reasoning`, malformed JSON line, unknown tool `tools/call`, missing
+required argument `tools/call`), then EOF. Exit code 0, wall 2.56 ms,
+stderr empty, 6 stdout lines for 7 inputs (notification silent).
+
+Build: `./scripts/check_helios.sh --build` -> 0 diagnostics across 58 files;
+`target/synap-mcp` 2,280,440 B. Capability map tests: `helios test
+hl/mcp/capabilities.hl` -> 5 tests, 5 passed, 0 failed (17/17 tools resolve,
+26 tags, zero unknown, unknown/wildcard tags fail closed with `Error`).
+Broader jail smoke also verified non-pure tools inside the same open jail:
+`web_search` (`net`), `workspace_map` (`fs`), `host_cli` (`sys`) and
+`workspace_exec` (`sys`) return `isError: false`, no `-32001`.
+
+| Stdio check | Result |
+| :--- | :--- |
+| 1. `initialize` | PASS — `jsonrpc: "2.0"`, `id: 1`, `result.serverInfo: {"name":"synap-mcp","version":"0.1.0"}`, `protocolVersion: "2024-11-05"` |
+| 2. `notifications/initialized` | PASS — zero stdout output (6 responses for 7 inputs) |
+| 3. `tools/list` | PASS — 17 tools: `web_search,verify_source,host_cli,docker_sandbox,orchestra_sandbox,deep_reasoning,ocr,record_dead_end,spawn_subagent,git_clone,git_inspect,workspace_index,workspace_map,workspace_query,workspace_inspect,workspace_write,workspace_exec` |
+| 4. `tools/call` pure tool inside open jail | PASS — `deep_reasoning` returns `{"tool":"deep_reasoning","capability":"pure","arguments":{"problem":"why is the sky blue"},"pii_redacted":0}` with `isError: false`, no `-32001` |
+| 5. Malformed JSON line | PASS — `{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"the request is not JSON: invalid literal"}}` |
+| 6. Unknown tool / invalid params | PASS — unknown tool -> `-32602` `the tool does not exist`; missing required field -> `-32602` `the arguments hold no \`problem\`` |
+| 7. EOF exit | PASS — exit code 0, jail closed cleanly |
+
+Capability mapping (`hl/mcp/capabilities.hl`, fail-closed, least privilege):
+`core`/`reason` -> `pure`; `search` -> `net`; `execute`/`delegate`/
+`diagnostics` -> `sys`; `workspace`/`write`/`git`/`vision`/`memory`/`code` ->
+`fs`. Server-wide jail union: `pure,net,sys,fs` (no wildcard, no `io` grant).
+Each tool registers its highest-privilege mapped capability as `required_cap`.
 
 ## 4. Remaining blockers
 
@@ -254,14 +290,19 @@ Exact timings (second recorded run; µs unless noted):
 4. **Sensory runtime** — install/verify Kokoro, faster-whisper and TinyASR
    weights and build an effectful ONNX/audio bridge (tokenizer, mel/fbank
    features); until then all sensory routes must stay honest 503.
-5. **MCP live driver** — wire a stdio server around `hl/mcp/protocol.hl` and
-   map `hl/mcp/registry.hl` capability tags (`core`, `search`, `workspace`,
-   …) to the platform nano-jail capabilities (`pure`, `fs`, `net`, `io`, …).
-   `std::sandbox` rejects unknown capability names, so live dispatch through
-   the registry needs that mapping before launch.
+5. **MCP live driver — VERIFIED (2026-12-31)** — `hl/mcp/capabilities.hl` maps
+   every registry tag (`core`, `reason`, `search`, `execute`, `delegate`,
+   `diagnostics`, `workspace`, `write`, `git`, `vision`, `memory`, `code`) to
+   valid `std::sandbox` capabilities (`pure`, `fs`, `net`, `sys`), fail-closed
+   on unknown/wildcard/empty tags; `hl/mcp/main.hl` builds to
+   `target/synap-mcp` (2,280,440 B), registers all 17 tools inside one open
+   nano-jail and serves newline-delimited JSON-RPC 2.0 on stdin/stdout. Live
+   piped stdio smoke: 7/7 checks PASS (exit 0, stderr empty; see section 3.6).
+   Remaining: effectful execution behind the returned route JSON stays with
+   the Python runtime until Blocker 6.
 6. **Python runtime retirement** — `src/` still owns FastAPI live routes,
    graph mutations, web search keys, sensory engines and process supervision;
-   remove it only after blockers 1–5 close.
+   remove it only after blockers 3, 4 and 6 close.
 
 ## 5. GO / NO-GO checklist
 
@@ -291,9 +332,15 @@ Exact timings (second recorded run; µs unless noted):
       teardown; see sections 3.5 and 4)
 - [ ] Blocker 3 — production graph decision (`libkuzu` FFI or Kronos graph)
 - [ ] Blocker 4 — sensory weights + effectful ONNX/audio bridge
-- [ ] Blocker 5 — live MCP stdio driver + capability mapping
+- [x] Blocker 5 — live MCP stdio driver + capability mapping
+      (verified 2026-12-31: `./scripts/check_helios.sh --build` 0 diagnostics,
+      `target/synap-mcp` 2,280,440 B; `helios test hl/mcp/capabilities.hl`
+      5/5 passed; live piped stdio 7/7 PASS — `initialize` serverInfo,
+      silent notification, `tools/list` 17 tools, pure `tools/call` without
+      `-32001`, `-32700` malformed JSON, `-32602` unknown tool/invalid params,
+      EOF exit 0; see section 3.6)
 - [ ] Blocker 6 — Python fallback removal plan approved
 
 **Verdict:** GO to merge the pure-Helios integration branch into `main` with a
-`v0.1-python` backup tag. NO-GO to retire the Python runtime until blockers 3–6
-above are verified (Blockers 1 and 2 are verified).
+`v0.1-python` backup tag. NO-GO to retire the Python runtime until blockers
+3, 4 and 6 above are verified (Blockers 1, 2 and 5 are verified).

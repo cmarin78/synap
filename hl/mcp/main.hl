@@ -1,0 +1,120 @@
+// main.hl — standalone pure-Helios MCP stdio server (Synap MCP driver).
+//
+// Newline-delimited JSON-RPC 2.0 on stdin/stdout. Registers the 17 tools of
+// registry::builtin_registry() with fail-closed sandbox capabilities from
+// capabilities.hl inside one open nano-jail, answers initialize, ping,
+// tools/list, tools/call and resources/list through std::mcp, discards
+// notifications (empty answer), returns -32700 for malformed JSON lines and
+// exits 0 cleanly on EOF after closing the jail.
+
+import "./protocol.hl";
+import "./registry.hl";
+import "./capabilities.hl";
+
+fn server_name() -> Text {
+    return "synap-mcp";
+}
+
+fn server_version() -> Text {
+    return "0.1.0";
+}
+
+fn jail_max_bytes() -> Integer {
+    return 1048576;
+}
+
+fn jail_max_steps() -> Integer {
+    return 100000;
+}
+
+fn open_server_loop() -> Integer with io {
+    let tools = registry::builtin_registry();
+    let jail_capabilities = "";
+    let caps_ok = false;
+    match capabilities::jail_capabilities_for_tools(tools) {
+        case Ok(text): {
+            jail_capabilities = text;
+            caps_ok = true;
+        }
+        case Error(_): {
+            caps_ok = false;
+        }
+    }
+    if !caps_ok {
+        return 1;
+    }
+
+    let server = protocol::mcp_server_create(server_name(), server_version());
+    let registered = 0;
+    for tool in tools {
+        match capabilities::required_capability(tool) {
+            case Ok(required_cap): {
+                if protocol::mcp_tool_register(
+                    server,
+                    tool.name,
+                    tool.description,
+                    required_cap,
+                    tool.schema_json
+                ) {
+                    registered = registered + 1;
+                }
+            }
+            case Error(_): {
+                registered = -1;
+            }
+        }
+    }
+    if registered != std::list::len(tools) {
+        return 1;
+    }
+
+    let jail_handle = -1;
+    let jail_ok = false;
+    match std::sandbox::jail_create(
+        server_name(),
+        jail_capabilities,
+        jail_max_bytes(),
+        jail_max_steps()
+    ) {
+        case Ok(handle): {
+            jail_handle = handle;
+            jail_ok = true;
+        }
+        case Error(_): {
+            jail_ok = false;
+        }
+    }
+    let exit_code = 0;
+    if !jail_ok {
+        exit_code = 1;
+    } else {
+        let running = true;
+        while running {
+            match std::io::read_line() {
+                case Ok(line): {
+                    let request = std::text::trim(line);
+                    if request != "" {
+                        let reply = protocol::mcp_handle_request(server, jail_handle, request);
+                        if reply != "" {
+                            print(reply);
+                        }
+                    }
+                }
+                case Error(_): {
+                    running = false;
+                }
+            }
+        }
+        if !std::sandbox::jail_close(jail_handle) {
+            exit_code = 1;
+        }
+    }
+    return exit_code;
+}
+
+fn main() with io, sys {
+    let code = open_server_loop();
+    if code != 0 {
+        std::process::exit(code);
+    }
+}
