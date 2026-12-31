@@ -94,6 +94,34 @@ fn json_int(body: Text, key: Text, fallback: Integer) -> Integer {
     return out;
 }
 
+// ANSI 24-bit helper so dark/light themes pop on modern terminals while mono
+// stays completely uncolored.
+fn ansi_fg(theme: Text, dark_rgb: Text, light_rgb: Text, bold: Boolean, text: Text) -> Text {
+    let t = normalize_theme(theme);
+    let out = text;
+    if t != "mono" {
+        let weight = "";
+        if bold {
+            weight = "1;";
+        }
+        let code = dark_rgb;
+        if t == "light" {
+            code = light_rgb;
+        }
+        out = "\x1b[" + weight + "38;2;" + code + "m" + text + "\x1b[0m";
+    }
+    return out;
+}
+
+fn ansi_pill(theme: Text, bg_rgb: Text, fg_rgb: Text, text: Text) -> Text {
+    let t = normalize_theme(theme);
+    let out = "[" + text + "]";
+    if t != "mono" {
+        out = "\x1b[1;48;2;" + bg_rgb + ";38;2;" + fg_rgb + "m " + text + " \x1b[0m";
+    }
+    return out;
+}
+
 fn dash_rule(width: Integer, theme: Text) -> Text {
     let t = normalize_theme(theme);
     let out = "";
@@ -102,7 +130,7 @@ fn dash_rule(width: Integer, theme: Text) -> Text {
         out = out + "─";
         i = i + 1;
     }
-    return std::term::term_theme_style(t, "border", out);
+    return ansi_fg(t, "56;189;248", "2;132;199", false, out);
 }
 
 fn component_rows(cluster: status::ClusterStatus) -> List<List<Text>> {
@@ -124,18 +152,17 @@ fn online_ratio(cluster: status::ClusterStatus) -> Real {
     return std::math::to_real(online) / 6.0;
 }
 
-// state_badge maps a component state to a colored indicator using the roles
-// accepted by term_theme_style (ok / warn / error / muted).
+// state_badge maps a component state to a vivid colored indicator.
 fn state_badge(state: Text, theme: Text) -> Text {
     let t = normalize_theme(theme);
     let clean = std::text::to_upper(std::text::trim(state));
-    let out = std::term::term_theme_style(t, "muted", "○ " + clean);
+    let out = ansi_fg(t, "148;163;184", "100;116;139", false, "○ " + clean);
     if clean == "DEGRADED" {
-        out = std::term::term_theme_style(t, "warn", "◐ DEGRADED");
+        out = ansi_fg(t, "251;191;36", "180;83;9", true, "◐ DEGRADED");
     } else if clean == "ONLINE" || clean == "READY" {
-        out = std::term::term_theme_style(t, "ok", "● " + clean);
+        out = ansi_fg(t, "52;211;153", "5;150;105", true, "● " + clean);
     } else if clean == "OFFLINE" || clean == "ABSENT" {
-        out = std::term::term_theme_style(t, "error", "○ " + clean);
+        out = ansi_fg(t, "251;113;133", "225;29;72", true, "○ " + clean);
     }
     return out;
 }
@@ -144,10 +171,10 @@ fn colored_component_rows(cluster: status::ClusterStatus, theme: Text) -> List<L
     let t = normalize_theme(theme);
     let rows: List<List<Text>> = [];
     for component in status::components(cluster) {
-        let name = std::term::term_theme_style(t, "title", component.label);
-        let endpoint = std::term::term_theme_style(t, "muted", component.endpoint);
+        let name = ansi_fg(t, "125;211;252", "3;105;161", true, component.label);
+        let endpoint = ansi_fg(t, "148;163;184", "71;85;105", false, component.endpoint);
         let badge = state_badge(component.state, t);
-        let detail = std::term::term_theme_style(t, "muted", component.detail);
+        let detail = ansi_fg(t, "167;139;250", "109;40;217", false, component.detail);
         let row: List<Text> = [name, endpoint, badge, detail];
         std::list::push(rows, row);
     }
@@ -158,19 +185,20 @@ fn render_banner(cluster: status::ClusterStatus, width: Integer, theme: Text, ti
     let t = normalize_theme(theme);
     let w = normalize_width(width);
     let online = status::online_count(cluster);
-    let pill_role = "error";
+    let pill = ansi_pill(t, "127;29;29", "254;205;211", "○ " + std::text::from_int(online) + "/6 ONLINE");
     if online >= 6 {
-        pill_role = "ok";
+        pill = ansi_pill(t, "6;78;59", "167;243;208", "● " + std::text::from_int(online) + "/6 ONLINE");
     } else if online > 0 {
-        pill_role = "warn";
+        pill = ansi_pill(t, "120;53;15", "254;243;199", "◐ " + std::text::from_int(online) + "/6 ONLINE");
     }
-    let spinner = std::term::term_spinner_frame("dots", tick);
-    let title = std::term::term_theme_style(t, "title", "◆ SYNAP · Universal Reasoning Graph");
-    let live = std::term::term_theme_style(t, "muted", "live");
-    let line1 = title + "  " + spinner + " " + live;
-    let uni = std::term::term_theme_style(t, "accent", "universe: " + universe);
-    let theme_badge = std::term::term_theme_style(t, "selected", "theme: " + t);
-    let pill = std::term::term_theme_style(t, pill_role, "● " + std::text::from_int(online) + "/6 ONLINE");
+    let spinner = ansi_fg(t, "34;211;238", "8;145;178", true, std::term::term_spinner_frame("dots", tick));
+    let brand = ansi_fg(t, "34;211;238", "8;145;178", true, "◆ SYNAP");
+    let subtitle = ansi_fg(t, "167;139;250", "109;40;217", false, "Universal Reasoning Graph");
+    let dot = ansi_fg(t, "100;116;139", "148;163;184", false, " · ");
+    let live = ansi_fg(t, "52;211;153", "5;150;105", true, "live");
+    let line1 = brand + dot + subtitle + "  " + spinner + " " + live;
+    let uni = ansi_pill(t, "30;41;59", "125;211;252", "universe: " + universe);
+    let theme_badge = ansi_pill(t, "49;46;129", "224;231;255", "theme: " + t);
     let line2 = uni + "  " + theme_badge + "  " + pill;
     return line1 + "\n" + line2 + "\n" + dash_rule(w, t);
 }
@@ -184,9 +212,9 @@ fn render_tab_bar(active: Integer, width: Integer, theme: Text) -> Text {
         let label = std::list::get(labels, i);
         let tag = std::text::from_int(i + 1) + ":" + label;
         if i == active {
-            std::list::push(parts, std::term::term_theme_style(t, "selected", "[ " + tag + " ]"));
+            std::list::push(parts, ansi_pill(t, "14;116;144", "240;249;255", tag));
         } else {
-            std::list::push(parts, std::term::term_theme_style(t, "muted", "  " + tag + "  "));
+            std::list::push(parts, ansi_fg(t, "148;163;184", "100;116;139", false, "  " + tag + "  "));
         }
         i = i + 1;
     }
@@ -199,17 +227,17 @@ fn render_status_tab(cluster: status::ClusterStatus, width: Integer, theme: Text
     let inner = w - 4;
     let rows = colored_component_rows(cluster, t);
     let table = std::term::term_table(["Component", "Endpoint", "State", "Detail"], rows, inner, -1);
-    let gauge = std::term::term_gauge("Online", online_ratio(cluster), inner);
-    let spark_label = std::term::term_theme_style(t, "muted", "TTFT history (ms)");
-    let spark = std::term::term_sparkline(ttft_history_ms(), inner);
-    let hints_title = std::term::term_theme_style(t, "accent", "Host hints");
-    let hint_gpu = std::term::term_theme_style(t, "muted", "GPU Master  ")
-        + std::term::term_theme_style(t, "title", cluster.gpu.endpoint);
-    let hint_gw = std::term::term_theme_style(t, "muted", "Gateway     ")
-        + std::term::term_theme_style(t, "title", cluster.gateway.endpoint);
-    let hint_storage = std::term::term_theme_style(t, "muted", "Storage     ")
-        + std::term::term_theme_style(t, "title", cluster.storage.endpoint);
-    let summary = std::term::term_theme_style(t, "accent", "cluster: " + std::text::from_int(status::online_count(cluster)) + "/6 online");
+    let gauge = ansi_fg(t, "52;211;153", "5;150;105", true, std::term::term_gauge("Online", online_ratio(cluster), inner));
+    let spark_label = ansi_fg(t, "167;139;250", "109;40;217", true, "TTFT history (ms)");
+    let spark = ansi_fg(t, "34;211;238", "8;145;178", false, std::term::term_sparkline(ttft_history_ms(), inner));
+    let hints_title = ansi_fg(t, "251;191;36", "180;83;9", true, "Host hints");
+    let hint_gpu = ansi_fg(t, "148;163;184", "71;85;105", false, "GPU Master  ")
+        + ansi_fg(t, "125;211;252", "3;105;161", true, cluster.gpu.endpoint);
+    let hint_gw = ansi_fg(t, "148;163;184", "71;85;105", false, "Gateway     ")
+        + ansi_fg(t, "125;211;252", "3;105;161", true, cluster.gateway.endpoint);
+    let hint_storage = ansi_fg(t, "148;163;184", "71;85;105", false, "Storage     ")
+        + ansi_fg(t, "125;211;252", "3;105;161", true, cluster.storage.endpoint);
+    let summary = ansi_fg(t, "34;211;238", "8;145;178", true, "cluster: " + std::text::from_int(status::online_count(cluster)) + "/6 online");
     let card_body = table + "\n" + gauge + "\n" + spark_label + "\n" + spark
         + "\n" + hints_title + "\n" + hint_gpu + "\n" + hint_gw + "\n" + hint_storage;
     let footer = "theme " + t;
@@ -595,7 +623,8 @@ fn test_banner_has_brand_universe_theme_pill_and_spinner() -> Boolean {
     let cluster = status::sample_online_status();
     let banner = render_banner(cluster, 80, "dark", 5, "univ-42");
     let spinner = std::term::term_spinner_frame("dots", 5);
-    return std::text::contains(banner, "SYNAP · Universal Reasoning Graph")
+    return std::text::contains(banner, "SYNAP")
+        && std::text::contains(banner, "Universal Reasoning Graph")
         && std::text::contains(banner, "universe: univ-42")
         && std::text::contains(banner, "theme: dark")
         && std::text::contains(banner, "● 6/6 ONLINE")

@@ -254,12 +254,31 @@ fn render_slash_output(output: Text, theme: Text) -> Text {
     return out;
 }
 
-fn mode_badge(mode: Text, theme: Text) -> Text {
-    let badge_role = "ok";
-    if mode != "live" {
-        badge_role = "warn";
+fn rgb_fg(rgb: Text, bold: Boolean, text: Text) -> Text {
+    let weight = "";
+    if bold {
+        weight = "1;";
     }
-    return std::term::term_theme_style(theme, badge_role, "[" + mode + "]");
+    return "\x1b[" + weight + "38;2;" + rgb + "m" + text + "\x1b[0m";
+}
+
+fn synap_logo() -> Text {
+    let l1 = rgb_fg("34;211;238", true,  "   ███████╗██╗   ██╗███╗   ██╗ █████╗ ██████╗ ");
+    let l2 = rgb_fg("56;189;248", true,  "   ██╔════╝╚██╗ ██╔╝████╗  ██║██╔══██╗██╔══██╗");
+    let l3 = rgb_fg("99;102;241", true,  "   ███████╗ ╚████╔╝ ██╔██╗ ██║███████║██████╔╝");
+    let l4 = rgb_fg("139;92;246", true,  "   ╚════██║  ╚██╔╝  ██║╚██╗██║██╔══██║██╔═══╝ ");
+    let l5 = rgb_fg("167;139;250", true, "   ███████║   ██║   ██║ ╚████║██║  ██║██║     ");
+    let l6 = rgb_fg("192;132;252", true, "   ╚══════╝   ╚═╝   ╚═╝  ╚═══╝╚═╝  ╚═╝╚═╝     ");
+    let tag = rgb_fg("148;163;184", false, "   Universal Reasoning Graph · Infinite Context");
+    return l1 + "\n" + l2 + "\n" + l3 + "\n" + l4 + "\n" + l5 + "\n" + l6 + "\n" + tag;
+}
+
+fn mode_badge(mode: Text, theme: Text) -> Text {
+    let out = "\x1b[1;48;2;120;53;15;38;2;254;243;199m " + mode + " \x1b[0m";
+    if mode == "live" {
+        out = "\x1b[1;48;2;6;78;59;38;2;167;243;208m live \x1b[0m";
+    }
+    return out;
 }
 
 fn run_chat(simulated: Boolean, message: Text, universe: Text) -> Integer with net, sys, io {
@@ -274,10 +293,10 @@ fn run_chat(simulated: Boolean, message: Text, universe: Text) -> Integer with n
         active_universe = "univ-default";
     }
     let width = chat_width();
-    let banner = std::term::term_theme_style(theme, "title", "◆ SYNAP CHAT")
-        + "  " + mode_badge(mode, theme)
-        + "  " + std::term::term_theme_style(theme, "accent", "universe: " + active_universe)
-        + "  " + std::term::term_theme_style(theme, "muted", gateway_url);
+    let banner = synap_logo() + "\n"
+        + "   " + mode_badge(mode, theme)
+        + "  " + rgb_fg("125;211;252", true, "universe: " + active_universe)
+        + "  " + rgb_fg("148;163;184", false, gateway_url) + "\n";
     let single = std::text::trim(message);
     if single != "" {
         print(banner);
@@ -292,12 +311,12 @@ fn run_chat(simulated: Boolean, message: Text, universe: Text) -> Integer with n
         }
     } else {
         print(banner);
-        print(std::term::term_theme_style(theme, "muted", "Type a message, or /help for commands. /exit or Ctrl-D leaves."));
+        print(rgb_fg("148;163;184", false, "   Type a message, or /help for commands. /exit or Ctrl-D leaves.\n"));
         let running = true;
         while running {
             let line = "";
             let got_line = false;
-            let prompt_text = std::term::term_theme_style(theme, "accent", "you> ");
+            let prompt_text = rgb_fg("34;211;238", true, "you❯ ");
             match std::io::prompt(prompt_text) {
                 case Ok(value): {
                     line = value;
