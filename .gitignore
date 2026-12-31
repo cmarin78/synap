@@ -25,5 +25,6 @@ htmlcov/
 
 # Helios build artifacts and Kronos runtime audit log
 target/
+.helios/
 kronos.audit.log
 
