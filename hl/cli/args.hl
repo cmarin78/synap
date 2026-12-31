@@ -17,6 +17,7 @@ struct CliArgs {
     json: Boolean,
     tui: Boolean,
     theme: Text,
+    once: Boolean,
 }
 
 fn command_names() -> List<Text> {
@@ -76,6 +77,7 @@ fn default_args() -> CliArgs {
         json: false,
         tui: false,
         theme: "dark",
+        once: false,
     };
 }
 
@@ -91,14 +93,14 @@ fn help_text() -> Text {
     std::list::push(lines, "Commands:");
     std::list::push(lines, "  start|stop|restart [all|gateway|server|worker]");
     std::list::push(lines, "  status [--tui] [--theme <dark|light|mono>] [--json]");
-    std::list::push(lines, "  tui [--theme <dark|light|mono>]");
+    std::list::push(lines, "  tui [--theme <dark|light|mono>] [--once]");
     std::list::push(lines, "  chat [--simulated] [-m <message>] [--universe <id>]");
     std::list::push(lines, "  graph [stats|dead-ends|audit|history|revalidate] [--limit <n>] [--json]");
     std::list::push(lines, "  session [list|fork] [--universe <id>] [--json]");
     std::list::push(lines, "  server [start|stop|status] [--json]");
     std::list::push(lines, "  help");
     std::list::push(lines, "");
-    std::list::push(lines, "Flags: --simulated, -m/--message, --universe, --limit, --json, --tui, --theme, --help");
+    std::list::push(lines, "Flags: --simulated, -m/--message, --universe, --limit, --json, --tui, --theme, --once, --help");
     std::list::push(lines, "This Wave 5A binary dispatches help, status and graph stats.");
     return std::text::join(lines, "\n");
 }
@@ -145,6 +147,7 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                 json: help.json,
                 tui: help.tui,
                 theme: help.theme,
+                once: help.once,
             });
         } else if !list_contains(command_names(), command) {
             out = Error("unknown command: " + raw_command + " (valid: " + join_names(command_names()) + ")");
@@ -158,6 +161,7 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
             let json = false;
             let tui = false;
             let theme = "dark";
+            let once = false;
             let help_requested = false;
             let error = "";
             let positionals: List<Text> = [];
@@ -254,6 +258,12 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                     } else {
                         tui = true;
                     }
+                } else if token == "--once" {
+                    if command != "tui" {
+                        error = "--once is only valid for tui";
+                    } else {
+                        once = true;
+                    }
                 } else if token == "--theme" {
                     if command != "status" && command != "tui" {
                         error = "--theme is only valid for status and tui";
@@ -308,6 +318,7 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                     json: help.json,
                     tui: help.tui,
                     theme: help.theme,
+                    once: help.once,
                 });
             } else if std::list::len(positionals) > 1 {
                 out = Error("unexpected argument: " + std::list::get(positionals, 1));
@@ -371,6 +382,7 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                         json: json,
                         tui: tui,
                         theme: theme,
+                        once: once,
                     });
                 }
             }
@@ -605,6 +617,19 @@ fn test_parse_tui_and_theme_reject_misuse() -> Boolean {
         && parsed_is_error(parse_argv(tui_and_json))
         && parsed_is_error(parse_argv(tui_cmd_json))
         && parsed_is_error(parse_argv(tui_extra));
+}
+
+fn test_parse_tui_once_flag() -> Boolean {
+    let once: List<Text> = ["tui", "--once", "--theme", "light"];
+    let status_once: List<Text> = ["status", "--tui", "--once"];
+    let chat_once: List<Text> = ["chat", "--once"];
+    let parsed = parsed_level(parse_argv(once));
+    let default_tui: List<Text> = ["tui"];
+    let defaults = parsed_level(parse_argv(default_tui));
+    return parsed.command == "tui" && parsed.once && parsed.theme == "light"
+        && !defaults.once
+        && parsed_is_error(parse_argv(status_once))
+        && parsed_is_error(parse_argv(chat_once));
 }
 
 fn test_parse_theme_is_case_insensitive_and_error_names_offender() -> Boolean {

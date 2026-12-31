@@ -1,0 +1,460 @@
+// chat.hl — interactive Synap chat REPL and pure request/response helpers.
+//
+// Pure builders (build_request_json, parse_response_body, simulated_reply,
+// handle_slash) are covered by test_* without network or stdin. The runtime
+// (run_chat) speaks to the gateway POST /v1/chat/completions, or runs the
+// deterministic offline simulator with --simulated, and renders assistant
+// replies with std::term::term_markdown.
+
+import "./slash.hl";
+import "./status.hl";
+
+struct SlashResult {
+    handled: Boolean,
+    leave: Boolean,
+    output: Text,
+    universe: Text,
+}
+
+fn slash_result(handled: Boolean, leave: Boolean, output: Text, universe: Text) -> SlashResult {
+    return record SlashResult {
+        handled: handled,
+        leave: leave,
+        output: output,
+        universe: universe,
+    };
+}
+
+fn build_request_json(message: Text, universe: Text) -> Text {
+    let content = status::json_escape(message);
+    let uni = status::json_escape(universe);
+    let out = "{\"model\":\"Qwen2.5-14B-Instruct-Q4_K_M\"";
+    out = out + ",\"messages\":[{\"role\":\"user\",\"content\":\"" + content + "\"}]";
+    out = out + ",\"stream\":false,\"universe\":\"" + uni + "\"}";
+    return out;
+}
+
+fn parse_response_body(body: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("no assistant content in response");
+    match std::json::get(body, "choices[0].message.content") {
+        case Ok(content): {
+            if content != "" {
+                out = Ok(content);
+            } else {
+                out = Error("empty assistant content");
+            }
+        }
+        case Error(_): {
+            match std::json::get(body, "choices[0].text") {
+                case Ok(text): {
+                    if text != "" {
+                        out = Ok(text);
+                    } else {
+                        out = Error("empty completion text");
+                    }
+                }
+                case Error(_): {
+                    match std::json::get(body, "error.message") {
+                        case Ok(reason): {
+                            out = Error("gateway error: " + reason);
+                        }
+                        case Error(_): {
+                            out = Error("unparseable chat response body");
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn simulated_reply(message: Text, universe: Text) -> Text {
+    let clean = std::text::trim(message);
+    let out = "# Simulated reply\n\n";
+    out = out + "**You asked:** " + clean + "\n\n";
+    out = out + "The offline Synap simulator received this message in universe `" + universe + "`.\n\n";
+    out = out + "> Offline mode: start the gateway and run `synap chat` without `--simulated` for live reasoning.";
+    return out;
+}
+
+fn chat_help_text() -> Text {
+    let lines: List<Text> = [];
+    std::list::push(lines, "Slash commands:");
+    std::list::push(lines, "  /help                      show this help");
+    std::list::push(lines, "  /stats                     session telemetry");
+    std::list::push(lines, "  /goal <objective>          record an objective");
+    std::list::push(lines, "  /think[:deep] <problem>    record a reasoning request");
+    std::list::push(lines, "  /dialectic [--approach <name>] <problem>");
+    std::list::push(lines, "  /curiosity [status|harvest|explore [cue]]");
+    std::list::push(lines, "  /dream [status|cycle]");
+    std::list::push(lines, "  /command <diagnostic command>");
+    std::list::push(lines, "  /fork <new-universe-id> [name]");
+    std::list::push(lines, "  /reflect  /warnings  /clear  /purge [target]  /reject <reason>");
+    std::list::push(lines, "  /exit | /quit | /abort     leave the REPL");
+    return std::text::join(lines, "\n");
+}
+
+fn handle_slash(input: Text, universe: Text, mode: Text) -> SlashResult {
+    let out = slash_result(false, false, "", universe);
+    if slash::is_slash(input) {
+        match slash::parse_slash(input) {
+            case Ok(command): {
+                let leave = false;
+                let output = "";
+                let next = universe;
+                if command.outcome == "exit" {
+                    leave = true;
+                    output = "bye";
+                    if command.drop {
+                        output = "bye (--drop requested; universe untouched)";
+                    }
+                } else if command.kind == "/help" {
+                    output = chat_help_text();
+                } else if command.kind == "/stats" {
+                    output = "session stats: universe " + universe + " | mode " + mode;
+                } else if command.kind == "/fork" {
+                    next = command.primary;
+                    output = "forked universe: " + next + " (next turns use it)";
+                } else if command.kind == "/clear" {
+                    output = "transcript cleared";
+                } else {
+                    output = command.kind + " accepted (args: " + command.args + ")";
+                }
+                out = slash_result(true, leave, output, next);
+            }
+            case Error(reason): {
+                out = slash_result(true, false, "slash error: " + reason, universe);
+            }
+        }
+    }
+    return out;
+}
+
+fn strip_slashes(url: Text) -> Text {
+    let out = std::text::trim(url);
+    while std::text::ends_with(out, "/") {
+        let count = std::text::length(out);
+        if count <= 0 {
+            break;
+        }
+        out = std::text::slice(out, 0, count - 1);
+    }
+    return out;
+}
+
+fn env_or(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn map_text(map: Text, key: Text) -> Text {
+    let out = "";
+    match std::map::get_text(map, key) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+fn post_chat(gateway_url: Text, message: Text, universe: Text) -> Result<Text, Text> with net {
+    let endpoint = strip_slashes(gateway_url) + "/v1/chat/completions";
+    let body = build_request_json(message, universe);
+    let headers = std::map::new();
+    headers = std::map::insert_text(headers, "Content-Type", "application/json");
+    headers = std::map::insert_text(headers, "Accept", "application/json");
+    headers = std::map::insert_text(headers, "X-Synap-Universe", universe);
+    let out: Result<Text, Text> = Error("request failed: " + endpoint);
+    match std::http::request("POST", endpoint, body, headers) {
+        case Ok(answer): {
+            let raw_code = std::text::trim(map_text(answer, "status"));
+            let code = -1;
+            match std::text::parse_int(raw_code) {
+                case Ok(value): {
+                    code = value;
+                }
+                case Error(_): {
+                    code = -1;
+                }
+            }
+            let response_body = map_text(answer, "body");
+            if code == 200 {
+                match parse_response_body(response_body) {
+                    case Ok(reply): {
+                        out = Ok(reply);
+                    }
+                    case Error(reason): {
+                        out = Error("bad response: " + reason);
+                    }
+                }
+            } else {
+                out = Error("http status " + raw_code);
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn chat_once(message: Text, universe: Text, simulated: Boolean, gateway_url: Text) -> Text with net {
+    let out = "";
+    if simulated {
+        out = simulated_reply(message, universe);
+    } else {
+        match post_chat(gateway_url, message, universe) {
+            case Ok(reply): {
+                out = reply;
+            }
+            case Error(reason): {
+                out = "**Gateway OFFLINE** at `" + gateway_url + "`\n\n"
+                    + "- reason: " + reason + "\n"
+                    + "- run offline with: `synap chat --simulated`";
+            }
+        }
+    }
+    return out;
+}
+
+fn chat_width() -> Integer with io {
+    let out = 80;
+    let size = std::term::term_size();
+    if std::list::len(size) >= 1 {
+        let width = std::list::get(size, 0);
+        if width > 0 {
+            out = width;
+        }
+    }
+    return out;
+}
+
+fn render_slash_output(output: Text, theme: Text) -> Text {
+    let out = "";
+    if output == "" {
+        out = "";
+    } else if std::text::contains(output, "\n") {
+        let parts = std::text::split(output, "\n");
+        let styled: List<Text> = [];
+        for part in parts {
+            std::list::push(styled, std::term::term_theme_style(theme, "muted", part));
+        }
+        out = std::text::join(styled, "\n");
+    } else {
+        out = std::term::term_theme_style(theme, "title", output);
+    }
+    return out;
+}
+
+fn mode_badge(mode: Text, theme: Text) -> Text {
+    let badge_role = "ok";
+    if mode != "live" {
+        badge_role = "warn";
+    }
+    return std::term::term_theme_style(theme, badge_role, "[" + mode + "]");
+}
+
+fn run_chat(simulated: Boolean, message: Text, universe: Text) -> Integer with net, sys, io {
+    let theme = "dark";
+    let mode = "live";
+    if simulated {
+        mode = "simulated";
+    }
+    let gateway_url = strip_slashes(env_or("SYNAP_GATEWAY_URL", status::default_gateway_url()));
+    let active_universe = universe;
+    if active_universe == "" {
+        active_universe = "univ-default";
+    }
+    let width = chat_width();
+    let banner = std::term::term_theme_style(theme, "title", "◆ SYNAP CHAT")
+        + "  " + mode_badge(mode, theme)
+        + "  " + std::term::term_theme_style(theme, "accent", "universe: " + active_universe)
+        + "  " + std::term::term_theme_style(theme, "muted", gateway_url);
+    let single = std::text::trim(message);
+    if single != "" {
+        print(banner);
+        if slash::is_slash(single) {
+            let result = handle_slash(single, active_universe, mode);
+            if result.output != "" {
+                print(render_slash_output(result.output, theme));
+            }
+        } else {
+            let reply = chat_once(single, active_universe, simulated, gateway_url);
+            print(std::term::term_markdown(reply, theme, width));
+        }
+    } else {
+        print(banner);
+        print(std::term::term_theme_style(theme, "muted", "Type a message, or /help for commands. /exit or Ctrl-D leaves."));
+        let running = true;
+        while running {
+            let line = "";
+            let got_line = false;
+            let prompt_text = std::term::term_theme_style(theme, "accent", "you> ");
+            match std::io::prompt(prompt_text) {
+                case Ok(value): {
+                    line = value;
+                    got_line = true;
+                }
+                case Error(_): {
+                    got_line = false;
+                }
+            }
+            if !got_line {
+                running = false;
+            } else {
+                let clean = std::text::trim(line);
+                if clean != "" {
+                    if slash::is_slash(clean) {
+                        let result = handle_slash(clean, active_universe, mode);
+                        if result.output != "" {
+                            print(render_slash_output(result.output, theme));
+                        }
+                        active_universe = result.universe;
+                        if result.leave {
+                            running = false;
+                        }
+                    } else {
+                        let reply = chat_once(clean, active_universe, simulated, gateway_url);
+                        print(std::term::term_markdown(reply, theme, width));
+                    }
+                }
+            }
+        }
+        print(std::term::term_theme_style(theme, "muted", "bye"));
+    }
+    return 0;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_request_json_is_valid_and_carries_message() -> Boolean {
+    let body = build_request_json("hola \"synap\"\nline", "univ-7");
+    let valid = std::json::is_valid(body);
+    let content = "";
+    let model = "";
+    let stream = true;
+    match std::json::get(body, "messages[0].content") {
+        case Ok(value): {
+            content = value;
+        }
+        case Error(_): {
+            content = "";
+        }
+    }
+    match std::json::get(body, "model") {
+        case Ok(value): {
+            model = value;
+        }
+        case Error(_): {
+            model = "";
+        }
+    }
+    match std::json::get_bool(body, "stream") {
+        case Ok(flag): {
+            stream = flag;
+        }
+        case Error(_): {
+            stream = true;
+        }
+    }
+    return valid
+        && model != ""
+        && !stream
+        && content == "hola \"synap\"\nline"
+        && std::text::contains(body, "univ-7")
+        && std::text::contains(body, "\"role\":\"user\"");
+}
+
+fn test_parse_response_body_extracts_content_and_errors() -> Boolean {
+    let ok_body = "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"mock reply\"}}]}";
+    let text_body = "{\"choices\":[{\"text\":\"plain completion\"}]}";
+    let error_body = "{\"error\":{\"message\":\"boom\"}}";
+    let ok_valid = false;
+    let ok_content = "";
+    match parse_response_body(ok_body) {
+        case Ok(value): {
+            ok_valid = true;
+            ok_content = value;
+        }
+        case Error(_): {
+            ok_valid = false;
+        }
+    }
+    let text_valid = false;
+    let text_content = "";
+    match parse_response_body(text_body) {
+        case Ok(value): {
+            text_valid = true;
+            text_content = value;
+        }
+        case Error(_): {
+            text_valid = false;
+        }
+    }
+    let err_reason = "";
+    let err_rejected = false;
+    match parse_response_body(error_body) {
+        case Ok(_): {
+            err_rejected = false;
+        }
+        case Error(reason): {
+            err_rejected = true;
+            err_reason = reason;
+        }
+    }
+    let broken_rejected = false;
+    match parse_response_body("not json") {
+        case Ok(_): {
+            broken_rejected = false;
+        }
+        case Error(_): {
+            broken_rejected = true;
+        }
+    }
+    return ok_valid && ok_content == "mock reply"
+        && text_valid && text_content == "plain completion"
+        && err_rejected && std::text::contains(err_reason, "boom")
+        && broken_rejected;
+}
+
+fn test_simulated_reply_is_deterministic_and_markdown() -> Boolean {
+    let a = simulated_reply("hola", "univ-1");
+    let b = simulated_reply("  hola  ", "univ-1");
+    return a == b
+        && std::text::contains(a, "Simulated reply")
+        && std::text::contains(a, "hola")
+        && std::text::contains(a, "univ-1")
+        && std::text::contains(a, "simulated")
+        && std::text::contains(a, "**You asked:**");
+}
+
+fn test_handle_slash_dispatch_and_exit() -> Boolean {
+    let help = handle_slash("/help", "univ-1", "simulated");
+    let stats = handle_slash("/stats", "univ-1", "live");
+    let exit_cmd = handle_slash("/exit", "univ-1", "simulated");
+    let quit_cmd = handle_slash("/quit", "univ-1", "simulated");
+    let fork_cmd = handle_slash("/fork univ-2 branch", "univ-1", "simulated");
+    let plain = handle_slash("hola", "univ-1", "simulated");
+    let bad = handle_slash("/dialectic", "univ-1", "simulated");
+    let goal = handle_slash("/goal ship it", "univ-1", "simulated");
+    return help.handled && !help.leave
+        && std::text::contains(help.output, "/help")
+        && std::text::contains(help.output, "/exit")
+        && stats.handled && std::text::contains(stats.output, "univ-1")
+        && std::text::contains(stats.output, "live")
+        && exit_cmd.handled && exit_cmd.leave
+        && quit_cmd.handled && quit_cmd.leave
+        && fork_cmd.handled && !fork_cmd.leave && fork_cmd.universe == "univ-2"
+        && std::text::contains(fork_cmd.output, "univ-2")
+        && !plain.handled && plain.output == ""
+        && bad.handled && !bad.leave && std::text::contains(bad.output, "slash error")
+        && goal.handled && std::text::contains(goal.output, "/goal");
+}

@@ -7,6 +7,7 @@
 import "./args.hl";
 import "./status.hl";
 import "./tui.hl";
+import "./chat.hl";
 
 fn env_or(name: Text, fallback: Text) -> Text with sys {
     let raw = std::text::trim(std::env::get_or(name, fallback));
@@ -321,31 +322,146 @@ fn terminal_width() -> Integer with io {
     return out;
 }
 
-fn run_status_tui(cluster: status::ClusterStatus, theme: Text) -> Boolean with io {
-    let rendered = false;
+fn event_field(event: Text, key: Text) -> Text {
+    let out = "";
+    match std::map::get_text(event, key) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+// term_read_event already answers an event map on Helios v4.23; raw byte
+// strings (from tests or older runtimes) still go through term_parse_event.
+fn normalize_event(raw: Text) -> Text {
+    let out = raw;
+    if !std::map::has(raw, "kind") {
+        out = std::term::term_parse_event(raw);
+    }
+    return out;
+}
+
+fn is_quit_event(event: Text) -> Boolean {
+    let key = event_field(event, "key");
+    let text = event_field(event, "text");
+    let ctrl = event_field(event, "ctrl");
+    let out = false;
+    if key == "esc" || key == "ctrl-c" {
+        out = true;
+    }
+    if key == "char" && (text == "q" || text == "Q") {
+        out = true;
+    }
+    if key == "char" && text == "c" && ctrl == "1" {
+        out = true;
+    }
+    return out;
+}
+
+fn fetch_graph_body(gateway_url: Text) -> Text with net {
+    let out = "";
+    match http_body(strip_slashes(gateway_url) + "/api/graph/stats") {
+        case Ok(body): {
+            out = body;
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+// run_tui_loop owns the raw-mode session: every exit path disables the mouse
+// and restores the terminal attributes before returning.
+fn run_tui_loop(
+    initial_cluster: status::ClusterStatus,
+    theme: Text,
+    universe: Text,
+    gateway_url: Text
+) -> Boolean with net, sys, fs, io {
+    let ran = false;
     match std::term::term_enter_raw() {
         case Ok(_): {
-            let frame = tui::render_status_dashboard(cluster, terminal_width(), theme) + "\n";
-            match std::term::term_write_raw(frame) {
-                case Ok(_): {
-                    rendered = true;
-                }
-                case Error(_): {
-                    rendered = false;
+            let mouse_on = std::term::term_enable_mouse();
+            let tab = 0;
+            let current_theme = tui::normalize_theme(theme);
+            let tick = 0;
+            let cluster = initial_cluster;
+            let graph_body = fetch_graph_body(gateway_url);
+            let chat_lines: List<Text> = [];
+            let running = true;
+            while running {
+                let frame = "\x1b[H\x1b[2J" + tui::render_tab_view_ctx(
+                    tab,
+                    cluster,
+                    graph_body,
+                    chat_lines,
+                    terminal_width(),
+                    current_theme,
+                    tick,
+                    universe,
+                    gateway_url
+                );
+                match std::term::term_write_raw(frame) {
+                    case Ok(_): {
+                        match std::term::term_read_event(250) {
+                            case Ok(raw): {
+                                let event = normalize_event(raw);
+                                let kind = event_field(event, "kind");
+                                let key = event_field(event, "key");
+                                let text = event_field(event, "text");
+                                if kind == "key" {
+                                    if is_quit_event(event) {
+                                        running = false;
+                                    } else if key == "char" && text == "1" {
+                                        tab = 0;
+                                    } else if key == "char" && text == "2" {
+                                        tab = 1;
+                                    } else if key == "char" && text == "3" {
+                                        tab = 2;
+                                    } else if key == "char" && text == "4" {
+                                        tab = 3;
+                                    } else if key == "tab" || key == "right" {
+                                        tab = (tab + 1) % 4;
+                                    } else if key == "left" {
+                                        tab = (tab + 3) % 4;
+                                    } else if key == "char" && (text == "t" || text == "T") {
+                                        current_theme = tui::next_theme(current_theme);
+                                    } else if key == "char" && (text == "r" || text == "R") {
+                                        cluster = collect_status();
+                                        graph_body = fetch_graph_body(gateway_url);
+                                    }
+                                }
+                                tick = tick + 1;
+                            }
+                            case Error(_): {
+                                running = false;
+                            }
+                        }
+                    }
+                    case Error(_): {
+                        running = false;
+                    }
                 }
             }
+            let mouse_off = std::term::term_disable_mouse();
             match std::term::term_exit_raw() {
                 case Ok(_): {
                 }
                 case Error(_): {
                 }
             }
+            ran = true;
         }
         case Error(_): {
-            rendered = false;
+            ran = false;
         }
     }
-    return rendered;
+    return ran;
 }
 
 fn main() with net, sys, fs, io {
@@ -359,7 +475,9 @@ fn main() with net, sys, fs, io {
                 if parsed.json {
                     print(status::format_json(cluster));
                 } else if parsed.tui {
-                    let shown = run_status_tui(cluster, parsed.theme);
+                    let universe = env_or("SYNAP_UNIVERSE", "univ-default");
+                    let gateway_url = env_or("SYNAP_GATEWAY_URL", status::default_gateway_url());
+                    let shown = run_tui_loop(cluster, parsed.theme, universe, gateway_url);
                     if !shown {
                         print(status::format_text(cluster));
                     }
@@ -368,7 +486,21 @@ fn main() with net, sys, fs, io {
                 }
             } else if parsed.command == "tui" {
                 let cluster = collect_status();
-                print(tui::render_status_dashboard(cluster, terminal_width(), parsed.theme));
+                if parsed.once {
+                    print(tui::render_status_dashboard(cluster, terminal_width(), parsed.theme));
+                } else {
+                    let universe = env_or("SYNAP_UNIVERSE", "univ-default");
+                    let gateway_url = env_or("SYNAP_GATEWAY_URL", status::default_gateway_url());
+                    let shown = run_tui_loop(cluster, parsed.theme, universe, gateway_url);
+                    if !shown {
+                        print(status::format_text(cluster));
+                    }
+                }
+            } else if parsed.command == "chat" {
+                let code = chat::run_chat(parsed.simulated, parsed.message, parsed.universe);
+                if code != 0 {
+                    std::process::exit(code);
+                }
             } else if parsed.command == "graph" {
                 if parsed.action == "stats" {
                     run_graph_stats(parsed.json);

@@ -30,6 +30,20 @@ fn normalize_theme(theme: Text) -> Text {
     return out;
 }
 
+// next_theme cycles the palette in display order: dark -> light -> mono -> dark.
+fn next_theme(theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let out = "dark";
+    if t == "dark" {
+        out = "light";
+    } else if t == "light" {
+        out = "mono";
+    } else {
+        out = "dark";
+    }
+    return out;
+}
+
 fn normalize_width(width: Integer) -> Integer {
     let out = width;
     if out < 20 {
@@ -47,6 +61,48 @@ fn ttft_history_ms() -> List<Real> {
 
 fn dashboard_tabs() -> List<Text> {
     return ["status", "chat", "graph", "sessions"];
+}
+
+fn clamp_tab(tab_idx: Integer) -> Integer {
+    let out = tab_idx;
+    if out < 0 {
+        out = 0;
+    }
+    if out > 3 {
+        out = 3;
+    }
+    return out;
+}
+
+fn json_int(body: Text, key: Text, fallback: Integer) -> Integer {
+    let out = fallback;
+    match std::json::get(body, key) {
+        case Ok(value): {
+            match std::text::parse_int(std::text::trim(value)) {
+                case Ok(number): {
+                    out = number;
+                }
+                case Error(_): {
+                    out = fallback;
+                }
+            }
+        }
+        case Error(_): {
+            out = fallback;
+        }
+    }
+    return out;
+}
+
+fn dash_rule(width: Integer, theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let out = "";
+    let i = 0;
+    while i < width {
+        out = out + "─";
+        i = i + 1;
+    }
+    return std::term::term_theme_style(t, "border", out);
 }
 
 fn component_rows(cluster: status::ClusterStatus) -> List<List<Text>> {
@@ -68,32 +124,280 @@ fn online_ratio(cluster: status::ClusterStatus) -> Real {
     return std::math::to_real(online) / 6.0;
 }
 
-// render_status_dashboard composes the cluster view: tabs, summary, a rounded
-// box wrapping the component table plus the online gauge and TTFT sparkline,
-// and the bottom status bar, sealed in a DEC 2026 synchronized update.
-fn render_status_dashboard(cluster: status::ClusterStatus, width: Integer, theme: Text) -> Text {
+// state_badge maps a component state to a colored indicator using the roles
+// accepted by term_theme_style (ok / warn / error / muted).
+fn state_badge(state: Text, theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let clean = std::text::to_upper(std::text::trim(state));
+    let out = std::term::term_theme_style(t, "muted", "○ " + clean);
+    if clean == "DEGRADED" {
+        out = std::term::term_theme_style(t, "warn", "◐ DEGRADED");
+    } else if clean == "ONLINE" || clean == "READY" {
+        out = std::term::term_theme_style(t, "ok", "● " + clean);
+    } else if clean == "OFFLINE" || clean == "ABSENT" {
+        out = std::term::term_theme_style(t, "error", "○ " + clean);
+    }
+    return out;
+}
+
+fn colored_component_rows(cluster: status::ClusterStatus, theme: Text) -> List<List<Text>> {
+    let t = normalize_theme(theme);
+    let rows: List<List<Text>> = [];
+    for component in status::components(cluster) {
+        let name = std::term::term_theme_style(t, "title", component.label);
+        let endpoint = std::term::term_theme_style(t, "muted", component.endpoint);
+        let badge = state_badge(component.state, t);
+        let detail = std::term::term_theme_style(t, "muted", component.detail);
+        let row: List<Text> = [name, endpoint, badge, detail];
+        std::list::push(rows, row);
+    }
+    return rows;
+}
+
+fn render_banner(cluster: status::ClusterStatus, width: Integer, theme: Text, tick: Integer, universe: Text) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let online = status::online_count(cluster);
+    let pill_role = "error";
+    if online >= 6 {
+        pill_role = "ok";
+    } else if online > 0 {
+        pill_role = "warn";
+    }
+    let spinner = std::term::term_spinner_frame("dots", tick);
+    let title = std::term::term_theme_style(t, "title", "◆ SYNAP · Universal Reasoning Graph");
+    let live = std::term::term_theme_style(t, "muted", "live");
+    let line1 = title + "  " + spinner + " " + live;
+    let uni = std::term::term_theme_style(t, "accent", "universe: " + universe);
+    let theme_badge = std::term::term_theme_style(t, "selected", "theme: " + t);
+    let pill = std::term::term_theme_style(t, pill_role, "● " + std::text::from_int(online) + "/6 ONLINE");
+    let line2 = uni + "  " + theme_badge + "  " + pill;
+    return line1 + "\n" + line2 + "\n" + dash_rule(w, t);
+}
+
+fn render_tab_bar(active: Integer, width: Integer, theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let labels = dashboard_tabs();
+    let parts: List<Text> = [];
+    let i = 0;
+    while i < std::list::len(labels) {
+        let label = std::list::get(labels, i);
+        let tag = std::text::from_int(i + 1) + ":" + label;
+        if i == active {
+            std::list::push(parts, std::term::term_theme_style(t, "selected", "[ " + tag + " ]"));
+        } else {
+            std::list::push(parts, std::term::term_theme_style(t, "muted", "  " + tag + "  "));
+        }
+        i = i + 1;
+    }
+    return std::text::join(parts, " ");
+}
+
+fn render_status_tab(cluster: status::ClusterStatus, width: Integer, theme: Text, tick: Integer) -> Text {
     let t = normalize_theme(theme);
     let w = normalize_width(width);
     let inner = w - 4;
-    let online = status::online_count(cluster);
-    let header = std::term::term_tabs(dashboard_tabs(), 0, w);
-    let summary = std::term::term_theme_style(t, "accent", "cluster: " + std::text::from_int(online) + "/6 online");
-    let rows = component_rows(cluster);
+    let rows = colored_component_rows(cluster, t);
     let table = std::term::term_table(["Component", "Endpoint", "State", "Detail"], rows, inner, -1);
     let gauge = std::term::term_gauge("Online", online_ratio(cluster), inner);
     let spark_label = std::term::term_theme_style(t, "muted", "TTFT history (ms)");
     let spark = std::term::term_sparkline(ttft_history_ms(), inner);
-    let card_body = table + "\n" + gauge + "\n" + spark_label + "\n" + spark;
-    let footer = "theme " + t + " | width " + std::text::from_int(w);
+    let hints_title = std::term::term_theme_style(t, "accent", "Host hints");
+    let hint_gpu = std::term::term_theme_style(t, "muted", "GPU Master  ")
+        + std::term::term_theme_style(t, "title", cluster.gpu.endpoint);
+    let hint_gw = std::term::term_theme_style(t, "muted", "Gateway     ")
+        + std::term::term_theme_style(t, "title", cluster.gateway.endpoint);
+    let hint_storage = std::term::term_theme_style(t, "muted", "Storage     ")
+        + std::term::term_theme_style(t, "title", cluster.storage.endpoint);
+    let summary = std::term::term_theme_style(t, "accent", "cluster: " + std::text::from_int(status::online_count(cluster)) + "/6 online");
+    let card_body = table + "\n" + gauge + "\n" + spark_label + "\n" + spark
+        + "\n" + hints_title + "\n" + hint_gpu + "\n" + hint_gw + "\n" + hint_storage;
+    let footer = "theme " + t;
     let card = std::term::term_box_rounded("Synap Cluster Status", footer, card_body, t, w);
+    return summary + "\n" + card;
+}
+
+fn transcript_markdown(chat_lines: List<Text>) -> Text {
+    let out = "";
+    if std::list::len(chat_lines) == 0 {
+        out = "# Synap Chat\n\nAsk the agent anything. Type `/help` for slash commands.";
+    } else {
+        let parts: List<Text> = [];
+        for line in chat_lines {
+            std::list::push(parts, line);
+        }
+        out = std::text::join(parts, "\n\n");
+    }
+    return out;
+}
+
+fn render_chat_tab(chat_lines: List<Text>, width: Integer, theme: Text, tick: Integer) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let inner = w - 4;
+    let markdown = std::term::term_markdown(transcript_markdown(chat_lines), t, inner);
+    let preview_label = std::term::term_theme_style(t, "accent", "Transcript preview");
+    let spinner = std::term::term_spinner_frame("dots", tick);
+    let status_line = std::term::term_theme_style(t, "muted", "assistant") + " " + spinner;
+    let tool = std::term::term_tool_card("slash", "ok", "commands ready", "/help /stats /fork /exit", false, t, inner);
+    let card_body = preview_label + "\n" + markdown + "\n" + status_line + "\n" + tool;
+    return std::term::term_box_rounded("Chat Preview", "theme " + t, card_body, t, w);
+}
+
+fn graph_online(graph_body: Text) -> Boolean {
+    let out = false;
+    if graph_body != "" && !std::text::contains(graph_body, "OFFLINE") && std::json::is_valid(graph_body) {
+        out = true;
+    }
+    return out;
+}
+
+fn metric_row(label: Text, value: Text, theme: Text) -> List<Text> {
+    let t = normalize_theme(theme);
+    let row: List<Text> = [
+        std::term::term_theme_style(t, "muted", label),
+        std::term::term_theme_style(t, "accent", value),
+    ];
+    return row;
+}
+
+fn render_graph_tab(graph_body: Text, width: Integer, theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let inner = w - 4;
+    let card_body = "";
+    if graph_online(graph_body) {
+        let rows: List<List<Text>> = [];
+        std::list::push(rows, metric_row("Concepts", std::text::from_int(json_int(graph_body, "concepts", 0)), t));
+        std::list::push(rows, metric_row("Correlation edges", std::text::from_int(json_int(graph_body, "correlation_edges", 0)), t));
+        std::list::push(rows, metric_row("Active universes", std::text::from_int(json_int(graph_body, "universes", 0)), t));
+        std::list::push(rows, metric_row("Episodic events", std::text::from_int(json_int(graph_body, "episodic_events", 0)), t));
+        std::list::push(rows, metric_row("Decisions", std::text::from_int(json_int(graph_body, "decisions", 0)), t));
+        let table = std::term::term_table(["Metric", "Value"], rows, inner, -1);
+        let status_line = std::term::term_theme_style(t, "ok", "● ONLINE")
+            + " " + std::term::term_theme_style(t, "muted", "gateway /api/graph/stats");
+        card_body = status_line + "\n" + table;
+    } else {
+        let head = std::term::term_theme_style(t, "error", "○ OFFLINE");
+        let detail = std::term::term_theme_style(t, "muted", "gateway /api/graph/stats did not return a JSON snapshot");
+        let hint = std::term::term_theme_style(t, "warn", "Press [r] to refresh or check SYNAP_GATEWAY_URL");
+        card_body = head + "\n" + detail + "\n" + hint;
+    }
+    return std::term::term_box_rounded("Graph Statistics", "source: gateway", card_body, t, w);
+}
+
+fn render_sessions_tab(
+    cluster: status::ClusterStatus,
+    width: Integer,
+    theme: Text,
+    tick: Integer,
+    universe: Text,
+    gateway_url: Text
+) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let inner = w - 4;
+    let title = std::term::term_theme_style(t, "title", "Active universe");
+    let uni = std::term::term_theme_style(t, "accent", universe);
+    let gw_label = std::term::term_theme_style(t, "muted", "Gateway");
+    let gw = std::term::term_theme_style(t, "accent", gateway_url) + " " + state_badge(cluster.gateway.state, t);
+    let backend_label = std::term::term_theme_style(t, "muted", "Backend");
+    let backend = state_badge(cluster.storage.state, t) + " "
+        + std::term::term_theme_style(t, "muted", "storage") + " " + state_badge(cluster.gpu.state, t)
+        + std::term::term_theme_style(t, "muted", " gpu");
+    let quick_title = std::term::term_theme_style(t, "accent", "Quick commands");
+    let cmd_help = std::term::term_theme_style(t, "selected", "/help")
+        + std::term::term_theme_style(t, "muted", "   list slash commands");
+    let cmd_stats = std::term::term_theme_style(t, "selected", "/stats")
+        + std::term::term_theme_style(t, "muted", "  session telemetry");
+    let cmd_fork = std::term::term_theme_style(t, "selected", "/fork <new-universe-id>")
+        + std::term::term_theme_style(t, "muted", "  branch a universe");
+    let cmd_exit = std::term::term_theme_style(t, "selected", "/exit | /quit")
+        + std::term::term_theme_style(t, "muted", "  leave the REPL");
+    let spinner = std::term::term_spinner_frame("dots", tick);
+    let hints = std::term::term_theme_style(t, "muted", "[1-4] tabs  [r] refresh  [t] theme  [q] quit ")
+        + spinner;
+    let card_body = title + "  " + uni + "\n" + gw_label + "  " + gw + "\n" + backend_label + "  " + backend
+        + "\n" + quick_title + "\n" + cmd_help + "\n" + cmd_stats + "\n" + cmd_fork + "\n" + cmd_exit + "\n" + hints;
+    let footer = "width " + std::text::from_int(w) + " | theme " + t;
+    return std::term::term_box_rounded("Sessions & Environment", footer, card_body, t, w);
+}
+
+fn render_footer(cluster: status::ClusterStatus, width: Integer, theme: Text, tick: Integer) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let online = status::online_count(cluster);
     let bar = std::term::term_status_bar(
         "synap-cli",
-        "online " + std::text::from_int(online) + "/6",
+        std::text::from_int(online) + "/6 online",
         "theme " + t,
         w
     );
-    let frame = header + "\n" + summary + "\n" + card + "\n" + bar;
+    let spinner = std::term::term_spinner_frame("dots", tick);
+    let keys = std::term::term_theme_style(t, "selected", "[1-4 / Tab] Switch  [r] Refresh  [t] Theme  [q] Quit");
+    return bar + "\n" + spinner + " " + keys;
+}
+
+fn render_tab_view_ctx(
+    tab_idx: Integer,
+    cluster: status::ClusterStatus,
+    graph_body: Text,
+    chat_lines: List<Text>,
+    width: Integer,
+    theme: Text,
+    tick: Integer,
+    universe: Text,
+    gateway_url: Text
+) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let tab = clamp_tab(tab_idx);
+    let header = render_banner(cluster, w, t, tick, universe);
+    let tabs = render_tab_bar(tab, w, t);
+    let body = "";
+    if tab == 1 {
+        body = render_chat_tab(chat_lines, w, t, tick);
+    } else if tab == 2 {
+        body = render_graph_tab(graph_body, w, t);
+    } else if tab == 3 {
+        body = render_sessions_tab(cluster, w, t, tick, universe, gateway_url);
+    } else {
+        body = render_status_tab(cluster, w, t, tick);
+    }
+    let footer = render_footer(cluster, w, t, tick);
+    let frame = header + "\n" + tabs + "\n" + body + "\n" + footer;
     return std::term::term_frame_sync(frame);
+}
+
+// render_tab_view is the pure 4-tab frame builder used by tests and the CLI.
+fn render_tab_view(
+    tab_idx: Integer,
+    cluster: status::ClusterStatus,
+    graph_body: Text,
+    chat_lines: List<Text>,
+    width: Integer,
+    theme: Text,
+    tick: Integer
+) -> Text {
+    return render_tab_view_ctx(
+        tab_idx,
+        cluster,
+        graph_body,
+        chat_lines,
+        width,
+        theme,
+        tick,
+        "univ-default",
+        status::default_gateway_url()
+    );
+}
+
+// render_status_dashboard composes the cluster view: banner, tabs, the cluster
+// table plus online gauge and TTFT sparkline, and the keybind footer, sealed
+// in a DEC 2026 synchronized update.
+fn render_status_dashboard(cluster: status::ClusterStatus, width: Integer, theme: Text) -> Text {
+    let empty_lines: List<Text> = [];
+    return render_tab_view(0, cluster, "", empty_lines, width, theme, 0);
 }
 
 fn chat_tick(user_msg: Text, tool_name: Text) -> Integer {
@@ -182,12 +486,47 @@ fn test_theme_normalization_is_strict_and_defaults_dark() -> Boolean {
         && normalize_theme("") == "dark";
 }
 
+fn test_theme_cycling_dark_light_mono() -> Boolean {
+    return next_theme("dark") == "light"
+        && next_theme("light") == "mono"
+        && next_theme("mono") == "dark"
+        && next_theme("neon") == "light"
+        && next_theme("  LIGHT ") == "mono";
+}
+
 fn test_width_normalization_clamps_narrow_and_wide() -> Boolean {
     return normalize_width(0) == 20
         && normalize_width(5) == 20
         && normalize_width(80) == 80
         && normalize_width(160) == 160
         && normalize_width(500) == 160;
+}
+
+fn test_tab_clamping() -> Boolean {
+    return clamp_tab(-5) == 0
+        && clamp_tab(0) == 0
+        && clamp_tab(2) == 2
+        && clamp_tab(3) == 3
+        && clamp_tab(99) == 3;
+}
+
+fn test_state_badges_are_colorized_by_role() -> Boolean {
+    let online = state_badge("ONLINE", "dark");
+    let offline = state_badge("OFFLINE", "dark");
+    let degraded = state_badge("DEGRADED", "dark");
+    let absent = state_badge("ABSENT", "dark");
+    let mono = state_badge("DEGRADED", "mono");
+    return std::text::contains(online, "● ONLINE")
+        && std::text::contains(offline, "○ OFFLINE")
+        && std::text::contains(degraded, "◐ DEGRADED")
+        && std::text::contains(absent, "○ ABSENT")
+        && truecolor_marker(online)
+        && truecolor_marker(offline)
+        && truecolor_marker(degraded)
+        && online != offline
+        && offline != degraded
+        && !truecolor_marker(mono)
+        && std::text::contains(mono, "◐ DEGRADED");
 }
 
 fn test_status_dashboard_renders_all_sections() -> Boolean {
@@ -250,6 +589,104 @@ fn test_status_dashboard_themes_style_and_differ() -> Boolean {
         && dark != light
         && dark == fallback
         && std::text::contains(mono, "Synap Cluster Status");
+}
+
+fn test_banner_has_brand_universe_theme_pill_and_spinner() -> Boolean {
+    let cluster = status::sample_online_status();
+    let banner = render_banner(cluster, 80, "dark", 5, "univ-42");
+    let spinner = std::term::term_spinner_frame("dots", 5);
+    return std::text::contains(banner, "SYNAP · Universal Reasoning Graph")
+        && std::text::contains(banner, "universe: univ-42")
+        && std::text::contains(banner, "theme: dark")
+        && std::text::contains(banner, "● 6/6 ONLINE")
+        && std::text::contains(banner, spinner)
+        && truecolor_marker(banner);
+}
+
+fn test_footer_has_keybinds_and_online_status() -> Boolean {
+    let cluster = status::sample_online_status();
+    let footer = render_footer(cluster, 80, "dark", 2);
+    return std::text::contains(footer, "[1-4 / Tab] Switch")
+        && std::text::contains(footer, "[r] Refresh")
+        && std::text::contains(footer, "[t] Theme")
+        && std::text::contains(footer, "[q] Quit")
+        && std::text::contains(footer, "6/6 online")
+        && std::text::contains(footer, "theme dark")
+        && truecolor_marker(footer);
+}
+
+fn test_render_tab_view_switches_all_four_tabs() -> Boolean {
+    let cluster = status::sample_online_status();
+    let graph = "{\"concepts\":11,\"correlation_edges\":7,\"universes\":2,\"episodic_events\":9,\"decisions\":4}";
+    let lines: List<Text> = ["# Hello", "**Synap** transcript line"];
+    let status_tab = render_tab_view(0, cluster, graph, lines, 90, "dark", 1);
+    let chat_tab = render_tab_view(1, cluster, graph, lines, 90, "dark", 1);
+    let graph_tab = render_tab_view(2, cluster, graph, lines, 90, "dark", 1);
+    let sessions_tab = render_tab_view(3, cluster, graph, lines, 90, "dark", 1);
+    let clamped_low = render_tab_view(-4, cluster, graph, lines, 90, "dark", 1);
+    let clamped_high = render_tab_view(99, cluster, graph, lines, 90, "dark", 1);
+    return status_tab == clamped_low
+        && sessions_tab == clamped_high
+        && std::text::contains(status_tab, "Synap Cluster Status")
+        && std::text::contains(status_tab, "TTFT history (ms)")
+        && std::text::contains(chat_tab, "Chat Preview")
+        && std::text::contains(chat_tab, "Hello")
+        && std::text::contains(chat_tab, "Synap")
+        && std::text::contains(chat_tab, "slash")
+        && std::text::contains(graph_tab, "Graph Statistics")
+        && std::text::contains(graph_tab, "Concepts")
+        && std::text::contains(graph_tab, "11")
+        && std::text::contains(graph_tab, "Correlation edges")
+        && std::text::contains(sessions_tab, "Sessions & Environment")
+        && std::text::contains(sessions_tab, "univ-default")
+        && std::text::contains(sessions_tab, "/help")
+        && std::text::contains(sessions_tab, "/fork")
+        && status_tab != chat_tab
+        && chat_tab != graph_tab
+        && graph_tab != sessions_tab;
+}
+
+fn test_graph_tab_online_metrics_and_offline_state() -> Boolean {
+    let cluster = status::offline_status();
+    let body = "{\"concepts\":3,\"correlation_edges\":2,\"universes\":1,\"episodic_events\":4,\"decisions\":5}";
+    let none: List<Text> = [];
+    let online = render_tab_view(2, cluster, body, none, 80, "dark", 0);
+    let offline = render_tab_view(2, cluster, "", none, 80, "dark", 0);
+    let offline_text = render_tab_view(2, cluster, "OFFLINE", none, 80, "dark", 0);
+    return std::text::contains(online, "● ONLINE")
+        && std::text::contains(online, "3")
+        && std::text::contains(online, "Correlation edges")
+        && std::text::contains(online, "Decisions")
+        && std::text::contains(offline, "○ OFFLINE")
+        && std::text::contains(offline, "SYNAP_GATEWAY_URL")
+        && std::text::contains(offline_text, "○ OFFLINE")
+        && !std::text::contains(offline, "Correlation edges");
+}
+
+fn test_render_tab_view_clamps_narrow_and_wide_widths() -> Boolean {
+    let cluster = status::sample_online_status();
+    let lines: List<Text> = ["hello"];
+    let narrow = render_tab_view(0, cluster, "", lines, 1, "dark", 0);
+    let min_clamped = render_tab_view(0, cluster, "", lines, 20, "dark", 0);
+    let wide = render_tab_view(0, cluster, "", lines, 500, "dark", 0);
+    let max_clamped = render_tab_view(0, cluster, "", lines, 160, "dark", 0);
+    let chat_narrow = render_tab_view(1, cluster, "", lines, 1, "dark", 0);
+    let chat_wide = render_tab_view(1, cluster, "", lines, 500, "dark", 0);
+    return narrow == min_clamped
+        && wide == max_clamped
+        && narrow != wide
+        && chat_narrow != ""
+        && chat_wide != ""
+        && chat_narrow != chat_wide;
+}
+
+fn test_render_tab_view_ticks_advance_spinner() -> Boolean {
+    let cluster = status::sample_online_status();
+    let none: List<Text> = [];
+    let a = render_tab_view(0, cluster, "", none, 80, "dark", 0);
+    let b = render_tab_view(0, cluster, "", none, 80, "dark", 1);
+    let c = render_tab_view(0, cluster, "", none, 80, "dark", 2);
+    return a != b && b != c;
 }
 
 fn test_chat_turn_renders_markdown_tool_and_progress() -> Boolean {
