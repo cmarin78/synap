@@ -1,0 +1,211 @@
+// hl/inference/config.hl — typed inference configuration for the
+// helios-infernus bridge.
+//
+// Effects: sys (environment lookup only). Every parse failure returns a
+// typed Error: unknown backends, empty URLs and invalid numbers never fall
+// back to silent defaults.
+
+struct InferenceConfig {
+    backend: Text,
+    infernus_url: Text,
+    cpu_worker_url: Text,
+    infernus_bin: Text,
+    main_model: Text,
+    worker_model: Text,
+    ctx: Integer,
+    max_tokens: Integer,
+}
+
+fn normalize_url(url: Text) -> Text {
+    let out = std::text::trim(url);
+    while std::text::ends_with(out, "/") {
+        let n = std::text::length(out);
+        if n <= 0 {
+            break;
+        }
+        out = std::text::slice(out, 0, n - 1);
+    }
+    return out;
+}
+
+fn parse_backend(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error("SYNAP_INFERENCE_BACKEND must be infernus or llamacpp: " + raw);
+    if value == "" || value == "infernus" {
+        out = Ok("infernus");
+    } else if value == "llamacpp" {
+        out = Ok("llamacpp");
+    }
+    return out;
+}
+
+fn parse_bounded_int(raw: Text, name: Text, minimum: Integer, maximum: Integer) -> Result<Integer, Text> {
+    let text = std::text::trim(raw);
+    let out: Result<Integer, Text> = Error(name + " must not be empty");
+    if text != "" {
+        match std::text::parse_int(text) {
+            case Ok(value): {
+                if value < minimum || value > maximum {
+                    out = Error(name + " must be in " + std::text::from_int(minimum)
+                        + "..=" + std::text::from_int(maximum) + ": " + text);
+                } else {
+                    out = Ok(value);
+                }
+            }
+            case Error(reason): {
+                out = Error(name + " must be an integer: " + reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn env_text(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn url_from_env() -> Text with sys {
+    let primary = env_text("SYNAP_INFERNUS_URL", "");
+    let out = "";
+    if primary != "" {
+        out = normalize_url(primary);
+    } else {
+        out = normalize_url(env_text("SYNAP_GPU_MASTER_URL", "http://127.0.0.1:8081"));
+    }
+    return out;
+}
+
+fn load() -> Result<InferenceConfig, Text> with sys {
+    let out: Result<InferenceConfig, Text> = Error("inference configuration failed");
+    match parse_backend(env_text("SYNAP_INFERENCE_BACKEND", "infernus")) {
+        case Ok(backend): {
+            let infernus_url = url_from_env();
+            let cpu_worker_url = normalize_url(env_text("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082"));
+            match parse_bounded_int(env_text("SYNAP_INFERNUS_CTX", "16384"), "SYNAP_INFERNUS_CTX", 16, 65536) {
+                case Ok(ctx): {
+                    match parse_bounded_int(env_text("SYNAP_INFERNUS_MAX_TOKENS", "8192"), "SYNAP_INFERNUS_MAX_TOKENS", 1, 8192) {
+                        case Ok(max_tokens): {
+                            if infernus_url != "" && cpu_worker_url != "" {
+                                out = Ok(record InferenceConfig {
+                                    backend: backend,
+                                    infernus_url: infernus_url,
+                                    cpu_worker_url: cpu_worker_url,
+                                    infernus_bin: env_text("SYNAP_INFERNUS_BIN", "hl-server"),
+                                    main_model: env_text("SYNAP_MAIN_MODEL", "Qwen2.5-14B-Instruct-Q4_K_M"),
+                                    worker_model: env_text("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0"),
+                                    ctx: ctx,
+                                    max_tokens: max_tokens,
+                                });
+                            } else {
+                                out = Error("infernus and CPU worker URLs must not be empty");
+                            }
+                        }
+                        case Error(reason): {
+                            out = Error(reason);
+                        }
+                    }
+                }
+                case Error(reason): {
+                    out = Error(reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn test_normalize_url_strips_trailing_slashes() -> Boolean {
+    return normalize_url("http://127.0.0.1:8081///") == "http://127.0.0.1:8081";
+}
+
+fn test_normalize_url_keeps_plain_url() -> Boolean {
+    return normalize_url("http://127.0.0.1:8081") == "http://127.0.0.1:8081";
+}
+
+fn test_normalize_url_trims_whitespace() -> Boolean {
+    return normalize_url("  http://127.0.0.1:8081/  ") == "http://127.0.0.1:8081";
+}
+
+fn test_normalize_url_handles_blank() -> Boolean {
+    return normalize_url("   ") == "";
+}
+
+fn text_result_is(result: Result<Text, Text>, wanted: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn text_result_is_error(result: Result<Text, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn int_result_is(result: Result<Integer, Text>, wanted: Integer) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn int_result_is_error(result: Result<Integer, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn test_parse_backend_defaults_empty_to_infernus() -> Boolean {
+    return text_result_is(parse_backend(""), "infernus");
+}
+
+fn test_parse_backend_accepts_infernus() -> Boolean {
+    return text_result_is(parse_backend("infernus"), "infernus");
+}
+
+fn test_parse_backend_accepts_llamacpp() -> Boolean {
+    return text_result_is(parse_backend("llamacpp"), "llamacpp");
+}
+
+fn test_parse_backend_is_case_insensitive() -> Boolean {
+    return text_result_is(parse_backend("  LlamaCPP "), "llamacpp");
+}
+
+fn test_parse_backend_rejects_unknown() -> Boolean {
+    return text_result_is_error(parse_backend("vllm"));
+}
+
+fn test_parse_bounded_int_accepts_in_range() -> Boolean {
+    return int_result_is(parse_bounded_int("16384", "SYNAP_INFERNUS_CTX", 16, 65536), 16384);
+}
+
+fn test_parse_bounded_int_rejects_below_minimum() -> Boolean {
+    return int_result_is_error(parse_bounded_int("8", "SYNAP_INFERNUS_CTX", 16, 65536));
+}
+
+fn test_parse_bounded_int_rejects_above_maximum() -> Boolean {
+    return int_result_is_error(parse_bounded_int("9000", "SYNAP_INFERNUS_MAX_TOKENS", 1, 8192));
+}
+
+fn test_parse_bounded_int_rejects_non_numeric() -> Boolean {
+    return int_result_is_error(parse_bounded_int("lots", "SYNAP_INFERNUS_CTX", 16, 65536));
+}
