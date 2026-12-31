@@ -15,6 +15,8 @@ struct CliArgs {
     limit: Integer,
     simulated: Boolean,
     json: Boolean,
+    tui: Boolean,
+    theme: Text,
 }
 
 fn command_names() -> List<Text> {
@@ -23,6 +25,7 @@ fn command_names() -> List<Text> {
         "stop",
         "restart",
         "status",
+        "tui",
         "chat",
         "graph",
         "session",
@@ -33,6 +36,10 @@ fn command_names() -> List<Text> {
 
 fn target_names() -> List<Text> {
     return ["gateway", "server", "worker", "all"];
+}
+
+fn theme_names() -> List<Text> {
+    return ["dark", "light", "mono"];
 }
 
 fn graph_actions() -> List<Text> {
@@ -67,6 +74,8 @@ fn default_args() -> CliArgs {
         limit: 10,
         simulated: false,
         json: false,
+        tui: false,
+        theme: "dark",
     };
 }
 
@@ -81,14 +90,15 @@ fn help_text() -> Text {
     std::list::push(lines, "");
     std::list::push(lines, "Commands:");
     std::list::push(lines, "  start|stop|restart [all|gateway|server|worker]");
-    std::list::push(lines, "  status [--json]");
+    std::list::push(lines, "  status [--tui] [--theme <dark|light|mono>] [--json]");
+    std::list::push(lines, "  tui [--theme <dark|light|mono>]");
     std::list::push(lines, "  chat [--simulated] [-m <message>] [--universe <id>]");
     std::list::push(lines, "  graph [stats|dead-ends|audit|history|revalidate] [--limit <n>] [--json]");
     std::list::push(lines, "  session [list|fork] [--universe <id>] [--json]");
     std::list::push(lines, "  server [start|stop|status] [--json]");
     std::list::push(lines, "  help");
     std::list::push(lines, "");
-    std::list::push(lines, "Flags: --simulated, -m/--message, --universe, --limit, --json, --help");
+    std::list::push(lines, "Flags: --simulated, -m/--message, --universe, --limit, --json, --tui, --theme, --help");
     std::list::push(lines, "This Wave 5A binary dispatches help, status and graph stats.");
     return std::text::join(lines, "\n");
 }
@@ -133,6 +143,8 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                 limit: help.limit,
                 simulated: help.simulated,
                 json: help.json,
+                tui: help.tui,
+                theme: help.theme,
             });
         } else if !list_contains(command_names(), command) {
             out = Error("unknown command: " + raw_command + " (valid: " + join_names(command_names()) + ")");
@@ -144,6 +156,8 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
             let limit = 10;
             let simulated = false;
             let json = false;
+            let tui = false;
+            let theme = "dark";
             let help_requested = false;
             let error = "";
             let positionals: List<Text> = [];
@@ -234,12 +248,50 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                     }
                 } else if token == "--json" {
                     json = true;
+                } else if token == "--tui" {
+                    if command != "status" {
+                        error = "--tui is only valid for status";
+                    } else {
+                        tui = true;
+                    }
+                } else if token == "--theme" {
+                    if command != "status" && command != "tui" {
+                        error = "--theme is only valid for status and tui";
+                    } else if i + 1 >= count {
+                        error = "--theme requires a theme name (valid: " + join_names(theme_names()) + ")";
+                    } else {
+                        let candidate = std::text::to_lower(std::text::trim(std::list::get(argv, i + 1)));
+                        if list_contains(theme_names(), candidate) {
+                            theme = candidate;
+                        } else {
+                            error = "unknown theme: " + std::list::get(argv, i + 1) + " (valid: " + join_names(theme_names()) + ")";
+                        }
+                        i = i + 1;
+                    }
+                } else if std::text::starts_with(token, "--theme=") {
+                    if command != "status" && command != "tui" {
+                        error = "--theme is only valid for status and tui";
+                    } else {
+                        let start = std::text::length("--theme=");
+                        let candidate = std::text::to_lower(std::text::trim(std::text::slice(token, start, std::text::length(token))));
+                        if list_contains(theme_names(), candidate) {
+                            theme = candidate;
+                        } else {
+                            error = "unknown theme: " + candidate + " (valid: " + join_names(theme_names()) + ")";
+                        }
+                    }
                 } else if is_flag(token) {
                     error = "unknown flag: " + token;
                 } else {
                     std::list::push(positionals, token);
                 }
                 i = i + 1;
+            }
+            if error == "" && command == "tui" && json {
+                error = "--json is not valid for tui";
+            }
+            if error == "" && tui && json {
+                error = "--tui cannot be combined with --json";
             }
             if error != "" {
                 out = Error(error);
@@ -254,6 +306,8 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                     limit: help.limit,
                     simulated: help.simulated,
                     json: help.json,
+                    tui: help.tui,
+                    theme: help.theme,
                 });
             } else if std::list::len(positionals) > 1 {
                 out = Error("unexpected argument: " + std::list::get(positionals, 1));
@@ -315,6 +369,8 @@ fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
                         limit: limit,
                         simulated: simulated,
                         json: json,
+                        tui: tui,
+                        theme: theme,
                     });
                 }
             }
@@ -512,5 +568,51 @@ fn test_help_text_lists_commands_and_flags() -> Boolean {
         && std::text::contains(text, "graph")
         && std::text::contains(text, "--simulated")
         && std::text::contains(text, "--limit")
-        && std::text::contains(text, "--json");
+        && std::text::contains(text, "--json")
+        && std::text::contains(text, "--tui")
+        && std::text::contains(text, "--theme")
+        && std::text::contains(text, "tui");
+}
+
+fn test_parse_tui_and_theme_flags() -> Boolean {
+    let status_tui: List<Text> = ["status", "--tui", "--theme", "light"];
+    let tui_cmd: List<Text> = ["tui", "--theme=mono"];
+    let plain_status: List<Text> = ["status"];
+    let a = parsed_level(parse_argv(status_tui));
+    let b = parsed_level(parse_argv(tui_cmd));
+    let defaults = parsed_level(parse_argv(plain_status));
+    return a.command == "status" && a.tui && a.theme == "light" && !a.json
+        && b.command == "tui" && !b.tui && b.theme == "mono"
+        && defaults.theme == "dark" && !defaults.tui;
+}
+
+fn test_parse_tui_and_theme_reject_misuse() -> Boolean {
+    let chat_tui: List<Text> = ["chat", "--tui"];
+    let tui_flag_on_tui: List<Text> = ["tui", "--tui"];
+    let bad_theme: List<Text> = ["status", "--theme", "neon"];
+    let bad_theme_equals: List<Text> = ["status", "--theme=neon"];
+    let missing_theme: List<Text> = ["status", "--theme"];
+    let theme_on_graph: List<Text> = ["graph", "--theme", "dark"];
+    let tui_and_json: List<Text> = ["status", "--tui", "--json"];
+    let tui_cmd_json: List<Text> = ["tui", "--json"];
+    let tui_extra: List<Text> = ["tui", "now"];
+    return parsed_is_error(parse_argv(chat_tui))
+        && parsed_is_error(parse_argv(tui_flag_on_tui))
+        && parsed_is_error(parse_argv(bad_theme))
+        && parsed_is_error(parse_argv(bad_theme_equals))
+        && parsed_is_error(parse_argv(missing_theme))
+        && parsed_is_error(parse_argv(theme_on_graph))
+        && parsed_is_error(parse_argv(tui_and_json))
+        && parsed_is_error(parse_argv(tui_cmd_json))
+        && parsed_is_error(parse_argv(tui_extra));
+}
+
+fn test_parse_theme_is_case_insensitive_and_error_names_offender() -> Boolean {
+    let upper: List<Text> = ["tui", "--theme", "LIGHT"];
+    let bad: List<Text> = ["tui", "--theme", "cyberpunk"];
+    let parsed = parsed_level(parse_argv(upper));
+    let reason = error_text(parse_argv(bad));
+    return parsed.theme == "light"
+        && std::text::contains(reason, "cyberpunk")
+        && std::text::contains(reason, "dark");
 }

@@ -1,0 +1,401 @@
+// tui.hl — pure frame builders for the Synap agent TUI (Helios v4.23 std::term).
+//
+// Every renderer in this module is a pure Text builder: it never enters raw
+// mode, never reads events and never writes to the terminal. main.hl owns the
+// only side effects (term_enter_raw/term_write_raw/term_exit_raw) so the
+// frames stay deterministic and testable without a TTY.
+
+import "./status.hl";
+
+fn theme_names() -> List<Text> {
+    return ["dark", "light", "mono"];
+}
+
+fn list_has(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn normalize_theme(theme: Text) -> Text {
+    let out = "dark";
+    let clean = std::text::to_lower(std::text::trim(theme));
+    if list_has(theme_names(), clean) {
+        out = clean;
+    }
+    return out;
+}
+
+fn normalize_width(width: Integer) -> Integer {
+    let out = width;
+    if out < 20 {
+        out = 20;
+    }
+    if out > 160 {
+        out = 160;
+    }
+    return out;
+}
+
+fn ttft_history_ms() -> List<Real> {
+    return [412.0, 388.0, 451.0, 430.0, 402.0, 377.0, 365.0, 392.0, 418.0, 441.0, 395.0, 372.0];
+}
+
+fn dashboard_tabs() -> List<Text> {
+    return ["status", "chat", "graph", "sessions"];
+}
+
+fn component_rows(cluster: status::ClusterStatus) -> List<List<Text>> {
+    let rows: List<List<Text>> = [];
+    for component in status::components(cluster) {
+        let row: List<Text> = [
+            component.label,
+            component.endpoint,
+            component.state,
+            component.detail,
+        ];
+        std::list::push(rows, row);
+    }
+    return rows;
+}
+
+fn online_ratio(cluster: status::ClusterStatus) -> Real {
+    let online = status::online_count(cluster);
+    return std::math::to_real(online) / 6.0;
+}
+
+// render_status_dashboard composes the cluster view: tabs, summary, a rounded
+// box wrapping the component table plus the online gauge and TTFT sparkline,
+// and the bottom status bar, sealed in a DEC 2026 synchronized update.
+fn render_status_dashboard(cluster: status::ClusterStatus, width: Integer, theme: Text) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let inner = w - 4;
+    let online = status::online_count(cluster);
+    let header = std::term::term_tabs(dashboard_tabs(), 0, w);
+    let summary = std::term::term_theme_style(t, "accent", "cluster: " + std::text::from_int(online) + "/6 online");
+    let rows = component_rows(cluster);
+    let table = std::term::term_table(["Component", "Endpoint", "State", "Detail"], rows, inner, -1);
+    let gauge = std::term::term_gauge("Online", online_ratio(cluster), inner);
+    let spark_label = std::term::term_theme_style(t, "muted", "TTFT history (ms)");
+    let spark = std::term::term_sparkline(ttft_history_ms(), inner);
+    let card_body = table + "\n" + gauge + "\n" + spark_label + "\n" + spark;
+    let footer = "theme " + t + " | width " + std::text::from_int(w);
+    let card = std::term::term_box_rounded("Synap Cluster Status", footer, card_body, t, w);
+    let bar = std::term::term_status_bar(
+        "synap-cli",
+        "online " + std::text::from_int(online) + "/6",
+        "theme " + t,
+        w
+    );
+    let frame = header + "\n" + summary + "\n" + card + "\n" + bar;
+    return std::term::term_frame_sync(frame);
+}
+
+fn chat_tick(user_msg: Text, tool_name: Text) -> Integer {
+    return std::text::length(user_msg) + std::text::length(tool_name);
+}
+
+fn chat_progress_value(tool_status: Text) -> Real {
+    let done = 3.0;
+    let state = std::text::to_lower(std::text::trim(tool_status));
+    if state == "running" || state == "pending" || state == "queued" {
+        done = 1.0;
+    } else if state == "error" || state == "failed" {
+        done = 2.0;
+    }
+    return done;
+}
+
+// render_chat_turn composes one transcript turn: the user line, the spinner
+// plus progress bar, the assistant markdown and the collapsible tool card.
+fn render_chat_turn(
+    user_msg: Text,
+    assistant_md: Text,
+    tool_name: Text,
+    tool_status: Text,
+    tool_summary: Text,
+    tool_body: Text,
+    collapsed: Boolean,
+    theme: Text,
+    width: Integer
+) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let user_line = std::term::term_theme_style(t, "accent", "You: " + user_msg);
+    let spinner = std::term::term_spinner_frame("dots", chat_tick(user_msg, tool_name));
+    let progress = std::term::term_progress_bar("turn", chat_progress_value(tool_status), 3.0, t, w);
+    let status_line = spinner + " " + progress;
+    let assistant = std::term::term_markdown(assistant_md, t, w);
+    let tool = std::term::term_tool_card(tool_name, tool_status, tool_summary, tool_body, collapsed, t, w);
+    return user_line + "\n" + status_line + "\n" + assistant + "\n" + tool;
+}
+
+// render_diff_panel renders a patch title plus the old/new diff view.
+fn render_diff_panel(title: Text, old_text: Text, new_text: Text, theme: Text, width: Integer) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let heading = std::term::term_theme_style(t, "title", title);
+    let diff = std::term::term_diff_view(old_text, new_text, t, w);
+    return heading + "\n" + diff;
+}
+
+fn critic_buttons() -> List<Text> {
+    return ["Accept", "Revise", "Reject"];
+}
+
+// render_critic_modal renders the critic gate with the active button clamped
+// to the available choices and a themed key hint below the modal.
+fn render_critic_modal(title: Text, body: Text, active_btn: Integer, theme: Text, width: Integer) -> Text {
+    let t = normalize_theme(theme);
+    let w = normalize_width(width);
+    let buttons = critic_buttons();
+    let count = std::list::len(buttons);
+    let active = active_btn;
+    if active < 0 {
+        active = 0;
+    }
+    if active >= count {
+        active = count - 1;
+    }
+    let modal = std::term::term_modal(title, body, buttons, active, w);
+    let hint = std::term::term_theme_style(t, "muted", "Left/Right select | Enter confirm | Esc cancel");
+    return modal + "\n" + hint;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn truecolor_marker(text: Text) -> Boolean {
+    return std::text::contains(text, "38;2;");
+}
+
+fn test_theme_normalization_is_strict_and_defaults_dark() -> Boolean {
+    return normalize_theme("dark") == "dark"
+        && normalize_theme("light") == "light"
+        && normalize_theme("  LIGHT ") == "light"
+        && normalize_theme("mono") == "mono"
+        && normalize_theme("neon") == "dark"
+        && normalize_theme("") == "dark";
+}
+
+fn test_width_normalization_clamps_narrow_and_wide() -> Boolean {
+    return normalize_width(0) == 20
+        && normalize_width(5) == 20
+        && normalize_width(80) == 80
+        && normalize_width(160) == 160
+        && normalize_width(500) == 160;
+}
+
+fn test_status_dashboard_renders_all_sections() -> Boolean {
+    let cluster = status::sample_online_status();
+    let out = render_status_dashboard(cluster, 80, "dark");
+    let has_tabs = std::text::contains(out, "status")
+        && std::text::contains(out, "chat")
+        && std::text::contains(out, "graph")
+        && std::text::contains(out, "sessions");
+    let has_table = std::text::contains(out, "Component")
+        && std::text::contains(out, "GPU Master")
+        && std::text::contains(out, "ONLINE")
+        && std::text::contains(out, "Docker Sandbox");
+    let has_gauge = std::text::contains(out, "Online")
+        && std::text::contains(out, "100%");
+    let has_spark = std::text::contains(out, "TTFT history (ms)")
+        && std::text::contains(out, "█");
+    let has_footer = std::text::contains(out, "theme dark")
+        && std::text::contains(out, "synap-cli")
+        && std::text::contains(out, "6/6 online");
+    let has_sync = std::text::contains(out, "2026h")
+        && std::text::contains(out, "2026l");
+    return has_tabs && has_table && has_gauge && has_spark && has_footer && has_sync;
+}
+
+fn test_status_dashboard_offline_shows_zero_ratio() -> Boolean {
+    let out = render_status_dashboard(status::offline_status(), 80, "dark");
+    return std::text::contains(out, "0/6 online")
+        && std::text::contains(out, "OFFLINE")
+        && std::text::contains(out, " 0%")
+        && std::text::contains(out, "ABSENT")
+        && !std::text::contains(out, "100%");
+}
+
+fn test_status_dashboard_narrow_and_wide_widths() -> Boolean {
+    let cluster = status::sample_online_status();
+    let narrow = render_status_dashboard(cluster, 20, "dark");
+    let wide = render_status_dashboard(cluster, 160, "dark");
+    let again = render_status_dashboard(cluster, 160, "dark");
+    return narrow != "" && wide != ""
+        && narrow != wide
+        && wide == again
+        && std::text::contains(narrow, "Synap Cluster")
+        && std::text::contains(wide, "Synap Cluster Status")
+        && std::text::contains(narrow, "6/6 online")
+        && std::text::contains(wide, "6/6 online")
+        && std::text::contains(wide, "GPU Master / Infernus")
+        && std::text::contains(wide, "Docker Sandbox");
+}
+
+fn test_status_dashboard_themes_style_and_differ() -> Boolean {
+    let cluster = status::offline_status();
+    let dark = render_status_dashboard(cluster, 80, "dark");
+    let light = render_status_dashboard(cluster, 80, "light");
+    let mono = render_status_dashboard(cluster, 80, "mono");
+    let fallback = render_status_dashboard(cluster, 80, "neon");
+    return truecolor_marker(dark)
+        && truecolor_marker(light)
+        && !truecolor_marker(mono)
+        && dark != light
+        && dark == fallback
+        && std::text::contains(mono, "Synap Cluster Status");
+}
+
+fn test_chat_turn_renders_markdown_tool_and_progress() -> Boolean {
+    let out = render_chat_turn(
+        "explain the graph",
+        "# Answer\n\n**bold** fact",
+        "grep",
+        "ok",
+        "2 matches",
+        "detail line",
+        false,
+        "dark",
+        60
+    );
+    let spinner = std::term::term_spinner_frame("dots", chat_tick("explain the graph", "grep"));
+    return std::text::contains(out, "explain the graph")
+        && std::text::contains(out, "Answer")
+        && std::text::contains(out, "bold")
+        && std::text::contains(out, "grep")
+        && std::text::contains(out, "2 matches")
+        && std::text::contains(out, "detail line")
+        && std::text::contains(out, "turn")
+        && std::text::contains(out, "100%")
+        && std::text::contains(out, spinner)
+        && truecolor_marker(out);
+}
+
+fn test_chat_turn_collapsed_hides_tool_body_and_running_progress() -> Boolean {
+    let collapsed = render_chat_turn(
+        "run the tool",
+        "working",
+        "shell",
+        "running",
+        "in progress",
+        "secret detail",
+        true,
+        "dark",
+        60
+    );
+    let expanded = render_chat_turn(
+        "run the tool",
+        "working",
+        "shell",
+        "running",
+        "in progress",
+        "secret detail",
+        false,
+        "dark",
+        60
+    );
+    return !std::text::contains(collapsed, "secret detail")
+        && std::text::contains(collapsed, "in progress")
+        && std::text::contains(expanded, "secret detail")
+        && std::text::contains(collapsed, "33%")
+        && std::text::contains(collapsed, "shell");
+}
+
+fn test_chat_turn_error_status_reports_two_thirds() -> Boolean {
+    let out = render_chat_turn("run", "failed", "shell", "error", "boom", "", true, "dark", 60);
+    return std::text::contains(out, "67%")
+        && std::text::contains(out, "boom")
+        && !std::text::contains(out, "100%");
+}
+
+fn test_chat_turn_narrow_wide_and_themes() -> Boolean {
+    let dark_narrow = render_chat_turn("hello there", "a long answer with words", "tool", "ok", "done", "body text", false, "dark", 20);
+    let dark_wide = render_chat_turn("hello there", "a long answer with words", "tool", "ok", "done", "body text", false, "dark", 120);
+    let light_wide = render_chat_turn("hello there", "a long answer with words", "tool", "ok", "done", "body text", false, "light", 120);
+    let mono_wide = render_chat_turn("hello there", "a long answer with words", "tool", "ok", "done", "body text", false, "mono", 120);
+    return dark_narrow != dark_wide
+        && std::text::contains(dark_narrow, "tool")
+        && std::text::contains(dark_wide, "tool")
+        && dark_wide != light_wide
+        && truecolor_marker(dark_wide)
+        && truecolor_marker(light_wide)
+        && !truecolor_marker(mono_wide)
+        && std::text::contains(mono_wide, "body text");
+}
+
+fn test_diff_panel_renders_old_and_new_lines() -> Boolean {
+    let out = render_diff_panel("Patch", "alpha line\nkeep", "alpha line\nbeta line", "dark", 60);
+    return std::text::contains(out, "Patch")
+        && std::text::contains(out, "alpha line")
+        && std::text::contains(out, "beta line")
+        && std::text::contains(out, "keep")
+        && std::text::contains(out, "-")
+        && std::text::contains(out, "+")
+        && truecolor_marker(out);
+}
+
+fn test_diff_panel_narrow_wide_and_themes() -> Boolean {
+    let old_text = "old text with several words that need a wide panel to see in full";
+    let new_text = "new text with several words that need a wide panel to compare";
+    let dark_narrow = render_diff_panel("Patch", old_text, new_text, "dark", 20);
+    let dark_wide = render_diff_panel("Patch", old_text, new_text, "dark", 120);
+    let light_wide = render_diff_panel("Patch", old_text, new_text, "light", 120);
+    let mono_wide = render_diff_panel("Patch", old_text, new_text, "mono", 120);
+    return dark_narrow != dark_wide
+        && dark_wide != light_wide
+        && truecolor_marker(dark_wide)
+        && truecolor_marker(light_wide)
+        && !truecolor_marker(mono_wide)
+        && std::text::contains(dark_narrow, "old text")
+        && !std::text::contains(dark_narrow, "wide panel to see in full")
+        && std::text::contains(mono_wide, "wide panel to see in full")
+        && std::text::contains(mono_wide, "wide panel to compare");
+}
+
+fn test_critic_modal_renders_buttons_and_active_state() -> Boolean {
+    let out = render_critic_modal("Critic", "Accept the answer?", 1, "dark", 50);
+    let at_start = render_critic_modal("Critic", "Accept the answer?", -1, "dark", 50);
+    let at_end = render_critic_modal("Critic", "Accept the answer?", 99, "dark", 50);
+    return std::text::contains(out, "Critic")
+        && std::text::contains(out, "Accept the answer?")
+        && std::text::contains(out, "Accept")
+        && std::text::contains(out, "Revise")
+        && std::text::contains(out, "Reject")
+        && std::text::contains(out, "[ Revise ]")
+        && std::text::contains(at_start, "[ Accept ]")
+        && std::text::contains(at_end, "[ Reject ]")
+        && std::text::contains(out, "Left/Right select");
+}
+
+fn test_critic_modal_narrow_wide_and_themes() -> Boolean {
+    let dark_narrow = render_critic_modal("Critic", "short body", 0, "dark", 20);
+    let dark_wide = render_critic_modal("Critic", "short body", 0, "dark", 120);
+    let light_wide = render_critic_modal("Critic", "short body", 0, "light", 120);
+    let mono_wide = render_critic_modal("Critic", "short body", 0, "mono", 120);
+    return dark_narrow != dark_wide
+        && dark_wide != light_wide
+        && truecolor_marker(dark_wide)
+        && !truecolor_marker(mono_wide)
+        && std::text::contains(dark_narrow, "Critic")
+        && std::text::contains(mono_wide, "short body");
+}
+
+fn test_all_renderers_survive_tiny_widths() -> Boolean {
+    let cluster = status::offline_status();
+    let dashboard = render_status_dashboard(cluster, 0, "dark");
+    let turn = render_chat_turn("u", "answer", "tool", "ok", "sum", "body", false, "dark", 1);
+    let diff = render_diff_panel("Patch", "a", "b", "dark", 4);
+    let modal = render_critic_modal("Critic", "body", 0, "mono", 2);
+    return dashboard != ""
+        && turn != ""
+        && diff != ""
+        && modal != ""
+        && render_status_dashboard(cluster, 0, "dark") == dashboard
+        && render_chat_turn("u", "answer", "tool", "ok", "sum", "body", false, "dark", 1) == turn;
+}

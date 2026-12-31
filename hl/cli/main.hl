@@ -6,6 +6,7 @@
 
 import "./args.hl";
 import "./status.hl";
+import "./tui.hl";
 
 fn env_or(name: Text, fallback: Text) -> Text with sys {
     let raw = std::text::trim(std::env::get_or(name, fallback));
@@ -308,7 +309,46 @@ fn run_graph_stats(as_json: Boolean) with net, sys {
     }
 }
 
-fn main() with net, sys, fs {
+fn terminal_width() -> Integer with io {
+    let out = 80;
+    let size = std::term::term_size();
+    if std::list::len(size) >= 1 {
+        let width = std::list::get(size, 0);
+        if width > 0 {
+            out = width;
+        }
+    }
+    return out;
+}
+
+fn run_status_tui(cluster: status::ClusterStatus, theme: Text) -> Boolean with io {
+    let rendered = false;
+    match std::term::term_enter_raw() {
+        case Ok(_): {
+            let frame = tui::render_status_dashboard(cluster, terminal_width(), theme) + "\n";
+            match std::term::term_write_raw(frame) {
+                case Ok(_): {
+                    rendered = true;
+                }
+                case Error(_): {
+                    rendered = false;
+                }
+            }
+            match std::term::term_exit_raw() {
+                case Ok(_): {
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+            rendered = false;
+        }
+    }
+    return rendered;
+}
+
+fn main() with net, sys, fs, io {
     let argv = std::env::args();
     match args::parse_argv(argv) {
         case Ok(parsed): {
@@ -318,9 +358,17 @@ fn main() with net, sys, fs {
                 let cluster = collect_status();
                 if parsed.json {
                     print(status::format_json(cluster));
+                } else if parsed.tui {
+                    let shown = run_status_tui(cluster, parsed.theme);
+                    if !shown {
+                        print(status::format_text(cluster));
+                    }
                 } else {
                     print(status::format_text(cluster));
                 }
+            } else if parsed.command == "tui" {
+                let cluster = collect_status();
+                print(tui::render_status_dashboard(cluster, terminal_width(), parsed.theme));
             } else if parsed.command == "graph" {
                 if parsed.action == "stats" {
                     run_graph_stats(parsed.json);
