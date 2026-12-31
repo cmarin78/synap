@@ -1,0 +1,821 @@
+// sensory/vision.hl — pure Helios vision sensory contracts (image validation,
+// geometry helpers, safe metadata and ONNX readiness probes).
+//
+// Mirrors src/sensory/vision_engine.py and the vision half of
+// src/gateway/routes/sensory.py:
+//   - image magic-byte sniffing (PNG, JPEG, WebP) and extension matching
+//   - byte-size and resolution guards (Helios-side caps; the Python engine
+//     relies on the ASGI body limit and OpenCV decode today)
+//   - geometry helpers: orientation, aspect ratio/label, and the SCRFD
+//     letterbox plan used by VisionEngine.detect_faces (640x640, keep ratio)
+//   - safe metadata: basename-only filename sanitized to [A-Za-z0-9._-] and
+//     a fixed JSON field set (never raw EXIF or user paths)
+//   - honest readiness: 503 when SCRFD or ArcFace ONNX weights are absent.
+//     No fake detection or embeddings.
+//
+// Effects: only vision_readiness_at / default_vision_readiness (fs existence
+// and std::onnx compatibility probe). Every validation and geometry helper is
+// pure.
+
+const DEFAULT_SCRFD_MODEL: Text = "./data/models/vision/scrfd_2.5g.onnx";
+const DEFAULT_ARCFACE_MODEL: Text = "./data/models/vision/arcface_r100.onnx";
+const DEFAULT_FACES_INDEX: Text = "./data/faces.usearch";
+const DEFAULT_FACES_KEYS: Text = "./data/faces.keys.json";
+const DEFAULT_IDENTIFY_THRESHOLD: Real = 0.4;
+const SCRFD_INPUT_SIZE: Integer = 640;
+const ARCFACE_CROP_SIZE: Integer = 112;
+
+// Upload and resolution guards (Helios-side contracts).
+const MAX_IMAGE_BYTES: Integer = 20971520; // 20 MiB
+const MIN_IMAGE_DIM: Integer = 32;
+const MAX_IMAGE_DIM: Integer = 8192;
+const MAX_IMAGE_PIXELS: Integer = 33554432; // 32 MP
+
+const REASON_EMPTY: Text = "empty";
+const REASON_TOO_LARGE: Text = "too_large";
+const REASON_UNSUPPORTED_FORMAT: Text = "unsupported_format";
+const REASON_INVALID_MAGIC: Text = "invalid_magic";
+const REASON_EXTENSION_MISMATCH: Text = "extension_mismatch";
+const REASON_RESOLUTION_TOO_SMALL: Text = "resolution_too_small";
+const REASON_RESOLUTION_TOO_LARGE: Text = "resolution_too_large";
+const REASON_BACKEND_UNAVAILABLE: Text = "backend_unavailable";
+
+struct ImageFormatSpec {
+    name: Text,
+    mime: Text,
+    extensions: List<Text>,
+}
+
+struct VisionValidation {
+    accepted: Boolean,
+    reason: Text,
+    format: Text,
+    mime: Text,
+    byte_size: Integer,
+    width: Integer,
+    height: Integer,
+    detail: Text,
+}
+
+struct VisionReadiness {
+    backend: Text,
+    available: Boolean,
+    status_code: Integer,
+    scrfd_present: Boolean,
+    arcface_present: Boolean,
+    index_present: Boolean,
+    detail: Text,
+}
+
+struct LetterboxPlan {
+    target: Integer,
+    scale: Real,
+    new_width: Integer,
+    new_height: Integer,
+    pad_right: Integer,
+    pad_bottom: Integer,
+}
+
+struct ImageMetadata {
+    filename: Text,
+    format: Text,
+    mime: Text,
+    width: Integer,
+    height: Integer,
+    bytes: Integer,
+    orientation: Text,
+    aspect_ratio: Real,
+}
+
+// ---------------------------------------------------------------------------
+// Byte / extension helpers
+// ---------------------------------------------------------------------------
+
+fn file_extension(path: Text) -> Text {
+    let base = std::regex::replace("^.*/", path, "");
+    let out = "";
+    if std::regex::is_match("\\.[^.]+$", base) && !std::regex::is_match("^\\.[^.]+$", base) {
+        match std::regex::find("\\.[^.]+$", base) {
+            case Ok(matched): {
+                out = std::text::to_lower(std::text::slice(matched, 1, std::text::length(matched)));
+            }
+            case Error(_): { }
+        }
+    }
+    return out;
+}
+
+fn bytes_at(prefix: List<Integer>, offset: Integer, expected: List<Integer>) -> Boolean {
+    let out = true;
+    let n = std::list::len(prefix);
+    let i = 0;
+    while i < std::list::len(expected) {
+        if offset + i >= n || offset + i < 0 {
+            out = false;
+        } else if std::list::get(prefix, offset + i) != std::list::get(expected, i) {
+            out = false;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Image formats, magic bytes and validation
+// ---------------------------------------------------------------------------
+
+fn image_formats() -> List<ImageFormatSpec> {
+    let out: List<ImageFormatSpec> = [];
+    std::list::push(out, record ImageFormatSpec {
+        name: "png",
+        mime: "image/png",
+        extensions: ["png"],
+    });
+    std::list::push(out, record ImageFormatSpec {
+        name: "jpeg",
+        mime: "image/jpeg",
+        extensions: ["jpg", "jpeg"],
+    });
+    std::list::push(out, record ImageFormatSpec {
+        name: "webp",
+        mime: "image/webp",
+        extensions: ["webp"],
+    });
+    return out;
+}
+
+fn image_format_by_name(name: Text) -> ImageFormatSpec {
+    let no_ext: List<Text> = [];
+    let out = record ImageFormatSpec {
+        name: "unknown",
+        mime: "application/octet-stream",
+        extensions: no_ext,
+    };
+    for spec in image_formats() {
+        if spec.name == name {
+            out = spec;
+        }
+    }
+    return out;
+}
+
+fn extension_matches_format(format_name: Text, ext: Text) -> Boolean {
+    let out = ext == "";
+    if !out {
+        for candidate in image_format_by_name(format_name).extensions {
+            if candidate == ext {
+                out = true;
+            }
+        }
+    }
+    return out;
+}
+
+fn extension_supported(ext: Text) -> Boolean {
+    let out = false;
+    for spec in image_formats() {
+        for candidate in spec.extensions {
+            if candidate == ext {
+                out = true;
+            }
+        }
+    }
+    return out;
+}
+
+// PNG signature, JPEG SOI+marker and RIFF/WEBP sniffing over the leading bytes.
+fn detect_image_format(prefix: List<Integer>) -> Text {
+    let out = "unknown";
+    let n = std::list::len(prefix);
+    if n >= 8 && bytes_at(prefix, 0, [137, 80, 78, 71, 13, 10, 26, 10]) {
+        out = "png";
+    } else if n >= 3 && bytes_at(prefix, 0, [255, 216, 255]) {
+        out = "jpeg";
+    } else if n >= 12
+        && bytes_at(prefix, 0, [82, 73, 70, 70])
+        && bytes_at(prefix, 8, [87, 69, 66, 80]) {
+        out = "webp";
+    }
+    return out;
+}
+
+// width/height <= 0 mean "not inspected yet": resolution guards are skipped
+// rather than guessed.
+fn validate_image_upload(prefix: List<Integer>, filename: Text, byte_size: Integer, width: Integer, height: Integer) -> VisionValidation {
+    let out = record VisionValidation {
+        accepted: false,
+        reason: REASON_EMPTY,
+        format: "unknown",
+        mime: "application/octet-stream",
+        byte_size: byte_size,
+        width: width,
+        height: height,
+        detail: "Empty image payload",
+    };
+    if byte_size <= 0 {
+        // Empty payload keeps REASON_EMPTY / HTTP 400.
+    } else if byte_size > MAX_IMAGE_BYTES {
+        out = record VisionValidation {
+            accepted: false,
+            reason: REASON_TOO_LARGE,
+            format: "unknown",
+            mime: "application/octet-stream",
+            byte_size: byte_size,
+            width: width,
+            height: height,
+            detail: "Image payload exceeds " + std::text::from_int(MAX_IMAGE_BYTES) + " bytes",
+        };
+    } else {
+        let detected = detect_image_format(prefix);
+        let ext = file_extension(filename);
+        if detected == "unknown" {
+            if ext == "" || !extension_supported(ext) {
+                out = record VisionValidation {
+                    accepted: false,
+                    reason: REASON_UNSUPPORTED_FORMAT,
+                    format: "unknown",
+                    mime: "application/octet-stream",
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "Unsupported image format; expected PNG, JPEG or WebP",
+                };
+            } else {
+                out = record VisionValidation {
+                    accepted: false,
+                    reason: REASON_INVALID_MAGIC,
+                    format: "unknown",
+                    mime: "application/octet-stream",
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "Image bytes do not match the declared ." + ext + " container",
+                };
+            }
+        } else {
+            let spec = image_format_by_name(detected);
+            if !extension_matches_format(detected, ext) {
+                out = record VisionValidation {
+                    accepted: false,
+                    reason: REASON_EXTENSION_MISMATCH,
+                    format: detected,
+                    mime: spec.mime,
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "File extension '." + ext + "' does not match detected " + detected + " image",
+                };
+            } else if width > 0 && height > 0 && (width < MIN_IMAGE_DIM || height < MIN_IMAGE_DIM) {
+                out = record VisionValidation {
+                    accepted: false,
+                    reason: REASON_RESOLUTION_TOO_SMALL,
+                    format: detected,
+                    mime: spec.mime,
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "Image resolution " + std::text::from_int(width) + "x" + std::text::from_int(height)
+                        + " is below the " + std::text::from_int(MIN_IMAGE_DIM) + "px minimum",
+                };
+            } else if width > 0 && height > 0
+                && (width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM || width * height > MAX_IMAGE_PIXELS) {
+                out = record VisionValidation {
+                    accepted: false,
+                    reason: REASON_RESOLUTION_TOO_LARGE,
+                    format: detected,
+                    mime: spec.mime,
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "Image resolution " + std::text::from_int(width) + "x" + std::text::from_int(height)
+                        + " exceeds the " + std::text::from_int(MAX_IMAGE_DIM) + "px / "
+                        + std::text::from_int(MAX_IMAGE_PIXELS) + " pixel limit",
+                };
+            } else {
+                out = record VisionValidation {
+                    accepted: true,
+                    reason: "",
+                    format: detected,
+                    mime: spec.mime,
+                    byte_size: byte_size,
+                    width: width,
+                    height: height,
+                    detail: "accepted " + detected + " image",
+                };
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Geometry and safe metadata
+// ---------------------------------------------------------------------------
+
+fn orientation_for(width: Integer, height: Integer) -> Text {
+    let out = "unknown";
+    if width > 0 && height > 0 {
+        if width > height {
+            out = "landscape";
+        } else if width < height {
+            out = "portrait";
+        } else {
+            out = "square";
+        }
+    }
+    return out;
+}
+
+// Ratio width/height rounded to 4 decimals; 0.0 when dimensions are unknown.
+fn aspect_ratio(width: Integer, height: Integer) -> Real {
+    let out = 0.0;
+    if width > 0 && height > 0 {
+        out = std::math::round((std::math::to_real(width) / std::math::to_real(height)) * 10000.0) / 10000.0;
+    }
+    return out;
+}
+
+fn gcd(left: Integer, right: Integer) -> Integer {
+    let x = std::math::abs(left);
+    let y = std::math::abs(right);
+    while y > 0 {
+        let remainder = x % y;
+        x = y;
+        y = remainder;
+    }
+    return x;
+}
+
+// Common named buckets within 0.02 of the real ratio, else reduced "w:h".
+fn aspect_label(width: Integer, height: Integer) -> Text {
+    let out = "unknown";
+    let ratio = aspect_ratio(width, height);
+    if width > 0 && height > 0 {
+        if std::math::fabs(ratio - 1.7778) <= 0.02 {
+            out = "16:9";
+        } else if std::math::fabs(ratio - 1.3333) <= 0.02 {
+            out = "4:3";
+        } else if std::math::fabs(ratio - 1.0) <= 0.02 {
+            out = "1:1";
+        } else if std::math::fabs(ratio - 0.75) <= 0.02 {
+            out = "3:4";
+        } else if std::math::fabs(ratio - 0.5556) <= 0.02 {
+            out = "9:16";
+        } else if std::math::fabs(ratio - 1.5) <= 0.02 {
+            out = "3:2";
+        } else if std::math::fabs(ratio - 0.6667) <= 0.02 {
+            out = "2:3";
+        } else {
+            let divisor = gcd(width, height);
+            if divisor > 0 {
+                out = std::text::from_int(width / divisor) + ":" + std::text::from_int(height / divisor);
+            }
+        }
+    }
+    return out;
+}
+
+// Mirrors VisionEngine.detect_faces letterbox: scale = min(target/w, target/h),
+// int(w*scale) x int(h*scale) resized image padded top-left into target^2.
+fn letterbox_plan(width: Integer, height: Integer, target: Integer) -> LetterboxPlan {
+    let out = record LetterboxPlan {
+        target: target,
+        scale: 0.0,
+        new_width: 0,
+        new_height: 0,
+        pad_right: target,
+        pad_bottom: target,
+    };
+    if width > 0 && height > 0 && target > 0 {
+        let sw = std::math::to_real(target) / std::math::to_real(width);
+        let sh = std::math::to_real(target) / std::math::to_real(height);
+        let scale = sw;
+        if sh < scale {
+            scale = sh;
+        }
+        let new_w = std::math::to_int(std::math::to_real(width) * scale);
+        let new_h = std::math::to_int(std::math::to_real(height) * scale);
+        let clamped_w = new_w;
+        let clamped_h = new_h;
+        if clamped_w < 1 {
+            clamped_w = 1;
+        }
+        if clamped_h < 1 {
+            clamped_h = 1;
+        }
+        if clamped_w > target {
+            clamped_w = target;
+        }
+        if clamped_h > target {
+            clamped_h = target;
+        }
+        out = record LetterboxPlan {
+            target: target,
+            scale: scale,
+            new_width: clamped_w,
+            new_height: clamped_h,
+            pad_right: target - clamped_w,
+            pad_bottom: target - clamped_h,
+        };
+    }
+    return out;
+}
+
+fn clamp_threshold(value: Real) -> Real {
+    let out = value;
+    if out < 0.0 {
+        out = 0.0;
+    }
+    if out > 1.0 {
+        out = 1.0;
+    }
+    return out;
+}
+
+// Mirrors the gateway: missing or non-numeric threshold falls back to 0.40.
+fn resolve_identify_threshold(raw: Text) -> Real {
+    let out = DEFAULT_IDENTIFY_THRESHOLD;
+    let trimmed = std::text::trim(raw);
+    if trimmed != "" {
+        match std::text::parse_real(trimmed) {
+            case Ok(value): { out = clamp_threshold(value); }
+            case Error(_): { out = DEFAULT_IDENTIFY_THRESHOLD; }
+        }
+    }
+    return out;
+}
+
+// Basename only, ASCII-safe characters, bounded to 128 bytes. Never a path.
+fn sanitize_filename(name: Text) -> Text {
+    let base = std::regex::replace("^.*[/\\\\]", name, "");
+    let safe = std::regex::replace("[^A-Za-z0-9._-]", base, "_");
+    let out = safe;
+    if std::text::length(out) > 128 {
+        out = std::text::slice(out, 0, 128);
+    }
+    if out == "" {
+        out = "image";
+    }
+    return out;
+}
+
+fn image_metadata(filename: Text, format: Text, mime: Text, width: Integer, height: Integer, byte_size: Integer) -> ImageMetadata {
+    let safe_w = width;
+    let safe_h = height;
+    if safe_w < 0 {
+        safe_w = 0;
+    }
+    if safe_h < 0 {
+        safe_h = 0;
+    }
+    let safe_bytes = byte_size;
+    if safe_bytes < 0 {
+        safe_bytes = 0;
+    }
+    return record ImageMetadata {
+        filename: sanitize_filename(filename),
+        format: format,
+        mime: mime,
+        width: safe_w,
+        height: safe_h,
+        bytes: safe_bytes,
+        orientation: orientation_for(safe_w, safe_h),
+        aspect_ratio: aspect_ratio(safe_w, safe_h),
+    };
+}
+
+fn image_metadata_json(filename: Text, format: Text, mime: Text, width: Integer, height: Integer, byte_size: Integer) -> Text {
+    let meta = image_metadata(filename, format, mime, width, height, byte_size);
+    let doc = std::serde::object(
+        ["filename", "format", "mime", "width", "height", "bytes", "orientation", "aspect_ratio"],
+        [
+            std::serde::text(meta.filename),
+            std::serde::text(meta.format),
+            std::serde::text(meta.mime),
+            std::serde::integer(meta.width),
+            std::serde::integer(meta.height),
+            std::serde::integer(meta.bytes),
+            std::serde::text(meta.orientation),
+            std::serde::real(meta.aspect_ratio),
+        ]
+    );
+    let out = "{}";
+    match std::serde::json_encode(doc) {
+        case Ok(encoded): { out = encoded; }
+        case Error(_): { out = "{}"; }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Readiness probes
+// ---------------------------------------------------------------------------
+
+// SCRFD + ArcFace weights are required for detection/recognition. The USearch
+// index is optional (it only exists after the first registration) and never
+// causes a 503 by itself.
+fn vision_readiness(scrfd_present: Boolean, arcface_present: Boolean, index_present: Boolean) -> VisionReadiness {
+    let out = record VisionReadiness {
+        backend: "onnx",
+        available: false,
+        status_code: 503,
+        scrfd_present: scrfd_present,
+        arcface_present: arcface_present,
+        index_present: index_present,
+        detail: "vision ONNX weights missing",
+    };
+    if scrfd_present && arcface_present {
+        out = record VisionReadiness {
+            backend: "onnx",
+            available: true,
+            status_code: 200,
+            scrfd_present: scrfd_present,
+            arcface_present: arcface_present,
+            index_present: index_present,
+            detail: "vision ONNX weights present (SCRFD detector + ArcFace R100 embedder); face detection and recognition ready",
+        };
+    } else {
+        let missing = "";
+        if !scrfd_present {
+            missing = "SCRFD (" + DEFAULT_SCRFD_MODEL + ")";
+        }
+        if !arcface_present {
+            if missing != "" {
+                missing = missing + ", ";
+            }
+            missing = missing + "ArcFace (" + DEFAULT_ARCFACE_MODEL + ")";
+        }
+        out = record VisionReadiness {
+            backend: "onnx",
+            available: false,
+            status_code: 503,
+            scrfd_present: scrfd_present,
+            arcface_present: arcface_present,
+            index_present: index_present,
+            detail: "vision ONNX weights missing: " + missing + "; face detection unavailable (no fake detection)",
+        };
+    }
+    return out;
+}
+
+// Effectful probe: file existence plus std::onnx graph compatibility. The
+// compatibility check only runs when both weights exist.
+fn vision_readiness_at(scrfd_path: Text, arcface_path: Text, index_path: Text) -> VisionReadiness with fs {
+    let scrfd_ok = scrfd_path != "" && std::filesystem::exists(scrfd_path);
+    let arcface_ok = arcface_path != "" && std::filesystem::exists(arcface_path);
+    let index_ok = index_path != "" && std::filesystem::exists(index_path);
+    let out = vision_readiness(scrfd_ok, arcface_ok, index_ok);
+    if scrfd_ok && arcface_ok {
+        match std::onnx::onnx_check_compat(scrfd_path) {
+            case Ok(_): { }
+            case Error(reason): {
+                out = record VisionReadiness {
+                    backend: "onnx",
+                    available: false,
+                    status_code: 503,
+                    scrfd_present: scrfd_ok,
+                    arcface_present: arcface_ok,
+                    index_present: index_ok,
+                    detail: "SCRFD graph failed onnx compatibility probe: " + reason,
+                };
+            }
+        }
+        if out.available {
+            match std::onnx::onnx_check_compat(arcface_path) {
+                case Ok(_): { }
+                case Error(reason): {
+                    out = record VisionReadiness {
+                        backend: "onnx",
+                        available: false,
+                        status_code: 503,
+                        scrfd_present: scrfd_ok,
+                        arcface_present: arcface_ok,
+                        index_present: index_ok,
+                        detail: "ArcFace graph failed onnx compatibility probe: " + reason,
+                    };
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn default_vision_readiness() -> VisionReadiness with fs {
+    return vision_readiness_at(DEFAULT_SCRFD_MODEL, DEFAULT_ARCFACE_MODEL, DEFAULT_FACES_INDEX);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_detect_image_format_magic_bytes() -> Boolean {
+    let png: List<Integer> = [137, 80, 78, 71, 13, 10, 26, 10, 0];
+    let jpeg: List<Integer> = [255, 216, 255, 224];
+    let webp: List<Integer> = [82, 73, 70, 70, 0, 0, 0, 0, 87, 69, 66, 80];
+    let riff_only: List<Integer> = [82, 73, 70, 70, 0, 0, 0, 0, 1, 2, 3, 4];
+    let junk: List<Integer> = [1, 2, 3, 4];
+    let short: List<Integer> = [];
+    return detect_image_format(png) == "png"
+        && detect_image_format(jpeg) == "jpeg"
+        && detect_image_format(webp) == "webp"
+        && detect_image_format(riff_only) == "unknown"
+        && detect_image_format(junk) == "unknown"
+        && detect_image_format(short) == "unknown";
+}
+
+fn test_file_extension_handles_case_and_paths() -> Boolean {
+    return file_extension("photo.PNG") == "png"
+        && file_extension("dir.v1/frame.JPEG") == "jpeg"
+        && file_extension("noext") == ""
+        && file_extension(".png") == "";
+}
+
+fn test_image_format_specs_and_extensions() -> Boolean {
+    let unknown = image_format_by_name("nope");
+    return std::list::len(image_formats()) == 3
+        && image_format_by_name("jpeg").mime == "image/jpeg"
+        && unknown.name == "unknown"
+        && unknown.mime == "application/octet-stream"
+        && extension_matches_format("jpeg", "jpg")
+        && extension_matches_format("jpeg", "jpeg")
+        && extension_matches_format("png", "")
+        && !extension_matches_format("png", "jpg")
+        && extension_supported("webp")
+        && !extension_supported("gif");
+}
+
+fn test_validate_image_upload_accepts_supported_containers() -> Boolean {
+    let png: List<Integer> = [137, 80, 78, 71, 13, 10, 26, 10];
+    let jpeg: List<Integer> = [255, 216, 255, 224];
+    let webp: List<Integer> = [82, 73, 70, 70, 16, 0, 0, 0, 87, 69, 66, 80];
+    let png_v = validate_image_upload(png, "frame.png", 1024, 640, 480);
+    let jpg_v = validate_image_upload(jpeg, "photo.JPG", 2048, 0, 0);
+    let webp_v = validate_image_upload(webp, "shot.webp", 512, 800, 600);
+    let no_ext_v = validate_image_upload(png, "frame", 1024, 640, 480);
+    return png_v.accepted
+        && png_v.reason == ""
+        && png_v.format == "png"
+        && png_v.mime == "image/png"
+        && jpg_v.accepted
+        && jpg_v.format == "jpeg"
+        && jpg_v.mime == "image/jpeg"
+        && webp_v.accepted
+        && webp_v.mime == "image/webp"
+        && no_ext_v.accepted
+        && no_ext_v.format == "png";
+}
+
+fn test_validate_image_upload_maps_rejections() -> Boolean {
+    let png: List<Integer> = [137, 80, 78, 71, 13, 10, 26, 10];
+    let junk: List<Integer> = [1, 2, 3, 4];
+    let empty: List<Integer> = [];
+    let empty_v = validate_image_upload(empty, "", 0, 0, 0);
+    let large_v = validate_image_upload(png, "big.png", MAX_IMAGE_BYTES + 1, 640, 480);
+    let unsupported_v = validate_image_upload(junk, "anim.gif", 12, 640, 480);
+    let invalid_magic_v = validate_image_upload(junk, "fake.png", 12, 640, 480);
+    let mismatch_v = validate_image_upload(png, "photo.jpg", 1024, 640, 480);
+    return !empty_v.accepted
+        && empty_v.reason == REASON_EMPTY
+        && !large_v.accepted
+        && large_v.reason == REASON_TOO_LARGE
+        && !unsupported_v.accepted
+        && unsupported_v.reason == REASON_UNSUPPORTED_FORMAT
+        && !invalid_magic_v.accepted
+        && invalid_magic_v.reason == REASON_INVALID_MAGIC
+        && !mismatch_v.accepted
+        && mismatch_v.reason == REASON_EXTENSION_MISMATCH;
+}
+
+fn test_validate_image_upload_guards_resolution() -> Boolean {
+    let png: List<Integer> = [137, 80, 78, 71, 13, 10, 26, 10];
+    let tiny = validate_image_upload(png, "tiny.png", 100, 16, 16);
+    let narrow = validate_image_upload(png, "narrow.png", 100, 640, 8);
+    let huge = validate_image_upload(png, "huge.png", 100, 9000, 100);
+    let mega = validate_image_upload(png, "mega.png", 100, 10000, 10000);
+    let unknown = validate_image_upload(png, "unknown.png", 100, 0, 0);
+    return !tiny.accepted
+        && tiny.reason == REASON_RESOLUTION_TOO_SMALL
+        && !narrow.accepted
+        && narrow.reason == REASON_RESOLUTION_TOO_SMALL
+        && !huge.accepted
+        && huge.reason == REASON_RESOLUTION_TOO_LARGE
+        && !mega.accepted
+        && mega.reason == REASON_RESOLUTION_TOO_LARGE
+        && unknown.accepted;
+}
+
+fn test_orientation_for() -> Boolean {
+    return orientation_for(1920, 1080) == "landscape"
+        && orientation_for(1080, 1920) == "portrait"
+        && orientation_for(512, 512) == "square"
+        && orientation_for(0, 512) == "unknown"
+        && orientation_for(-1, -1) == "unknown";
+}
+
+fn test_aspect_ratio_and_labels() -> Boolean {
+    let wide = aspect_ratio(1920, 1080);
+    let invalid = aspect_ratio(0, 1080);
+    return std::math::fabs(wide - 1.7778) < 0.0001
+        && invalid == 0.0
+        && aspect_label(1920, 1080) == "16:9"
+        && aspect_label(1280, 720) == "16:9"
+        && aspect_label(640, 480) == "4:3"
+        && aspect_label(1000, 1000) == "1:1"
+        && aspect_label(300, 400) == "3:4"
+        && aspect_label(1080, 1920) == "9:16"
+        && aspect_label(1200, 800) == "3:2"
+        && aspect_label(400, 600) == "2:3"
+        && aspect_label(123, 456) == "41:152"
+        && aspect_label(0, 0) == "unknown";
+}
+
+fn test_letterbox_plan_preserves_aspect() -> Boolean {
+    let exact = letterbox_plan(640, 480, 640);
+    let half = letterbox_plan(1280, 720, 640);
+    let portrait = letterbox_plan(720, 1280, 640);
+    let tiny = letterbox_plan(1, 1000, 640);
+    let invalid = letterbox_plan(0, 480, 640);
+    return exact.new_width == 640
+        && exact.new_height == 480
+        && exact.pad_right == 0
+        && exact.pad_bottom == 160
+        && std::math::fabs(exact.scale - 1.0) < 0.0001
+        && half.new_width == 640
+        && half.new_height == 360
+        && half.pad_bottom == 280
+        && std::math::fabs(half.scale - 0.5) < 0.0001
+        && portrait.new_width == 360
+        && portrait.new_height == 640
+        && portrait.pad_right == 280
+        && portrait.pad_bottom == 0
+        && tiny.new_width == 1
+        && tiny.new_height == 640
+        && tiny.pad_right == 639
+        && invalid.new_width == 0
+        && invalid.scale == 0.0;
+}
+
+fn test_threshold_resolution() -> Boolean {
+    return clamp_threshold(0.4) == 0.4
+        && clamp_threshold(-1.0) == 0.0
+        && clamp_threshold(2.0) == 1.0
+        && resolve_identify_threshold("") == 0.4
+        && resolve_identify_threshold("0.55") == 0.55
+        && resolve_identify_threshold("1.5") == 1.0
+        && resolve_identify_threshold("-0.2") == 0.0
+        && resolve_identify_threshold("not-a-number") == 0.4;
+}
+
+fn test_sanitize_filename() -> Boolean {
+    let sanitized = sanitize_filename("../dir/My Photo (1).png");
+    let empty = sanitize_filename("   ");
+    let long = sanitize_filename("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png");
+    return !std::text::contains(sanitized, "/")
+        && !std::text::contains(sanitized, " ")
+        && !std::text::contains(sanitized, "..")
+        && std::text::ends_with(sanitized, ".png")
+        && std::text::contains(sanitized, "My_Photo")
+        && std::text::length(empty) > 0
+        && std::text::length(long) <= 128
+        && !std::text::contains(long, "/");
+}
+
+fn test_image_metadata_is_safe_and_bounded() -> Boolean {
+    let meta = image_metadata("/secret/path/photo.png", "png", "image/png", 1920, 1080, 2048);
+    let json = image_metadata_json("/secret/path/photo.png", "png", "image/png", 1920, 1080, 2048);
+    let unknown = image_metadata("script.exe", "", "", -5, -5, -1);
+    return meta.filename == "photo.png"
+        && !std::text::contains(json, "/secret/path")
+        && std::text::contains(json, "\"filename\":\"photo.png\"")
+        && std::text::contains(json, "\"orientation\":\"landscape\"")
+        && std::text::contains(json, "\"format\":\"png\"")
+        && std::text::contains(json, "\"aspect_ratio\":1.7778")
+        && unknown.width == 0
+        && unknown.height == 0
+        && unknown.bytes == 0
+        && unknown.orientation == "unknown"
+        && unknown.aspect_ratio == 0.0;
+}
+
+fn test_vision_readiness_is_honest() -> Boolean {
+    let ready = vision_readiness(true, true, false);
+    let no_scrfd = vision_readiness(false, true, false);
+    let no_arcface = vision_readiness(true, false, true);
+    let none = vision_readiness(false, false, false);
+    return ready.available
+        && ready.status_code == 200
+        && ready.scrfd_present
+        && ready.arcface_present
+        && !ready.index_present
+        && !no_scrfd.available
+        && no_scrfd.status_code == 503
+        && std::text::contains(no_scrfd.detail, "SCRFD")
+        && std::text::contains(no_scrfd.detail, "no fake detection")
+        && !no_arcface.available
+        && no_arcface.status_code == 503
+        && std::text::contains(no_arcface.detail, "ArcFace")
+        && !none.available
+        && none.status_code == 503
+        && std::text::contains(none.detail, "SCRFD")
+        && std::text::contains(none.detail, "ArcFace");
+}

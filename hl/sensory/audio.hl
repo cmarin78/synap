@@ -1,0 +1,1106 @@
+// sensory/audio.hl — pure Helios audio sensory contracts (STT, TTS, format
+// validation, speech normalization and the TinyASR backend spec).
+//
+// Mirrors src/sensory/audio_engine.py and the audio half of
+// src/gateway/routes/sensory.py:
+//   - language hint normalization (None/empty/auto auto-detect; ISO 639-1/2
+//     two-to-three letter codes honoured, mirrors resolve_transcription_language)
+//   - voice resolution and speech chunking (resolve_voice, split_speech_chunks)
+//   - TTS speech normalization (AudioEngine.normalize_for_speech)
+//   - audio upload validation: WAV/WebM/MP3/OGG/FLAC magic bytes + extension,
+//     byte-size cap and WAV duration cap (Helios-side guards; the Python engine
+//     has no numeric upload cap today)
+//   - STT backend specs: faster_whisper (default, mirrors DEFAULT_WHISPER_MODEL)
+//     and the TinyASR candidate (TelegramMessenger/TinyASR, INT4 Zipformer
+//     language packs of ~30-38 MiB, off-GPU)
+//   - honest readiness probes: 503 when weights are missing, never a fake
+//     transcription.
+//
+// Ask before inventing effects: only default_tts_voice (sys env) and
+// tts_readiness_at (fs existence) carry effects; every contract function is
+// pure.
+
+const DEFAULT_KOKORO_MODEL: Text = "./data/models/audio/kokoro-v1.0.onnx";
+const DEFAULT_KOKORO_VOICES: Text = "./data/models/audio/voices-v1.0.bin";
+const DEFAULT_WHISPER_MODEL: Text = "tiny";
+const DEFAULT_SPANISH_VOICE: Text = "em_alex";
+const DEFAULT_SPEECH_LANGUAGE: Text = "es";
+const DEFAULT_SPEECH_CHUNK_CHARS: Integer = 220;
+const AUTO_LANGUAGE: Text = "auto";
+const VOICE_EXTRAS_HINT: Text = "Voice support requires the optional 'voice' dependencies: run `pip install 'synap[voice]'`.";
+
+// Upload guards. The Python engine relies on the ASGI body limit; these
+// numeric caps are explicit Helios contracts.
+const MAX_AUDIO_BYTES: Integer = 26214400; // 25 MiB
+const MAX_AUDIO_DURATION_SECONDS: Real = 600.0; // 10 minutes
+
+// Rejection reason codes. registry.hl maps them to HTTP statuses.
+const REASON_EMPTY: Text = "empty";
+const REASON_TOO_LARGE: Text = "too_large";
+const REASON_TOO_LONG: Text = "too_long";
+const REASON_UNSUPPORTED_FORMAT: Text = "unsupported_format";
+const REASON_INVALID_MAGIC: Text = "invalid_magic";
+const REASON_EXTENSION_MISMATCH: Text = "extension_mismatch";
+const REASON_BACKEND_UNAVAILABLE: Text = "backend_unavailable";
+
+struct AudioFormatSpec {
+    name: Text,
+    mime: Text,
+    extensions: List<Text>,
+}
+
+struct AudioValidation {
+    accepted: Boolean,
+    reason: Text,
+    format: Text,
+    mime: Text,
+    byte_size: Integer,
+    duration_seconds: Real,
+    detail: Text,
+}
+
+struct SttBackendSpec {
+    name: Text,
+    model_ref: Text,
+    variant: Text,
+    runtime: Text,
+    device: Text,
+    quantization: Text,
+    per_language_pack: Boolean,
+    min_pack_mib: Real,
+    max_pack_mib: Real,
+    is_default: Boolean,
+    detail: Text,
+}
+
+struct BackendReadiness {
+    backend: Text,
+    available: Boolean,
+    status_code: Integer,
+    detail: Text,
+}
+
+// ---------------------------------------------------------------------------
+// Text / list helpers
+// ---------------------------------------------------------------------------
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+// Lowercased extension without the dot. Dotfiles (.wav) have no extension,
+// mirroring the workspace filter convention.
+fn file_extension(path: Text) -> Text {
+    let base = std::regex::replace("^.*/", path, "");
+    let out = "";
+    if std::regex::is_match("\\.[^.]+$", base) && !std::regex::is_match("^\\.[^.]+$", base) {
+        match std::regex::find("\\.[^.]+$", base) {
+            case Ok(matched): {
+                out = std::text::to_lower(std::text::slice(matched, 1, std::text::length(matched)));
+            }
+            case Error(_): { }
+        }
+    }
+    return out;
+}
+
+// Compare a byte prefix against an expected ASCII byte sequence.
+fn bytes_at(prefix: List<Integer>, offset: Integer, expected: List<Integer>) -> Boolean {
+    let out = true;
+    let n = std::list::len(prefix);
+    let i = 0;
+    while i < std::list::len(expected) {
+        if offset + i >= n || offset + i < 0 {
+            out = false;
+        } else if std::list::get(prefix, offset + i) != std::list::get(expected, i) {
+            out = false;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn byte_or_zero(bytes: List<Integer>, offset: Integer) -> Integer {
+    let out = 0;
+    if offset >= 0 && offset < std::list::len(bytes) {
+        out = std::list::get(bytes, offset);
+    }
+    return out;
+}
+
+fn le_u32(bytes: List<Integer>, offset: Integer) -> Integer {
+    let b0 = byte_or_zero(bytes, offset);
+    let b1 = byte_or_zero(bytes, offset + 1);
+    let b2 = byte_or_zero(bytes, offset + 2);
+    let b3 = byte_or_zero(bytes, offset + 3);
+    return b0 + b1 * 256 + b2 * 65536 + b3 * 16777216;
+}
+
+// ---------------------------------------------------------------------------
+// Audio formats, magic bytes and upload guards
+// ---------------------------------------------------------------------------
+
+fn audio_formats() -> List<AudioFormatSpec> {
+    let out: List<AudioFormatSpec> = [];
+    std::list::push(out, record AudioFormatSpec {
+        name: "wav",
+        mime: "audio/wav",
+        extensions: ["wav"],
+    });
+    std::list::push(out, record AudioFormatSpec {
+        name: "webm",
+        mime: "audio/webm",
+        extensions: ["webm"],
+    });
+    std::list::push(out, record AudioFormatSpec {
+        name: "mp3",
+        mime: "audio/mpeg",
+        extensions: ["mp3"],
+    });
+    std::list::push(out, record AudioFormatSpec {
+        name: "ogg",
+        mime: "audio/ogg",
+        extensions: ["ogg"],
+    });
+    std::list::push(out, record AudioFormatSpec {
+        name: "flac",
+        mime: "audio/flac",
+        extensions: ["flac"],
+    });
+    return out;
+}
+
+fn audio_format_by_name(name: Text) -> AudioFormatSpec {
+    let no_ext: List<Text> = [];
+    let out = record AudioFormatSpec {
+        name: "unknown",
+        mime: "application/octet-stream",
+        extensions: no_ext,
+    };
+    for spec in audio_formats() {
+        if spec.name == name {
+            out = spec;
+        }
+    }
+    return out;
+}
+
+fn extension_matches_format(format_name: Text, ext: Text) -> Boolean {
+    let out = ext == "";
+    if !out {
+        for candidate in audio_format_by_name(format_name).extensions {
+            if candidate == ext {
+                out = true;
+            }
+        }
+    }
+    return out;
+}
+
+fn extension_supported(ext: Text) -> Boolean {
+    let out = false;
+    for spec in audio_formats() {
+        for candidate in spec.extensions {
+            if candidate == ext {
+                out = true;
+            }
+        }
+    }
+    return out;
+}
+
+// MPEG audio frame sync: 11 set bits + layer bits not 00 (reserved).
+fn mp3_frame_sync(prefix: List<Integer>) -> Boolean {
+    let out = false;
+    if std::list::len(prefix) >= 2 {
+        let b0 = std::list::get(prefix, 0);
+        let b1 = std::list::get(prefix, 1);
+        if b0 == 255 && b1 >= 224 && (b1 / 2) % 4 != 0 {
+            out = true;
+        }
+    }
+    return out;
+}
+
+// RIFF/EBML/OggS/fLaC/ID3/frame-sync sniffing over the leading bytes.
+fn detect_audio_format(prefix: List<Integer>) -> Text {
+    let out = "unknown";
+    let n = std::list::len(prefix);
+    if n >= 12
+        && bytes_at(prefix, 0, [82, 73, 70, 70])
+        && bytes_at(prefix, 8, [87, 65, 86, 69]) {
+        out = "wav";
+    } else if n >= 4 && bytes_at(prefix, 0, [26, 69, 223, 163]) {
+        out = "webm";
+    } else if n >= 4 && bytes_at(prefix, 0, [79, 103, 103, 83]) {
+        out = "ogg";
+    } else if n >= 4 && bytes_at(prefix, 0, [102, 76, 97, 67]) {
+        out = "flac";
+    } else if n >= 3 && bytes_at(prefix, 0, [73, 68, 51]) {
+        out = "mp3";
+    } else if mp3_frame_sync(prefix) {
+        out = "mp3";
+    }
+    return out;
+}
+
+// Duration of a canonical PCM WAV header (RIFF fmt + data at offsets 12/36).
+// Returns -1.0 when the prefix is too short or not canonical; never guesses.
+fn wav_duration_seconds(prefix: List<Integer>) -> Real {
+    let out = -1.0;
+    if std::list::len(prefix) >= 44
+        && bytes_at(prefix, 12, [102, 109, 116, 32])
+        && bytes_at(prefix, 36, [100, 97, 116, 97]) {
+        let byte_rate = le_u32(prefix, 28);
+        let data_size = le_u32(prefix, 40);
+        if byte_rate > 0 && data_size > 0 {
+            out = std::math::to_real(data_size) / std::math::to_real(byte_rate);
+        }
+    }
+    return out;
+}
+
+fn validate_audio_upload(prefix: List<Integer>, filename: Text, byte_size: Integer) -> AudioValidation {
+    let out = record AudioValidation {
+        accepted: false,
+        reason: REASON_EMPTY,
+        format: "unknown",
+        mime: "application/octet-stream",
+        byte_size: byte_size,
+        duration_seconds: -1.0,
+        detail: "Audio payload is empty",
+    };
+    if byte_size <= 0 {
+        // Empty payload keeps REASON_EMPTY / HTTP 400.
+    } else if byte_size > MAX_AUDIO_BYTES {
+        out = record AudioValidation {
+            accepted: false,
+            reason: REASON_TOO_LARGE,
+            format: "unknown",
+            mime: "application/octet-stream",
+            byte_size: byte_size,
+            duration_seconds: -1.0,
+            detail: "Audio payload exceeds " + std::text::from_int(MAX_AUDIO_BYTES) + " bytes",
+        };
+    } else {
+        let detected = detect_audio_format(prefix);
+        let ext = file_extension(filename);
+        if detected == "unknown" {
+            if ext == "" || !extension_supported(ext) {
+                out = record AudioValidation {
+                    accepted: false,
+                    reason: REASON_UNSUPPORTED_FORMAT,
+                    format: "unknown",
+                    mime: "application/octet-stream",
+                    byte_size: byte_size,
+                    duration_seconds: -1.0,
+                    detail: "Unsupported audio format; expected WAV, WebM, MP3, OGG or FLAC",
+                };
+            } else {
+                out = record AudioValidation {
+                    accepted: false,
+                    reason: REASON_INVALID_MAGIC,
+                    format: "unknown",
+                    mime: "application/octet-stream",
+                    byte_size: byte_size,
+                    duration_seconds: -1.0,
+                    detail: "Audio bytes do not match the declared ." + ext + " container",
+                };
+            }
+        } else {
+            let spec = audio_format_by_name(detected);
+            if !extension_matches_format(detected, ext) {
+                out = record AudioValidation {
+                    accepted: false,
+                    reason: REASON_EXTENSION_MISMATCH,
+                    format: detected,
+                    mime: spec.mime,
+                    byte_size: byte_size,
+                    duration_seconds: -1.0,
+                    detail: "File extension '." + ext + "' does not match detected " + detected + " audio",
+                };
+            } else {
+                let duration = -1.0;
+                if detected == "wav" {
+                    duration = wav_duration_seconds(prefix);
+                }
+                if duration > MAX_AUDIO_DURATION_SECONDS {
+                    out = record AudioValidation {
+                        accepted: false,
+                        reason: REASON_TOO_LONG,
+                        format: detected,
+                        mime: spec.mime,
+                        byte_size: byte_size,
+                        duration_seconds: duration,
+                        detail: "WAV duration exceeds " + std::text::from_int(std::math::to_int(MAX_AUDIO_DURATION_SECONDS)) + " seconds",
+                    };
+                } else {
+                    out = record AudioValidation {
+                        accepted: true,
+                        reason: "",
+                        format: detected,
+                        mime: spec.mime,
+                        byte_size: byte_size,
+                        duration_seconds: duration,
+                        detail: "accepted " + detected + " audio",
+                    };
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Language hint, voice resolution and speech chunking
+// ---------------------------------------------------------------------------
+
+// Mirrors resolve_transcription_language: None/empty/"auto"/invalid -> auto.
+// Divergence: Helios has no None, so auto-detect is the "auto" sentinel.
+fn resolve_transcription_language(requested: Text) -> Text {
+    let code = std::text::to_lower(std::text::trim(requested));
+    let out = AUTO_LANGUAGE;
+    if code != "" && code != AUTO_LANGUAGE && std::regex::is_match("^[a-z]{2,3}$", code) {
+        out = code;
+    }
+    return out;
+}
+
+fn language_is_auto(code: Text) -> Boolean {
+    return code == AUTO_LANGUAGE || code == "";
+}
+
+fn resolve_voice(requested: Text, available: List<Text>, default_voice: Text) -> Text {
+    let out = requested;
+    if requested != "" && list_contains(available, requested) {
+        out = requested;
+    } else if list_contains(available, default_voice) {
+        out = default_voice;
+    } else if std::list::len(available) > 0 {
+        out = std::list::get(available, 0);
+    } else if requested == "" {
+        out = default_voice;
+    }
+    return out;
+}
+
+// Mirrors DEFAULT_TTS_VOICE = os.getenv("SYNAP_TTS_VOICE", "em_alex").
+fn default_tts_voice() -> Text with sys {
+    let raw = std::text::trim(std::env::get_or("SYNAP_TTS_VOICE", DEFAULT_SPANISH_VOICE));
+    let out = DEFAULT_SPANISH_VOICE;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn is_sentence_end(token: Text) -> Boolean {
+    return std::text::ends_with(token, ".")
+        || std::text::ends_with(token, "!")
+        || std::text::ends_with(token, "?")
+        || std::text::ends_with(token, "…");
+}
+
+fn is_clause_end(token: Text) -> Boolean {
+    return std::text::ends_with(token, ",")
+        || std::text::ends_with(token, ";")
+        || std::text::ends_with(token, ":");
+}
+
+// Cut offset in UTF-8 bytes: last sentence boundary, then clause boundary,
+// then whitespace inside the window, else the hard window limit. Text is
+// whitespace-collapsed so every gap is a single ASCII space.
+fn speech_cut_point(text: Text, max_chars: Integer) -> Integer {
+    let n = std::text::length(text);
+    let limit = max_chars;
+    if limit > n {
+        limit = n;
+    }
+    let sentence_cut = -1;
+    let clause_cut = -1;
+    let space_cut = -1;
+    let tokens = std::text::split(text, " ");
+    let token_count = std::list::len(tokens);
+    let offset = 0;
+    let i = 0;
+    while i < token_count {
+        let token = std::list::get(tokens, i);
+        let token_end = offset + std::text::length(token);
+        if offset < limit && i + 1 < token_count {
+            let cut = token_end + 1;
+            if cut <= limit {
+                space_cut = cut;
+                if is_sentence_end(token) {
+                    sentence_cut = cut;
+                } else if is_clause_end(token) {
+                    clause_cut = cut;
+                }
+            }
+        }
+        offset = token_end + 1;
+        i = i + 1;
+    }
+    let out = max_chars;
+    if sentence_cut > 0 {
+        out = sentence_cut;
+    } else if clause_cut > 0 {
+        out = clause_cut;
+    } else if space_cut > 0 {
+        out = space_cut;
+    }
+    if out <= 0 {
+        out = max_chars;
+    }
+    return out;
+}
+
+// Mirrors split_speech_chunks. Divergence: max_chars bounds UTF-8 bytes
+// (std::text::length counts bytes), and non-positive max_chars returns an
+// empty list instead of raising ValueError.
+fn split_speech_chunks(text: Text, max_chars: Integer) -> List<Text> {
+    let chunks: List<Text> = [];
+    if max_chars > 0 {
+        let remaining = std::text::trim(std::regex::replace("\\s+", text, " "));
+        while std::text::length(remaining) > max_chars {
+            let cut = speech_cut_point(remaining, max_chars);
+            let chunk = std::text::trim(std::text::slice(remaining, 0, cut));
+            if chunk != "" {
+                std::list::push(chunks, chunk);
+            }
+            let rest = std::text::slice(remaining, cut, std::text::length(remaining));
+            remaining = std::text::trim(rest);
+        }
+        if remaining != "" {
+            std::list::push(chunks, remaining);
+        }
+    }
+    return chunks;
+}
+
+// ---------------------------------------------------------------------------
+// TTS speech normalization (port of AudioEngine.normalize_for_speech)
+// ---------------------------------------------------------------------------
+
+fn host_before_path(rest: Text) -> Text {
+    let out = rest;
+    match std::text::index_of(rest, "/") {
+        case Ok(pos): { out = std::text::slice(rest, 0, pos); }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn first_host_label(host: Text) -> Text {
+    let out = host;
+    match std::text::index_of(host, ".") {
+        case Ok(dot): { out = std::text::slice(host, 0, dot); }
+        case Error(_): { }
+    }
+    return out;
+}
+
+// Spoken replacement for a bare URL, same domain rules as the Python engine.
+fn clean_url_spoken(url: Text) -> Text {
+    let lower = std::text::to_lower(url);
+    let out = "la web";
+    if std::text::contains(lower, "smn.gob.ar") {
+        out = "el sitio del Servicio Meteorológico";
+    } else if std::text::contains(lower, "open-meteo") {
+        out = "el reporte meteorológico";
+    } else if std::text::contains(lower, "github.com") {
+        out = "GitHub";
+    } else if std::text::contains(lower, "wikipedia.org") {
+        out = "Wikipedia";
+    } else {
+        match std::text::index_of(lower, "://") {
+            case Ok(scheme_end): {
+                let rest = std::text::slice(lower, scheme_end + 3, std::text::length(lower));
+                let host = host_before_path(rest);
+                let trimmed = host;
+                if std::text::starts_with(host, "www.") {
+                    trimmed = std::text::slice(host, 4, std::text::length(host));
+                }
+                let label = first_host_label(trimmed);
+                if label != "" {
+                    let head = std::text::to_upper(std::text::slice(label, 0, 1));
+                    let tail = std::text::slice(label, 1, std::text::length(label));
+                    out = "la web de " + head + tail;
+                }
+            }
+            case Error(_): { }
+        }
+    }
+    return out;
+}
+
+fn next_url_start(text: Text, start_offset: Integer) -> Integer {
+    let out = -1;
+    match std::text::index_of_from(text, "https://", start_offset) {
+        case Ok(pos): { out = pos; }
+        case Error(_): { }
+    }
+    match std::text::index_of_from(text, "http://", start_offset) {
+        case Ok(pos): {
+            if out < 0 || pos < out {
+                out = pos;
+            }
+        }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn url_token_end(text: Text, start_offset: Integer) -> Integer {
+    let out = std::text::length(text);
+    let rest = std::text::slice(text, start_offset, std::text::length(text));
+    match std::regex::find("\\s", rest) {
+        case Ok(space): {
+            match std::text::index_of(rest, space) {
+                case Ok(pos): { out = start_offset + pos; }
+                case Error(_): { }
+            }
+        }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn drop_suffix(text: Text, suffix: Text) -> Text {
+    let out = text;
+    if std::text::ends_with(text, suffix) {
+        out = std::text::slice(text, 0, std::text::length(text) - std::text::length(suffix));
+    }
+    return out;
+}
+
+// Consume the optional "en " / "en el enlace " prefix the Python regex
+// includes in the URL match.
+fn strip_url_prefix(text: Text) -> Text {
+    let out = drop_suffix(text, "en el enlace ");
+    if out == text {
+        out = drop_suffix(text, "en ");
+    }
+    return out;
+}
+
+fn replace_bare_urls(text: Text) -> Text {
+    let out = "";
+    let n = std::text::length(text);
+    let i = 0;
+    while i < n {
+        let start = next_url_start(text, i);
+        if start < 0 {
+            out = out + std::text::slice(text, i, n);
+            i = n;
+        } else {
+            out = strip_url_prefix(out + std::text::slice(text, i, start));
+            let stop = url_token_end(text, start);
+            let url = std::text::slice(text, start, stop);
+            out = out + "en " + clean_url_spoken(url);
+            i = stop;
+        }
+    }
+    return std::regex::replace("\\ben\\s+en\\b", out, "en");
+}
+
+// Mirrors AudioEngine.normalize_for_speech. Rust-regex syntax is used
+// directly (inline (?i), captures as $1); the bare-URL domain callback is a
+// deterministic scanner because std::regex has no replacement callback.
+fn normalize_for_speech(text: Text) -> Text {
+    let clean = std::regex::replace(
+        "```[\\s\\S]*?```",
+        text,
+        "El detalle de código podés verlo en la tarjeta en pantalla."
+    );
+    let folded = std::regex::replace("`([^`]+)`", clean, "$1");
+    let links = std::regex::replace("\\[([^\\]]+)\\]\\(https?://[^\\)]+\\)", folded, "$1");
+    let urls = replace_bare_urls(links);
+    let units = std::regex::replace("(\\d+(?:\\.\\d+)?)\\s*°\\s*C\\b", urls, "$1 grados");
+    let percent = std::regex::replace("(\\d+)\\s*%", units, "$1 por ciento");
+    let caba = std::regex::replace("\\bCABA\\b", percent, "Caba");
+    let smn = std::regex::replace("\\bSMN\\b", caba, "Servicio Meteorológico");
+    let prob = std::regex::replace("(?i)\\bprob\\.\\s*", smn, "probabilidad de ");
+    let mins = std::regex::replace("(?i)\\bm[ií]n(?:\\.|\\b)\\s*", prob, "mínima de ");
+    let maxs = std::regex::replace("(?i)\\bm[aá]x(?:\\.|\\b)\\s*", mins, "máxima de ");
+    let bullets = std::regex::replace("[•\\*\\-]\\s*", maxs, "");
+    let slashes = std::regex::replace("\\s*/\\s*", bullets, ", ");
+    let parens = std::regex::replace("\\(([^)]+)\\)", slashes, ", $1, ");
+    let symbols = std::regex::replace("[\\*_#~│─╭╰\\[\\]\\<\\>|]", parens, "");
+    let doubled = std::regex::replace(",\\s*,+", symbols, ",");
+    let spaced = std::regex::replace("\\s+([,\\.!?:;])", doubled, "$1");
+    let single = std::regex::replace("\\s+", spaced, " ");
+    return std::text::trim(single);
+}
+
+// ---------------------------------------------------------------------------
+// STT backend specs, readiness probes
+// ---------------------------------------------------------------------------
+
+fn stt_backends() -> List<SttBackendSpec> {
+    let out: List<SttBackendSpec> = [];
+    std::list::push(out, record SttBackendSpec {
+        name: "faster_whisper",
+        model_ref: DEFAULT_WHISPER_MODEL,
+        variant: "Whisper tiny (CTranslate2 int8)",
+        runtime: "faster-whisper",
+        device: "cpu",
+        quantization: "int8",
+        per_language_pack: false,
+        min_pack_mib: 0.0,
+        max_pack_mib: 0.0,
+        is_default: true,
+        detail: "Default STT backend: CTranslate2 Whisper tiny on the CPU pool (int8, 4 threads), mirroring DEFAULT_WHISPER_MODEL in src/sensory/audio_engine.py.",
+    });
+    std::list::push(out, record SttBackendSpec {
+        name: "tinyasr",
+        model_ref: "TelegramMessenger/TinyASR",
+        variant: "INT4 Zipformer",
+        runtime: "tinyasr",
+        device: "cpu",
+        quantization: "int4",
+        per_language_pack: true,
+        min_pack_mib: 30.0,
+        max_pack_mib: 38.0,
+        is_default: false,
+        detail: "Candidate replacement for faster-whisper: INT4 Zipformer language packs of ~30-38 MiB, off-GPU. Weights are not shipped; readiness stays 503 until a language pack is installed.",
+    });
+    return out;
+}
+
+fn canonical_stt_name(raw: Text) -> Text {
+    let key = std::text::to_lower(std::text::trim(raw));
+    let out = key;
+    if key == "" || key == "auto" {
+        out = "faster_whisper";
+    } else if key == "faster-whisper" || key == "whisper" {
+        out = "faster_whisper";
+    } else if key == "tiny_asr" {
+        out = "tinyasr";
+    }
+    return out;
+}
+
+fn resolve_stt_backend(raw: Text) -> Result<SttBackendSpec, Text> {
+    let name = canonical_stt_name(raw);
+    let out: Result<SttBackendSpec, Text> = Error(
+        "unknown STT backend '" + raw + "'; expected faster_whisper or tinyasr"
+    );
+    for spec in stt_backends() {
+        if spec.name == name {
+            out = Ok(spec);
+        }
+    }
+    return out;
+}
+
+// Honest readiness: weights present -> 200, absent -> 503. No fake output.
+fn stt_readiness(spec: SttBackendSpec, weights_present: Boolean) -> BackendReadiness {
+    let out = record BackendReadiness {
+        backend: spec.name,
+        available: false,
+        status_code: 503,
+        detail: spec.name + " weights missing for " + spec.model_ref + "; transcription unavailable (no fake transcription)",
+    };
+    if weights_present {
+        out = record BackendReadiness {
+            backend: spec.name,
+            available: true,
+            status_code: 200,
+            detail: spec.name + " weights present for " + spec.model_ref,
+        };
+    }
+    return out;
+}
+
+fn stt_readiness_named(raw: Text, weights_present: Boolean) -> BackendReadiness {
+    let out = record BackendReadiness {
+        backend: raw,
+        available: false,
+        status_code: 400,
+        detail: "unknown STT backend '" + raw + "'; expected faster_whisper or tinyasr",
+    };
+    match resolve_stt_backend(raw) {
+        case Ok(spec): {
+            out = stt_readiness(spec, weights_present);
+        }
+        case Error(reason): {
+            out = record BackendReadiness {
+                backend: raw,
+                available: false,
+                status_code: 400,
+                detail: reason,
+            };
+        }
+    }
+    return out;
+}
+
+// Kokoro TTS readiness: both the ONNX model and the voices bundle are
+// required; a missing file is a 503 with the actionable voice-extras hint.
+fn tts_readiness(kokoro_model_present: Boolean, voices_present: Boolean) -> BackendReadiness {
+    let out = record BackendReadiness {
+        backend: "kokoro",
+        available: false,
+        status_code: 503,
+        detail: "Kokoro voice models are missing",
+    };
+    if kokoro_model_present && voices_present {
+        out = record BackendReadiness {
+            backend: "kokoro",
+            available: true,
+            status_code: 200,
+            detail: "Kokoro ONNX voice weights present",
+        };
+    } else {
+        let missing = "";
+        if !kokoro_model_present {
+            missing = DEFAULT_KOKORO_MODEL;
+        }
+        if !voices_present {
+            if missing != "" {
+                missing = missing + ", ";
+            }
+            missing = missing + DEFAULT_KOKORO_VOICES;
+        }
+        out = record BackendReadiness {
+            backend: "kokoro",
+            available: false,
+            status_code: 503,
+            detail: "Kokoro voice models are missing: " + missing + ". " + VOICE_EXTRAS_HINT,
+        };
+    }
+    return out;
+}
+
+fn tts_readiness_at(kokoro_model_path: Text, kokoro_voices_path: Text) -> BackendReadiness with fs {
+    let model_ok = kokoro_model_path != "" && std::filesystem::exists(kokoro_model_path);
+    let voices_ok = kokoro_voices_path != "" && std::filesystem::exists(kokoro_voices_path);
+    return tts_readiness(model_ok, voices_ok);
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_resolve_transcription_language_hints() -> Boolean {
+    return resolve_transcription_language("") == "auto"
+        && resolve_transcription_language("auto") == "auto"
+        && resolve_transcription_language("  AUTO  ") == "auto"
+        && resolve_transcription_language("ES") == "es"
+        && resolve_transcription_language(" en ") == "en"
+        && resolve_transcription_language("pt-br") == "auto"
+        && resolve_transcription_language("spanish") == "auto"
+        && resolve_transcription_language("x") == "auto"
+        && language_is_auto("auto")
+        && !language_is_auto("es");
+}
+
+fn test_resolve_voice_prefers_request_then_default() -> Boolean {
+    let available = ["af_heart", "em_alex", "es_female"];
+    let empty: List<Text> = [];
+    return resolve_voice("es_female", available, "em_alex") == "es_female"
+        && resolve_voice("missing", available, "em_alex") == "em_alex"
+        && resolve_voice("", available, "missing") == "af_heart"
+        && resolve_voice("", empty, "em_alex") == "em_alex"
+        && resolve_voice("", available, "em_alex") == "em_alex";
+}
+
+fn test_split_speech_chunks_prefers_sentence_boundaries() -> Boolean {
+    let text = "Primera oración corta. Segunda oración un poco más larga, con coma. Tercera.";
+    let chunks = split_speech_chunks(text, 40);
+    let all_bounded = true;
+    let joined = "";
+    for chunk in chunks {
+        if std::text::length(chunk) > 40 {
+            all_bounded = false;
+        }
+        joined = joined + chunk;
+    }
+    let compact_joined = std::regex::replace("\\s+", joined, "");
+    let compact_source = std::regex::replace("\\s+", text, "");
+    return std::list::len(chunks) >= 2
+        && all_bounded
+        && std::list::get(chunks, 0) == "Primera oración corta."
+        && compact_joined == compact_source;
+}
+
+fn test_split_speech_chunks_never_loops_on_long_words() -> Boolean {
+    let chunks = split_speech_chunks("xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx", 10);
+    let out = std::list::len(chunks) == 10;
+    if out {
+        for chunk in chunks {
+            if chunk != "xxxxxxxxxx" {
+                out = false;
+            }
+        }
+    }
+    return out;
+}
+
+fn test_split_speech_chunks_rejects_non_positive_limit() -> Boolean {
+    let empty: List<Text> = [];
+    let chunks = split_speech_chunks("hola mundo", 0);
+    let negative = split_speech_chunks("hola mundo", -5);
+    return std::list::len(chunks) == 0 && std::list::len(negative) == 0 && std::list::len(empty) == 0;
+}
+
+fn test_normalize_for_speech_urls() -> Boolean {
+    let smn = normalize_for_speech("El pronóstico se encuentra en https://www.smn.gob.ar/pronostico.");
+    let meteo = normalize_for_speech("Revisa https://open-meteo.com/v1 para los detalles.");
+    let linked = normalize_for_speech("Accede al [Servicio Meteorológico Nacional](https://www.smn.gob.ar).");
+    let github = normalize_for_speech("Mira https://github.com/org/repo");
+    let generic = normalize_for_speech("Ver https://www.ejemplo.com/pagina");
+    return !std::text::contains(smn, "https")
+        && std::text::contains(smn, "Servicio Meteorológico")
+        && !std::text::contains(meteo, "https")
+        && std::text::contains(meteo, "reporte meteorológico")
+        && linked == "Accede al Servicio Meteorológico Nacional."
+        && std::text::contains(github, "GitHub")
+        && std::text::contains(generic, "la web de Ejemplo");
+}
+
+fn test_normalize_for_speech_units_and_bullets() -> Boolean {
+    let sample = "Según el reporte para Belgrano, CABA:\n• Viernes: Mín 19.5°C / Máx 29.5°C (prob. lluvia 0%)\n• Sábado: Mín 21°C / Máx 31°C (prob. lluvia 10%)";
+    let res = normalize_for_speech(sample);
+    return !std::text::contains(res, "•")
+        && !std::text::contains(res, "°C")
+        && std::text::contains(res, "grados")
+        && std::text::contains(res, "por ciento")
+        && std::text::contains(res, "Caba")
+        && std::text::contains(res, "mínima de")
+        && std::text::contains(res, "máxima de")
+        && std::text::contains(res, "probabilidad de lluvia 0 por ciento");
+}
+
+fn test_normalize_for_speech_code_blocks_and_links() -> Boolean {
+    let sample = "Aquí está el script:\n```python\nimport os\nprint('hola')\n```\nEso es todo.";
+    let res = normalize_for_speech(sample);
+    let inline = normalize_for_speech("Usa `synap` ahora");
+    return !std::text::contains(res, "import os")
+        && std::text::contains(res, "pantalla")
+        && std::text::contains(inline, "Usa synap ahora");
+}
+
+fn test_detect_audio_format_magic_bytes() -> Boolean {
+    let wav: List<Integer> = [82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69];
+    let webm: List<Integer> = [26, 69, 223, 163, 0];
+    let ogg: List<Integer> = [79, 103, 103, 83, 0];
+    let flac: List<Integer> = [102, 76, 97, 67, 0];
+    let id3: List<Integer> = [73, 68, 51, 4];
+    let sync: List<Integer> = [255, 251, 144, 0];
+    let unknown: List<Integer> = [1, 2, 3, 4];
+    let short: List<Integer> = [];
+    return detect_audio_format(wav) == "wav"
+        && detect_audio_format(webm) == "webm"
+        && detect_audio_format(ogg) == "ogg"
+        && detect_audio_format(flac) == "flac"
+        && detect_audio_format(id3) == "mp3"
+        && detect_audio_format(sync) == "mp3"
+        && detect_audio_format(unknown) == "unknown"
+        && detect_audio_format(short) == "unknown";
+}
+
+fn test_file_extension_handles_case_and_paths() -> Boolean {
+    return file_extension("clip.WAV") == "wav"
+        && file_extension("dir.v1/clip.mp3") == "mp3"
+        && file_extension("noext") == ""
+        && file_extension(".wav") == ""
+        && file_extension("path/with.dots/photo.JPEG") == "jpeg";
+}
+
+fn set_le32(bytes: List<Integer>, offset: Integer, value: Integer) {
+    std::list::set(bytes, offset, value % 256);
+    std::list::set(bytes, offset + 1, (value / 256) % 256);
+    std::list::set(bytes, offset + 2, (value / 65536) % 256);
+    std::list::set(bytes, offset + 3, (value / 16777216) % 256);
+}
+
+fn wav_header(byte_rate: Integer, data_size: Integer) -> List<Integer> {
+    let bytes = std::list::repeat(44, 0);
+    std::list::set(bytes, 0, 82);
+    std::list::set(bytes, 1, 73);
+    std::list::set(bytes, 2, 70);
+    std::list::set(bytes, 3, 70);
+    std::list::set(bytes, 8, 87);
+    std::list::set(bytes, 9, 65);
+    std::list::set(bytes, 10, 86);
+    std::list::set(bytes, 11, 69);
+    std::list::set(bytes, 12, 102);
+    std::list::set(bytes, 13, 109);
+    std::list::set(bytes, 14, 116);
+    std::list::set(bytes, 15, 32);
+    std::list::set(bytes, 36, 100);
+    std::list::set(bytes, 37, 97);
+    std::list::set(bytes, 38, 116);
+    std::list::set(bytes, 39, 97);
+    set_le32(bytes, 28, byte_rate);
+    set_le32(bytes, 40, data_size);
+    return bytes;
+}
+
+fn test_validate_audio_upload_accepts_supported_containers() -> Boolean {
+    let wav = wav_header(16000, 16000);
+    let accepted = validate_audio_upload(wav, "clip.wav", 44);
+    let no_ext = validate_audio_upload(wav, "clip", 44);
+    let mp3_ok = validate_audio_upload([73, 68, 51, 4], "voice.MP3", 128);
+    let entry = validate_audio_upload([102, 76, 97, 67, 0], "song.flac", 900);
+    return accepted.accepted
+        && accepted.reason == ""
+        && accepted.format == "wav"
+        && accepted.mime == "audio/wav"
+        && std::math::fabs(accepted.duration_seconds - 1.0) < 0.0001
+        && no_ext.accepted
+        && no_ext.format == "wav"
+        && mp3_ok.accepted
+        && mp3_ok.mime == "audio/mpeg"
+        && entry.accepted
+        && entry.mime == "audio/flac";
+}
+
+fn test_validate_audio_upload_maps_rejections() -> Boolean {
+    let empty: List<Integer> = [];
+    let junk: List<Integer> = [1, 2, 3, 4];
+    let wav = wav_header(16000, 16000);
+    let empty_v = validate_audio_upload(empty, "", 0);
+    let large_v = validate_audio_upload(wav, "clip.wav", MAX_AUDIO_BYTES + 1);
+    let unsupported_v = validate_audio_upload(junk, "clip.txt", 10);
+    let invalid_magic_v = validate_audio_upload(junk, "clip.wav", 10);
+    let mismatch_v = validate_audio_upload(wav, "clip.mp3", 44);
+    return !empty_v.accepted
+        && empty_v.reason == REASON_EMPTY
+        && !large_v.accepted
+        && large_v.reason == REASON_TOO_LARGE
+        && !unsupported_v.accepted
+        && unsupported_v.reason == REASON_UNSUPPORTED_FORMAT
+        && !invalid_magic_v.accepted
+        && invalid_magic_v.reason == REASON_INVALID_MAGIC
+        && !mismatch_v.accepted
+        && mismatch_v.reason == REASON_EXTENSION_MISMATCH;
+}
+
+fn test_validate_audio_upload_guards_duration() -> Boolean {
+    let long_wav = wav_header(16000, 16000 * 601);
+    let long_v = validate_audio_upload(long_wav, "long.wav", 44);
+    let short_wav = wav_header(16000, 16000 * 10);
+    let short_v = validate_audio_upload(short_wav, "short.wav", 44);
+    let truncated: List<Integer> = [82, 73, 70, 70, 0, 0, 0, 0, 87, 65, 86, 69];
+    return !long_v.accepted
+        && long_v.reason == REASON_TOO_LONG
+        && std::math::fabs(long_v.duration_seconds - 601.0) < 0.001
+        && short_v.accepted
+        && std::math::fabs(short_v.duration_seconds - 10.0) < 0.001
+        && wav_duration_seconds(truncated) == -1.0;
+}
+
+fn test_audio_format_specs_and_extensions() -> Boolean {
+    let unknown = audio_format_by_name("nope");
+    return std::list::len(audio_formats()) == 5
+        && audio_format_by_name("ogg").mime == "audio/ogg"
+        && unknown.name == "unknown"
+        && unknown.mime == "application/octet-stream"
+        && std::list::len(unknown.extensions) == 0
+        && extension_matches_format("wav", "wav")
+        && extension_matches_format("wav", "")
+        && !extension_matches_format("wav", "mp3")
+        && extension_supported("flac")
+        && !extension_supported("txt");
+}
+
+fn test_stt_backends_include_tinyasr_candidate() -> Boolean {
+    let default_spec = stt_backends();
+    let whisper_ok = false;
+    let tiny_ok = false;
+    for spec in default_spec {
+        if spec.name == "faster_whisper" && spec.is_default && spec.model_ref == DEFAULT_WHISPER_MODEL {
+            whisper_ok = true;
+        }
+        if spec.name == "tinyasr" {
+            tiny_ok = spec.model_ref == "TelegramMessenger/TinyASR"
+                && spec.quantization == "int4"
+                && std::text::contains(spec.variant, "Zipformer")
+                && spec.per_language_pack
+                && spec.device == "cpu"
+                && !spec.is_default
+                && spec.min_pack_mib == 30.0
+                && spec.max_pack_mib == 38.0;
+        }
+    }
+    return std::list::len(default_spec) == 2 && whisper_ok && tiny_ok;
+}
+
+fn test_resolve_stt_backend_aliases_and_errors() -> Boolean {
+    let empty: List<Integer> = [];
+    let from_empty = match resolve_stt_backend("") {
+        case Ok(spec): spec.name;
+        case Error(_): "err";
+    };
+    let from_auto = match resolve_stt_backend("auto") {
+        case Ok(spec): spec.name;
+        case Error(_): "err";
+    };
+    let from_alias = match resolve_stt_backend(" Faster-Whisper ") {
+        case Ok(spec): spec.name;
+        case Error(_): "err";
+    };
+    let from_tiny = match resolve_stt_backend("TINY_ASR") {
+        case Ok(spec): spec.name;
+        case Error(_): "err";
+    };
+    let from_unknown = match resolve_stt_backend("nope") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    return std::list::len(empty) == 0
+        && from_empty == "faster_whisper"
+        && from_auto == "faster_whisper"
+        && from_alias == "faster_whisper"
+        && from_tiny == "tinyasr"
+        && std::text::contains(from_unknown, "unknown STT backend");
+}
+
+fn test_readiness_is_honest_about_missing_weights() -> Boolean {
+    let spec = match resolve_stt_backend("tinyasr") {
+        case Ok(found): found;
+        case Error(_): record SttBackendSpec {
+            name: "tinyasr",
+            model_ref: "TelegramMessenger/TinyASR",
+            variant: "INT4 Zipformer",
+            runtime: "tinyasr",
+            device: "cpu",
+            quantization: "int4",
+            per_language_pack: true,
+            min_pack_mib: 30.0,
+            max_pack_mib: 38.0,
+            is_default: false,
+            detail: "",
+        };
+    };
+    let missing = stt_readiness(spec, false);
+    let ready = stt_readiness(spec, true);
+    let named_missing = stt_readiness_named("tinyasr", false);
+    let named_unknown = stt_readiness_named("bogus", true);
+    let tts_missing = tts_readiness(false, true);
+    let tts_ready = tts_readiness(true, true);
+    return !missing.available
+        && missing.status_code == 503
+        && std::text::contains(missing.detail, "no fake transcription")
+        && ready.available
+        && ready.status_code == 200
+        && !named_missing.available
+        && named_missing.status_code == 503
+        && !named_unknown.available
+        && named_unknown.status_code == 400
+        && !tts_missing.available
+        && tts_missing.status_code == 503
+        && std::text::contains(tts_missing.detail, "Kokoro")
+        && std::text::contains(tts_missing.detail, "kokoro-v1.0.onnx")
+        && std::text::contains(tts_missing.detail, "synap[voice]")
+        && tts_ready.available
+        && tts_ready.status_code == 200;
+}
