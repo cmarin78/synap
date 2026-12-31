@@ -1,0 +1,774 @@
+// indexer.hl — pure chunking, line-range inspection, deterministic document
+// IDs and in-memory search helpers for src/workspace/indexing.
+//
+// Mirrors _build_line_chunks, the code symbol chunk headers, inspect line
+// numbering and the two-stage candidate prefilter of the workspace indexer.
+// std::search provides the roaring bitmaps and BM25 keyword index; no
+// filesystem or DuckDB effects live here. Tabular profiling, PDF extraction
+// and AST parsing remain in the effectful layer.
+
+struct Chunk {
+    file: Text,
+    modality: Text,
+    start_line: Integer,
+    end_line: Integer,
+    text: Text,
+}
+
+struct LineInspection {
+    total_lines: Integer,
+    start_line: Integer,
+    end_line: Integer,
+    lines_returned: Integer,
+    content: Text,
+}
+
+struct SymbolSpan {
+    name: Text,
+    kind: Text,
+    start_line: Integer,
+    end_line: Integer,
+    signature: Text,
+}
+
+fn chunk_max_chars() -> Integer {
+    return 1400;
+}
+
+fn chunk_overlap_lines() -> Integer {
+    return 4;
+}
+
+fn max_line_chunks() -> Integer {
+    return 60;
+}
+
+fn max_code_chunks() -> Integer {
+    return 100;
+}
+
+fn max_inspect_lines() -> Integer {
+    return 150;
+}
+
+fn list_contains_text(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn is_heading_line(line: Text) -> Boolean {
+    let trimmed = std::text::trim(line);
+    return std::text::starts_with(trimmed, "# ")
+        || std::text::starts_with(trimmed, "## ")
+        || std::text::starts_with(trimmed, "### ");
+}
+
+fn chunk_header(rel_path: Text, start_line: Integer, end_line: Integer) -> Text {
+    return "[" + rel_path + " L" + std::text::from_int(start_line)
+        + "-L" + std::text::from_int(end_line) + "]\n";
+}
+
+// Sliding-window chunks with exact line numbers (mirrors _build_line_chunks).
+fn build_line_chunks(lines: List<Text>, rel_path: Text, modality: Text) -> List<Chunk> {
+    let chunks: List<Chunk> = [];
+    if std::list::len(lines) == 0 {
+        return chunks;
+    }
+    let current_lines: List<Text> = [];
+    let current_chars = 0;
+    let start_line = 1;
+    let count = std::list::len(lines);
+    let idx = 1;
+    let stopped = false;
+    while idx <= count && !stopped {
+        let line = std::list::get(lines, idx - 1);
+        let heading = modality == "text" && is_heading_line(line);
+        if std::list::len(current_lines) > 0
+            && (current_chars + std::text::length(line) > chunk_max_chars()
+                || (heading && current_chars > 300)) {
+            let body = std::text::trim(std::text::join(current_lines, "\n"));
+            if body != "" {
+                std::list::push(chunks, record Chunk {
+                    file: rel_path,
+                    modality: modality,
+                    start_line: start_line,
+                    end_line: idx - 1,
+                    text: chunk_header(rel_path, start_line, idx - 1) + body,
+                });
+            }
+            let overlap: List<Text> = [];
+            let current_count = std::list::len(current_lines);
+            if current_count > chunk_overlap_lines() {
+                let j = current_count - chunk_overlap_lines();
+                while j < current_count {
+                    std::list::push(overlap, std::list::get(current_lines, j));
+                    j = j + 1;
+                }
+            }
+            start_line = idx - std::list::len(overlap);
+            if start_line < 1 {
+                start_line = 1;
+            }
+            current_lines = overlap;
+            current_chars = 0;
+            for item in current_lines {
+                current_chars = current_chars + std::text::length(item) + 1;
+            }
+        }
+        std::list::push(current_lines, line);
+        current_chars = current_chars + std::text::length(line) + 1;
+        if std::list::len(chunks) >= max_line_chunks() {
+            stopped = true;
+        }
+        idx = idx + 1;
+    }
+    if std::list::len(current_lines) > 0 && std::list::len(chunks) < max_line_chunks() {
+        let body = std::text::trim(std::text::join(current_lines, "\n"));
+        if body != "" {
+            std::list::push(chunks, record Chunk {
+                file: rel_path,
+                modality: modality,
+                start_line: start_line,
+                end_line: count,
+                text: chunk_header(rel_path, start_line, count) + body,
+            });
+        }
+    }
+    return chunks;
+}
+
+// -- symbol-aware code chunks ----------------------------------------------
+
+fn sort_symbols(symbols: List<SymbolSpan>) -> List<SymbolSpan> {
+    let sorted: List<SymbolSpan> = [];
+    for symbol in symbols {
+        std::list::push(sorted, symbol);
+    }
+    let count = std::list::len(sorted);
+    let a = 0;
+    while a < count {
+        let b = a + 1;
+        while b < count {
+            let left = std::list::get(sorted, a);
+            let right = std::list::get(sorted, b);
+            let swap = false;
+            if right.start_line < left.start_line {
+                swap = true;
+            } else if right.start_line == left.start_line && right.end_line < left.end_line {
+                swap = true;
+            }
+            if swap {
+                std::list::set(sorted, a, right);
+                std::list::set(sorted, b, left);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    return sorted;
+}
+
+fn symbol_label(symbol: SymbolSpan) -> Text {
+    let out = symbol.kind + " " + symbol.name;
+    if symbol.signature != "" {
+        out = symbol.kind + " " + symbol.signature;
+    }
+    return out;
+}
+
+fn build_symbol_chunks(lines: List<Text>, rel_path: Text, symbols: List<SymbolSpan>, max_chars: Integer) -> List<Chunk> {
+    let chunks: List<Chunk> = [];
+    let total_lines = std::list::len(lines);
+    if total_lines == 0 {
+        return chunks;
+    }
+    if std::list::len(symbols) == 0 {
+        return build_line_chunks(lines, rel_path, "code");
+    }
+    let limit_chars = max_chars;
+    if limit_chars <= 0 {
+        limit_chars = chunk_max_chars();
+    }
+    let sorted = sort_symbols(symbols);
+    for symbol in sorted {
+        if std::list::len(chunks) < max_code_chunks() {
+            let start_line = symbol.start_line;
+            let stop_line = symbol.end_line;
+            let safe_start = start_line;
+            if safe_start < 1 {
+                safe_start = 1;
+            }
+            let safe_stop = stop_line;
+            if safe_stop > total_lines {
+                safe_stop = total_lines;
+            }
+            if safe_start <= safe_stop && safe_start <= total_lines {
+                let body_lines: List<Text> = [];
+                let k = safe_start;
+                while k <= safe_stop {
+                    std::list::push(body_lines, std::list::get(lines, k - 1));
+                    k = k + 1;
+                }
+                let body = std::text::trim(std::text::join(body_lines, "\n"));
+                if body != "" {
+                    let label = symbol_label(symbol);
+                    if std::text::length(body) <= limit_chars {
+                        std::list::push(chunks, record Chunk {
+                            file: rel_path,
+                            modality: "code",
+                            start_line: safe_start,
+                            end_line: safe_stop,
+                            text: "[" + rel_path + " L" + std::text::from_int(safe_start)
+                                + "-L" + std::text::from_int(safe_stop) + " " + label + "]\n" + body,
+                        });
+                    } else {
+                        let part_start = safe_start;
+                        let part_num = 1;
+                        let idx = safe_start;
+                        let part_body = "";
+                        let part_chars = 0;
+                        let current_part = part_num;
+                        while idx <= safe_stop && std::list::len(chunks) < max_code_chunks() {
+                            let line = std::list::get(lines, idx - 1);
+                            let line_chars = std::text::length(line) + 1;
+                            if part_body != "" && part_chars + line_chars > limit_chars {
+                                std::list::push(chunks, record Chunk {
+                                    file: rel_path,
+                                    modality: "code",
+                                    start_line: part_start,
+                                    end_line: idx - 1,
+                                    text: "[" + rel_path + " L" + std::text::from_int(part_start)
+                                        + "-L" + std::text::from_int(idx - 1) + " " + label
+                                        + " (part " + std::text::from_int(current_part) + ")]\n"
+                                        + std::text::trim(part_body),
+                                });
+                                current_part = current_part + 1;
+                                part_start = idx;
+                                part_body = "";
+                                part_chars = 0;
+                            }
+                            if std::list::len(chunks) < max_code_chunks() {
+                                if part_body != "" {
+                                    part_body = part_body + "\n";
+                                }
+                                part_body = part_body + line;
+                                part_chars = part_chars + line_chars;
+                                idx = idx + 1;
+                            }
+                        }
+                        if part_body != "" && std::list::len(chunks) < max_code_chunks() {
+                            std::list::push(chunks, record Chunk {
+                                file: rel_path,
+                                modality: "code",
+                                start_line: part_start,
+                                end_line: idx - 1,
+                                text: "[" + rel_path + " L" + std::text::from_int(part_start)
+                                    + "-L" + std::text::from_int(idx - 1) + " " + label
+                                    + " (part " + std::text::from_int(current_part) + ")]\n"
+                                    + std::text::trim(part_body),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return chunks;
+}
+
+// -- deterministic document ids --------------------------------------------
+
+fn hex_value(ch: Text) -> Integer {
+    let out = 0;
+    match std::text::index_of("0123456789abcdef", ch) {
+        case Ok(index): { out = index; }
+        case Error(_): { out = 0; }
+    }
+    return out;
+}
+
+// Stable 31-bit positive identifier from path + line range via BLAKE3.
+fn document_id(rel_path: Text, start_line: Integer, end_line: Integer) -> Integer {
+    let key = rel_path + ":" + std::text::from_int(start_line) + "-" + std::text::from_int(end_line);
+    let digest = std::crypto::blake3(key);
+    let hash = 0;
+    let i = 0;
+    while i < 8 {
+        hash = hash * 16 + hex_value(std::text::slice(digest, i, i + 1));
+        i = i + 1;
+    }
+    hash = hash % 2147483647;
+    if hash <= 0 {
+        hash = 1;
+    }
+    return hash;
+}
+
+fn chunk_document_id(chunk: Chunk) -> Integer {
+    return document_id(chunk.file, chunk.start_line, chunk.end_line);
+}
+
+fn document_ids(chunks: List<Chunk>) -> List<Integer> {
+    let out: List<Integer> = [];
+    for chunk in chunks {
+        std::list::push(out, chunk_document_id(chunk));
+    }
+    return out;
+}
+
+// -- line-range inspection --------------------------------------------------
+
+fn pad4(value: Integer) -> Text {
+    let digits = std::text::from_int(value);
+    let out = digits;
+    if value >= 0 && value < 10 {
+        out = "000" + digits;
+    } else if value >= 10 && value < 100 {
+        out = "00" + digits;
+    } else if value >= 100 && value < 1000 {
+        out = "0" + digits;
+    }
+    return out;
+}
+
+fn numbered_line(line_no: Integer, line_text: Text) -> Text {
+    return "L" + pad4(line_no) + ": " + line_text;
+}
+
+fn inspect_lines(lines: List<Text>, start_line: Integer, end_line: Integer) -> LineInspection {
+    let total = std::list::len(lines);
+    let req_start = start_line;
+    if req_start < 1 {
+        req_start = 1;
+    }
+    let req_end = end_line;
+    if req_end < req_start {
+        req_end = req_start;
+    }
+    if req_end - req_start + 1 > max_inspect_lines() {
+        req_end = req_start + max_inspect_lines() - 1;
+    }
+    let cap_start = total;
+    if cap_start < 1 {
+        cap_start = 1;
+    }
+    let actual_start = req_start;
+    if actual_start > cap_start {
+        actual_start = cap_start;
+    }
+    let actual_end = req_end;
+    if actual_end > total {
+        actual_end = total;
+    }
+    let content = "";
+    let returned = 0;
+    if total > 0 && actual_start <= actual_end {
+        let line_no = actual_start;
+        while line_no <= actual_end {
+            content = content + numbered_line(line_no, std::list::get(lines, line_no - 1)) + "\n";
+            returned = returned + 1;
+            line_no = line_no + 1;
+        }
+    }
+    return record LineInspection {
+        total_lines: total,
+        start_line: actual_start,
+        end_line: actual_end,
+        lines_returned: returned,
+        content: content,
+    };
+}
+
+fn inspect_text(text: Text, start_line: Integer, end_line: Integer) -> LineInspection {
+    let lines: List<Text> = [];
+    if std::text::length(text) > 0 {
+        lines = std::text::split(text, "\n");
+        if std::list::len(lines) > 0 && std::text::ends_with(text, "\n") {
+            std::list::truncate(lines, std::list::len(lines) - 1);
+        }
+    }
+    return inspect_lines(lines, start_line, end_line);
+}
+
+// -- keyword and roaring search helpers ------------------------------------
+
+fn tokenize(text: Text) -> List<Text> {
+    let spaced = std::text::trim(std::regex::replace("[^a-z0-9]+", std::text::to_lower(text), " "));
+    let out: List<Text> = [];
+    if spaced != "" {
+        for token in std::text::split(spaced, " ") {
+            if std::text::length(token) >= 2 {
+                std::list::push(out, token);
+            }
+        }
+    }
+    return out;
+}
+
+fn token_set(tokens: List<Text>) -> Text {
+    let map = std::map::new();
+    for token in tokens {
+        map = std::map::insert_text(map, token, "1");
+    }
+    return map;
+}
+
+fn keyword_index(chunks: List<Chunk>) -> Text {
+    let index = std::search::index_new();
+    let i = 0;
+    while i < std::list::len(chunks) {
+        let chunk = std::list::get(chunks, i);
+        index = std::search::index_add(index, i + 1, chunk.text);
+        i = i + 1;
+    }
+    return index;
+}
+
+fn keyword_query_ids(index: Text, query: Text, limit: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    if limit > 0 {
+        out = std::search::index_query(index, query, limit);
+    }
+    return out;
+}
+
+fn keyword_query_indices(index: Text, query: Text, limit: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    for id in keyword_query_ids(index, query, limit) {
+        std::list::push(out, id - 1);
+    }
+    return out;
+}
+
+fn keyword_query_chunks(index: Text, chunks: List<Chunk>, query: Text, limit: Integer) -> List<Chunk> {
+    let out: List<Chunk> = [];
+    let count = std::list::len(chunks);
+    for id in keyword_query_ids(index, query, limit) {
+        if id >= 1 && id <= count {
+            std::list::push(out, std::list::get(chunks, id - 1));
+        }
+    }
+    return out;
+}
+
+fn candidate_bitmap(query: Text, chunks: List<Chunk>) -> Text {
+    let query_set = token_set(tokenize(query));
+    let bitmap = std::search::bitmap_new();
+    let out = bitmap;
+    if std::map::len(query_set) > 0 {
+        let i = 0;
+        while i < std::list::len(chunks) {
+            let tokens = tokenize(std::list::get(chunks, i).text);
+            let matches = false;
+            for token in tokens {
+                if std::map::has(query_set, token) {
+                    matches = true;
+                }
+            }
+            if matches {
+                out = std::search::bitmap_add(out, i + 1);
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn bitmap_ids(bitmap: Text, document_count: Integer) -> List<Integer> {
+    let out: List<Integer> = [];
+    let i = 1;
+    while i <= document_count {
+        if std::search::bitmap_contains(bitmap, i) {
+            std::list::push(out, i);
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn candidate_indices(query: Text, chunks: List<Chunk>) -> List<Integer> {
+    let out: List<Integer> = [];
+    for id in bitmap_ids(candidate_bitmap(query, chunks), std::list::len(chunks)) {
+        std::list::push(out, id - 1);
+    }
+    return out;
+}
+
+fn bitmap_count(bitmap: Text) -> Integer {
+    return std::search::bitmap_cardinality(bitmap);
+}
+
+fn bitmap_has(bitmap: Text, doc_id: Integer) -> Boolean {
+    return std::search::bitmap_contains(bitmap, doc_id);
+}
+
+fn bitmap_intersect(left: Text, right: Text) -> Text {
+    return std::search::bitmap_and(left, right);
+}
+
+fn bitmap_union(left: Text, right: Text) -> Text {
+    return std::search::bitmap_or(left, right);
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_line_chunks_basic_and_blank() -> Boolean {
+    let lines = ["# Title", "", "hello world", "second line"];
+    let chunks = build_line_chunks(lines, "docs/a.md", "text");
+    let empty_lines: List<Text> = [];
+    let none = build_line_chunks(empty_lines, "docs/a.md", "text");
+    let blank = build_line_chunks(["", "   "], "docs/b.txt", "text");
+    let first = std::list::get(chunks, 0);
+    return std::list::len(chunks) == 1
+        && first.file == "docs/a.md"
+        && first.modality == "text"
+        && first.start_line == 1
+        && first.end_line == 4
+        && first.text == "[docs/a.md L1-L4]\n# Title\n\nhello world\nsecond line"
+        && std::list::len(none) == 0
+        && std::list::len(blank) == 0;
+}
+
+fn test_line_chunks_overlap_and_bounds() -> Boolean {
+    let line = std::text::join(std::list::repeat(7, "0123456789"), "");
+    let lines = std::list::repeat(40, line);
+    let chunks = build_line_chunks(lines, "src/a.py", "code");
+    let first = std::list::get(chunks, 0);
+    let second = std::list::get(chunks, 1);
+    let last = std::list::get(chunks, std::list::len(chunks) - 1);
+    return std::list::len(chunks) >= 2
+        && first.start_line == 1
+        && first.end_line == 19
+        && second.start_line == 16
+        && second.start_line == first.end_line - chunk_overlap_lines() + 1
+        && last.end_line == 40
+        && std::text::starts_with(first.text, "[src/a.py L1-L19]\n")
+        && std::list::len(chunks) <= max_line_chunks();
+}
+
+fn test_line_chunks_heading_split() -> Boolean {
+    let long_line = std::text::join(std::list::repeat(35, "0123456789"), "");
+    let lines = [long_line, "## Section", "body"];
+    let chunks = build_line_chunks(lines, "docs/a.md", "text");
+    let first = std::list::get(chunks, 0);
+    let second = std::list::get(chunks, 1);
+    return std::list::len(chunks) == 2
+        && first.end_line == 1
+        && second.start_line == 2
+        && std::text::contains(second.text, "## Section");
+}
+
+fn test_line_chunks_cap() -> Boolean {
+    let line = std::text::join(std::list::repeat(80, "0123456789"), "");
+    let lines = std::list::repeat(150, line);
+    let chunks = build_line_chunks(lines, "docs/big.txt", "text");
+    return std::list::len(chunks) == max_line_chunks()
+        && std::list::get(chunks, max_line_chunks() - 1).end_line == 60;
+}
+
+fn test_symbol_chunks() -> Boolean {
+    let lines = ["def a():", "    pass", "", "def b():", "    return 1"];
+    let symbols = [
+        record SymbolSpan {
+            name: "a",
+            kind: "function",
+            start_line: 1,
+            end_line: 2,
+            signature: "def a()",
+        },
+        record SymbolSpan {
+            name: "b",
+            kind: "function",
+            start_line: 4,
+            end_line: 5,
+            signature: "def b()",
+        },
+    ];
+    let chunks = build_symbol_chunks(lines, "src/a.py", symbols, 0);
+    let no_symbols: List<SymbolSpan> = [];
+    let fallback = build_symbol_chunks(lines, "src/a.py", no_symbols, 0);
+    let empty_symbols_result = std::list::len(fallback) >= 1
+        && std::list::get(fallback, 0).modality == "code";
+    return std::list::len(chunks) == 2
+        && std::list::get(chunks, 0).text == "[src/a.py L1-L2 function def a()]\ndef a():\n    pass"
+        && std::list::get(chunks, 0).modality == "code"
+        && std::list::get(chunks, 1).start_line == 4
+        && std::text::contains(std::list::get(chunks, 1).text, "def b()")
+        && empty_symbols_result;
+}
+
+fn test_symbol_chunks_oversized_split() -> Boolean {
+    let lines = ["line1", "line2", "line3"];
+    let symbols = [
+        record SymbolSpan {
+            name: "big",
+            kind: "function",
+            start_line: 1,
+            end_line: 3,
+            signature: "fn big()",
+        },
+    ];
+    let chunks = build_symbol_chunks(lines, "src/big.hl", symbols, 12);
+    return std::list::len(chunks) == 2
+        && std::text::contains(std::list::get(chunks, 0).text, "(part 1)")
+        && std::text::contains(std::list::get(chunks, 1).text, "(part 2)")
+        && std::list::get(chunks, 0).start_line == 1
+        && std::list::get(chunks, 0).end_line == 2
+        && std::list::get(chunks, 1).start_line == 3
+        && std::list::get(chunks, 1).end_line == 3;
+}
+
+fn test_document_ids_are_deterministic() -> Boolean {
+    let first = document_id("src/main.py", 1, 10);
+    let same = document_id("src/main.py", 1, 10);
+    let other_line = document_id("src/main.py", 1, 11);
+    let other_start = document_id("src/main.py", 2, 10);
+    let other_file = document_id("src/other.py", 1, 10);
+    let chunks = [
+        record Chunk {
+            file: "src/main.py",
+            modality: "code",
+            start_line: 1,
+            end_line: 10,
+            text: "x",
+        },
+    ];
+    let ids = document_ids(chunks);
+    return first == same
+        && first > 0
+        && first == 1409996607
+        && other_line != first
+        && other_start != first
+        && other_file != first
+        && std::list::len(ids) == 1
+        && std::list::get(ids, 0) == first
+        && chunk_document_id(std::list::get(chunks, 0)) == first;
+}
+
+fn test_line_inspection() -> Boolean {
+    let lines = ["a", "b", "c", "d"];
+    let slice = inspect_lines(lines, 2, 3);
+    let capped_lines = std::list::repeat(200, "x");
+    let capped = inspect_lines(capped_lines, 1, 200);
+    let beyond = inspect_lines(lines, 10, 100);
+    let empty_lines: List<Text> = [];
+    let empty = inspect_lines(empty_lines, 1, 10);
+    let from_text = inspect_text("a\nb\n", 1, 10);
+    let padded = pad4(7) + "," + pad4(42) + "," + pad4(123) + "," + pad4(1234);
+    return slice.total_lines == 4
+        && slice.start_line == 2
+        && slice.end_line == 3
+        && slice.lines_returned == 2
+        && slice.content == "L0002: b\nL0003: c\n"
+        && capped.lines_returned == max_inspect_lines()
+        && capped.end_line == 150
+        && beyond.start_line == 4
+        && beyond.end_line == 4
+        && beyond.lines_returned == 1
+        && beyond.content == "L0004: d\n"
+        && empty.total_lines == 0
+        && empty.lines_returned == 0
+        && empty.content == ""
+        && from_text.total_lines == 2
+        && from_text.lines_returned == 2
+        && padded == "0007,0042,0123,1234";
+}
+
+fn test_tokenize() -> Boolean {
+    let tokens = tokenize("Hello, World! foo_bar baz2 123 a");
+    let empty = tokenize("!!!");
+    return std::text::join(tokens, ",") == "hello,world,foo,bar,baz2,123"
+        && std::list::len(empty) == 0;
+}
+
+fn test_keyword_index_and_query() -> Boolean {
+    let chunks = [
+        record Chunk {
+            file: "a.md",
+            modality: "text",
+            start_line: 1,
+            end_line: 2,
+            text: "[a.md L1-L2]\nthe roaring bitmap of the platform",
+        },
+        record Chunk {
+            file: "b.md",
+            modality: "text",
+            start_line: 3,
+            end_line: 4,
+            text: "[b.md L3-L4]\nkubernetes deployment guide",
+        },
+        record Chunk {
+            file: "c.md",
+            modality: "text",
+            start_line: 5,
+            end_line: 6,
+            text: "[c.md L5-L6]\nbitmap search index",
+        },
+    ];
+    let index = keyword_index(chunks);
+    let bitmap_hits = keyword_query_chunks(index, chunks, "bitmap", 10);
+    let kube_ids = keyword_query_ids(index, "Kubernetes", 10);
+    let kube_indices = keyword_query_indices(index, "Kubernetes", 10);
+    let kube_chunks = keyword_query_chunks(index, chunks, "Kubernetes", 10);
+    let limited = keyword_query_chunks(index, chunks, "bitmap", 1);
+    let none = keyword_query_chunks(index, chunks, "nonexistentterm", 10);
+    let custom_limit = keyword_query_ids(index, "bitmap", 0);
+    return std::list::len(bitmap_hits) == 2
+        && std::list::get(kube_ids, 0) == 2
+        && std::list::len(kube_indices) == 1
+        && std::list::get(kube_indices, 0) == 1
+        && std::list::get(kube_chunks, 0).file == "b.md"
+        && std::list::len(limited) == 1
+        && std::list::len(none) == 0
+        && std::list::len(custom_limit) == 0;
+}
+
+fn test_candidate_bitmap_and_roaring_ops() -> Boolean {
+    let chunks = [
+        record Chunk {
+            file: "a.md",
+            modality: "text",
+            start_line: 1,
+            end_line: 2,
+            text: "the roaring bitmap of the platform",
+        },
+        record Chunk {
+            file: "b.md",
+            modality: "text",
+            start_line: 3,
+            end_line: 4,
+            text: "kubernetes deployment guide",
+        },
+        record Chunk {
+            file: "c.md",
+            modality: "text",
+            start_line: 5,
+            end_line: 6,
+            text: "bitmap search index",
+        },
+    ];
+    let bitmap = candidate_bitmap("bitmap", chunks);
+    let ids = bitmap_ids(bitmap, 3);
+    let indices = candidate_indices("bitmap", chunks);
+    let empty_query = candidate_bitmap("zzz yyy", chunks);
+    let symbol_bitmap = candidate_bitmap("this-matches-nothing", chunks);
+    let left = candidate_bitmap("bitmap", chunks);
+    let right = candidate_bitmap("kubernetes", chunks);
+    let both = bitmap_intersect(left, right);
+    let either = bitmap_union(left, right);
+    return bitmap_count(bitmap) == 2
+        && bitmap_has(bitmap, 1)
+        && bitmap_has(bitmap, 3)
+        && !bitmap_has(bitmap, 2)
+        && std::text::join_ints(ids, ",") == "1,3"
+        && std::text::join_ints(indices, ",") == "0,2"
+        && bitmap_count(empty_query) == 0
+        && bitmap_count(symbol_bitmap) == 0
+        && bitmap_count(both) == 0
+        && bitmap_count(either) == 3;
+}

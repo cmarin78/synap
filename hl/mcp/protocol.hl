@@ -1,0 +1,622 @@
+// protocol.hl — strict JSON-RPC 2.0 envelopes for the Synap MCP server.
+//
+// Mirrors the wire contract of src/mcp plus the validation performed by
+// std::mcp::handle_request in Helios v4.22.0. The builders take std::serde
+// value handles (never raw JSON text) because std::serde values carry an
+// internal tag; encoding a raw JSON string as a member fails with
+// "`1` is not the tag of a value".
+
+struct RpcRequest {
+    has_id: Boolean,
+    id: Text,
+    method: Text,
+    params: Text,
+    is_notification: Boolean,
+}
+
+struct RpcResponse {
+    id: Text,
+    ok: Boolean,
+    result: Text,
+    error_code: Integer,
+    error_message: Text,
+}
+
+struct RpcError {
+    code: Integer,
+    message: Text,
+}
+
+fn protocol_version() -> Text {
+    return "2.0";
+}
+
+fn err_parse() -> Integer {
+    return -32700;
+}
+
+fn err_invalid_request() -> Integer {
+    return -32600;
+}
+
+fn err_method_not_found() -> Integer {
+    return -32601;
+}
+
+fn err_invalid_params() -> Integer {
+    return -32602;
+}
+
+fn err_internal() -> Integer {
+    return -32603;
+}
+
+fn err_server_base() -> Integer {
+    return -32000;
+}
+
+fn error_message(code: Integer) -> Text {
+    let out = "server error";
+    if code == err_parse() {
+        out = "parse error";
+    } else if code == err_invalid_request() {
+        out = "invalid request";
+    } else if code == err_method_not_found() {
+        out = "method not found";
+    } else if code == err_invalid_params() {
+        out = "invalid params";
+    } else if code == err_internal() {
+        out = "internal error";
+    }
+    return out;
+}
+
+fn kind_of(value: Text) -> Text {
+    let out = "";
+    match std::serde::kind(value) {
+        case Ok(name): { out = name; }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn text_of(value: Text) -> Text {
+    let out = "";
+    match std::serde::as_text(value) {
+        case Ok(text_value): { out = text_value; }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn encode_value(value: Text) -> Text {
+    let out = "null";
+    match std::serde::json_encode(value) {
+        case Ok(document): { out = document; }
+        case Error(_): { out = "null"; }
+    }
+    return out;
+}
+
+fn encode_error(message: Text) -> Text {
+    let fallback = std::serde::object(
+        ["jsonrpc", "id", "error"],
+        [
+            std::serde::text(protocol_version()),
+            std::serde::null(),
+            std::serde::object(
+                ["code", "message"],
+                [std::serde::integer(err_internal()), std::serde::text(message)]
+            ),
+        ]
+    );
+    return encode_value(fallback);
+}
+
+// Build a request with an id (id_value and params are std::serde values).
+fn build_request(id_value: Text, method: Text, params: Text) -> Text {
+    let envelope = std::serde::object(
+        ["jsonrpc", "id", "method"],
+        [
+            std::serde::text(protocol_version()),
+            id_value,
+            std::serde::text(method),
+        ]
+    );
+    if kind_of(params) == "object" || kind_of(params) == "list" {
+        envelope = std::serde::object(
+            ["jsonrpc", "id", "method", "params"],
+            [
+                std::serde::text(protocol_version()),
+                id_value,
+                std::serde::text(method),
+                params,
+            ]
+        );
+    }
+    return encode_value(envelope);
+}
+
+// Build a notification (no id; the server answers with the empty string).
+fn build_notification(method: Text, params: Text) -> Text {
+    let envelope = std::serde::object(
+        ["jsonrpc", "method"],
+        [
+            std::serde::text(protocol_version()),
+            std::serde::text(method),
+        ]
+    );
+    if kind_of(params) == "object" || kind_of(params) == "list" {
+        envelope = std::serde::object(
+            ["jsonrpc", "method", "params"],
+            [
+                std::serde::text(protocol_version()),
+                std::serde::text(method),
+                params,
+            ]
+        );
+    }
+    return encode_value(envelope);
+}
+
+fn build_result(id_value: Text, result: Text) -> Text {
+    let envelope = std::serde::object(
+        ["jsonrpc", "id", "result"],
+        [std::serde::text(protocol_version()), id_value, result]
+    );
+    return encode_value(envelope);
+}
+
+fn build_error(id_value: Text, code: Integer, message: Text) -> Text {
+    let envelope = std::serde::object(
+        ["jsonrpc", "id", "error"],
+        [
+            std::serde::text(protocol_version()),
+            id_value,
+            std::serde::object(
+                ["code", "message"],
+                [std::serde::integer(code), std::serde::text(message)]
+            ),
+        ]
+    );
+    return encode_value(envelope);
+}
+
+fn parse_request(text: Text) -> Result<RpcRequest, RpcError> {
+    let doc = match std::serde::json_decode(text) {
+        case Ok(value): value;
+        case Error(reason): return Error(record RpcError {
+            code: err_parse(),
+            message: "parse error: " + reason,
+        });
+    };
+    let kind = kind_of(doc);
+    if kind == "list" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the request is a batch: the server answers one request at a time",
+        });
+    }
+    if kind != "object" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "request is not JSON-RPC 2.0",
+        });
+    }
+
+    let version_ok = false;
+    match std::serde::get(doc, "jsonrpc") {
+        case Ok(value): {
+            let version_kind = kind_of(value);
+            if version_kind == "text" {
+                version_ok = text_of(value) == protocol_version();
+            }
+        }
+        case Error(_): { version_ok = false; }
+    }
+    if !version_ok {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "request is not JSON-RPC 2.0",
+        });
+    }
+
+    let method = "";
+    match std::serde::get(doc, "method") {
+        case Ok(value): {
+            if kind_of(value) == "text" {
+                method = text_of(value);
+            }
+        }
+        case Error(_): { method = ""; }
+    }
+    if method == "" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the request holds no method",
+        });
+    }
+
+    let params_value = std::serde::null();
+    match std::serde::get(doc, "params") {
+        case Ok(value): {
+            let params_kind = kind_of(value);
+            if params_kind != "object" && params_kind != "list" {
+                return Error(record RpcError {
+                    code: err_invalid_request(),
+                    message: "params must be an object or an array",
+                });
+            }
+            params_value = value;
+        }
+        case Error(_): { params_value = std::serde::null(); }
+    }
+
+    let has_id = false;
+    let id_value = std::serde::null();
+    match std::serde::get(doc, "id") {
+        case Ok(value): {
+            let id_kind = kind_of(value);
+            if id_kind != "text" && id_kind != "integer" && id_kind != "real" && id_kind != "null" {
+                return Error(record RpcError {
+                    code: err_invalid_request(),
+                    message: "id must be a string, number or null",
+                });
+            }
+            has_id = true;
+            id_value = value;
+        }
+        case Error(_): { has_id = false; }
+    }
+
+    return Ok(record RpcRequest {
+        has_id: has_id,
+        id: id_value,
+        method: method,
+        params: params_value,
+        is_notification: !has_id,
+    });
+}
+
+fn parse_response(text: Text) -> Result<RpcResponse, RpcError> {
+    let doc = match std::serde::json_decode(text) {
+        case Ok(value): value;
+        case Error(reason): return Error(record RpcError {
+            code: err_parse(),
+            message: "parse error: " + reason,
+        });
+    };
+    if kind_of(doc) != "object" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response is not JSON-RPC 2.0",
+        });
+    }
+    let version_ok = false;
+    match std::serde::get(doc, "jsonrpc") {
+        case Ok(value): {
+            if kind_of(value) == "text" {
+                version_ok = text_of(value) == protocol_version();
+            }
+        }
+        case Error(_): { version_ok = false; }
+    }
+    if !version_ok {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response is not JSON-RPC 2.0",
+        });
+    }
+
+    let id_value = std::serde::null();
+    let has_id = false;
+    match std::serde::get(doc, "id") {
+        case Ok(value): {
+            let id_kind = kind_of(value);
+            if id_kind != "text" && id_kind != "integer" && id_kind != "real" && id_kind != "null" {
+                return Error(record RpcError {
+                    code: err_invalid_request(),
+                    message: "the response id must be a string, number or null",
+                });
+            }
+            has_id = true;
+            id_value = value;
+        }
+        case Error(_): { has_id = false; }
+    }
+    if !has_id {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response holds no id",
+        });
+    }
+
+    let result_value = std::serde::null();
+    let has_result = false;
+    match std::serde::get(doc, "result") {
+        case Ok(value): { has_result = true; result_value = value; }
+        case Error(_): { has_result = false; }
+    }
+    let error_value = std::serde::null();
+    let has_error = false;
+    match std::serde::get(doc, "error") {
+        case Ok(value): { has_error = true; error_value = value; }
+        case Error(_): { has_error = false; }
+    }
+    if has_result && has_error {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response cannot hold both result and error",
+        });
+    }
+    if !has_result && !has_error {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response holds neither result nor error",
+        });
+    }
+    if has_result {
+        return Ok(record RpcResponse {
+            id: id_value,
+            ok: true,
+            result: result_value,
+            error_code: 0,
+            error_message: "",
+        });
+    }
+
+    if kind_of(error_value) != "object" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response error must be an object",
+        });
+    }
+    let code_value = 0;
+    let code_ok = false;
+    match std::serde::get(error_value, "code") {
+        case Ok(value): {
+            if kind_of(value) == "integer" {
+                match std::serde::as_integer(value) {
+                    case Ok(number): { code_value = number; code_ok = true; }
+                    case Error(_): { code_ok = false; }
+                }
+            }
+        }
+        case Error(_): { code_ok = false; }
+    }
+    if !code_ok {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response error holds no integer code",
+        });
+    }
+    let message = "";
+    match std::serde::get(error_value, "message") {
+        case Ok(value): {
+            if kind_of(value) == "text" {
+                message = text_of(value);
+            }
+        }
+        case Error(_): { message = ""; }
+    }
+    if message == "" {
+        return Error(record RpcError {
+            code: err_invalid_request(),
+            message: "the response error holds no message",
+        });
+    }
+    return Ok(record RpcResponse {
+        id: id_value,
+        ok: false,
+        result: result_value,
+        error_code: code_value,
+        error_message: message,
+    });
+}
+
+// -- std::mcp bridge (Helios v4.22.0) ---------------------------------------
+//
+// std::mcp::handle_request validates the JSON-RPC envelope itself, returning
+// -32700 for malformed JSON, -32600 for non-2.0 / batch / missing method, and
+// -32001 when the nano-jail handle is closed. Notifications return "".
+
+fn mcp_server_create(name: Text, version: Text) -> Integer {
+    return std::mcp::server_create(name, version);
+}
+
+fn mcp_tool_register(server_id: Integer, tool_name: Text, description: Text, required_cap: Text, schema_json: Text) -> Boolean {
+    return std::mcp::tool_register(server_id, tool_name, description, required_cap, schema_json);
+}
+
+fn mcp_resource_register(server_id: Integer, uri: Text, name: Text, mime_type: Text, content: Text) -> Boolean {
+    return std::mcp::resource_register(server_id, uri, name, mime_type, content);
+}
+
+fn mcp_handle_request(server_id: Integer, jail_id: Integer, request_json: Text) -> Text {
+    return std::mcp::handle_request(server_id, jail_id, request_json);
+}
+
+fn mcp_audit_log(server_id: Integer) -> Text {
+    return std::mcp::audit_log(server_id);
+}
+
+fn format_error(error: RpcError) -> Text {
+    return std::text::from_int(error.code) + ": " + error.message;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_error_codes() -> Boolean {
+    return err_parse() == -32700
+        && err_invalid_request() == -32600
+        && err_method_not_found() == -32601
+        && err_invalid_params() == -32602
+        && err_internal() == -32603
+        && err_server_base() == -32000
+        && error_message(-32700) == "parse error"
+        && error_message(-32601) == "method not found"
+        && error_message(-32099) == "server error";
+}
+
+fn test_build_and_parse_request() -> Boolean {
+    let params = std::serde::object(
+        ["limit"],
+        [std::serde::integer(5)]
+    );
+    let encoded = build_request(std::serde::integer(7), "tools/list", params);
+    let parsed = parse_request(encoded);
+    return match parsed {
+        case Ok(request): {
+            request.has_id
+                && !request.is_notification
+                && request.method == "tools/list"
+                && encode_value(request.id) == "7"
+                && kind_of(request.params) == "object"
+                && encode_value(request.params) == "{\"limit\":5}";
+        }
+        case Error(_): false;
+    };
+}
+
+fn test_notification_has_no_id() -> Boolean {
+    let encoded = build_notification("notifications/initialized", "");
+    let parsed = parse_request(encoded);
+    return match parsed {
+        case Ok(request): {
+            !request.has_id
+                && request.is_notification
+                && request.method == "notifications/initialized"
+                && kind_of(request.params) == "null";
+        }
+        case Error(_): false;
+    };
+}
+
+fn test_parse_request_rejects_malformed() -> Boolean {
+    let parse_code = match parse_request("not json") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let batch_code = match parse_request("[]") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let missing_version = match parse_request("{\"id\":1,\"method\":\"ping\"}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let wrong_version = match parse_request("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let missing_method = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":1}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let empty_method = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"\"}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let bad_id = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":true,\"method\":\"ping\"}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let bad_params = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":5}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    return parse_code == -32700
+        && batch_code == -32600
+        && missing_version == -32600
+        && wrong_version == -32600
+        && missing_method == -32600
+        && empty_method == -32600
+        && bad_id == -32600
+        && bad_params == -32600;
+}
+
+fn test_parse_request_accepts_valid_ids_and_params() -> Boolean {
+    let text_id = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":\"abc\",\"method\":\"ping\"}") {
+        case Ok(request): request.has_id && encode_value(request.id) == "\"abc\"";
+        case Error(_): false;
+    };
+    let null_id = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":null,\"method\":\"ping\"}") {
+        case Ok(request): request.has_id && kind_of(request.id) == "null";
+        case Error(_): false;
+    };
+    let array_params = match parse_request("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[1,2]}") {
+        case Ok(request): kind_of(request.params) == "list";
+        case Error(_): false;
+    };
+    return text_id && null_id && array_params;
+}
+
+fn test_build_and_parse_response() -> Boolean {
+    let ok_text = build_result(std::serde::integer(3), std::serde::text("done"));
+    let ok_parsed = parse_response(ok_text);
+    let ok_good = match ok_parsed {
+        case Ok(response): {
+            response.ok
+                && response.error_code == 0
+                && encode_value(response.id) == "3"
+                && encode_value(response.result) == "\"done\"";
+        }
+        case Error(_): false;
+    };
+    let error_text = build_error(std::serde::integer(3), err_method_not_found(), "method not found");
+    let error_parsed = parse_response(error_text);
+    let error_good = match error_parsed {
+        case Ok(response): {
+            !response.ok
+                && response.error_code == -32601
+                && response.error_message == "method not found"
+                && encode_value(response.id) == "3";
+        }
+        case Error(_): false;
+    };
+    return ok_good && error_good;
+}
+
+fn test_parse_response_rejects_malformed() -> Boolean {
+    let both = match parse_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":null,\"error\":{\"code\":-1,\"message\":\"x\"}}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let neither = match parse_response("{\"jsonrpc\":\"2.0\",\"id\":1}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let no_id = match parse_response("{\"jsonrpc\":\"2.0\",\"result\":1}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let bad_error = match parse_response("{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":\"x\",\"message\":\"y\"}}") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    let not_json = match parse_response("oops") {
+        case Ok(_): 0;
+        case Error(error): error.code;
+    };
+    return both == -32600 && neither == -32600 && no_id == -32600 && bad_error == -32600 && not_json == -32700;
+}
+
+fn test_std_mcp_envelope_parity() -> Boolean {
+    let server = mcp_server_create("protocol-test", "1.0.0");
+    let registered = mcp_tool_register(server, "ping", "ping tool", "core", "{\"type\":\"object\"}");
+    let parse_error = mcp_handle_request(server, 1, "not json");
+    let version_error = mcp_handle_request(server, 1, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}");
+    let batch_error = mcp_handle_request(server, 1, "[]");
+    let missing_method = mcp_handle_request(server, 1, "{\"jsonrpc\":\"2.0\",\"id\":1}");
+    let notification = mcp_handle_request(
+        server,
+        1,
+        build_notification("ping", "")
+    );
+    return registered
+        && std::text::contains(parse_error, "-32700")
+        && std::text::contains(version_error, "-32600")
+        && std::text::contains(batch_error, "-32600")
+        && std::text::contains(missing_method, "-32600")
+        && notification == "";
+}

@@ -1,0 +1,853 @@
+// web_search.hl — pure provider selection, request builders and relevance gate
+// for src/mcp/tools/web_search.py.
+//
+// No network effects live here: the module selects the provider chain, builds
+// the exact HTTP requests and decides whether a candidate pool shares a
+// distinctive term with the query. It mirrors the src contract under "auto":
+// brave -> tavily -> langsearch -> searxng, with per-attempt abandonment
+// reasons recorded in providers_tried.
+
+struct HttpRequestSpec {
+    method: Text,
+    url: Text,
+    headers: List<Text>,
+    body: Text,
+}
+
+struct SearchCandidate {
+    title: Text,
+    snippet: Text,
+    url: Text,
+}
+
+struct ProviderSelection {
+    providers: List<Text>,
+    notes: List<Text>,
+}
+
+struct ProviderAttempt {
+    provider_name: Text,
+    query: Text,
+    outcome: Text,
+    detail: Text,
+}
+
+fn user_agent() -> Text {
+    return "Synap-Cognitive-Engine/1.0";
+}
+
+fn default_searxng_url() -> Text {
+    return "http://127.0.0.1:8088/search";
+}
+
+fn default_brave_url() -> Text {
+    return "https://api.search.brave.com/res/v1/web/search";
+}
+
+fn default_tavily_url() -> Text {
+    return "https://api.tavily.com/search";
+}
+
+fn default_langsearch_url() -> Text {
+    return "https://api.langsearch.com/v1/web-search";
+}
+
+fn keyed_providers() -> List<Text> {
+    return ["brave", "tavily", "langsearch"];
+}
+
+fn all_providers() -> List<Text> {
+    return ["brave", "tavily", "langsearch", "searxng"];
+}
+
+fn default_provider_url(provider_name: Text) -> Text {
+    let out = default_searxng_url();
+    if provider_name == "brave" {
+        out = default_brave_url();
+    } else if provider_name == "tavily" {
+        out = default_tavily_url();
+    } else if provider_name == "langsearch" {
+        out = default_langsearch_url();
+    }
+    return out;
+}
+
+fn default_max_results() -> Integer {
+    return 5;
+}
+
+fn pool_multiplier() -> Integer {
+    return 3;
+}
+
+fn min_pool_size() -> Integer {
+    return 10;
+}
+
+fn max_pool_size() -> Integer {
+    return 15;
+}
+
+fn max_chain_budget_sec() -> Real {
+    return 20.0;
+}
+
+fn min_attempt_timeout_sec() -> Real {
+    return 0.5;
+}
+
+fn chain_budget_multiplier() -> Real {
+    return 2.0;
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn map_of_list(values: List<Text>) -> Text {
+    let map = std::map::new();
+    for value in values {
+        map = std::map::insert_text(map, value, "1");
+    }
+    return map;
+}
+
+fn generic_url_tokens() -> List<Text> {
+    return [
+        "http", "https", "www", "com", "org", "net", "io", "dev", "app", "edu", "gov",
+        "ar", "es", "uk", "de", "fr", "github", "gitlab", "bitbucket", "docs", "doc",
+        "wiki", "blob", "tree", "main", "master", "latest", "stable", "index", "html",
+        "htm", "php", "asp", "jsp", "readme", "md", "install", "setup", "guide",
+        "official", "oficial", "documentacion", "documentation", "enlace", "link",
+        "aqui", "here", "sitio", "web", "page", "pagina", "repo", "repository",
+        "repositorio", "que", "como", "para", "con", "por", "una", "del", "los", "las",
+    ];
+}
+
+fn relevance_stopwords() -> List<Text> {
+    return [
+        "como", "cual", "cuales", "cuando", "cuanto", "cuanta", "donde", "quien",
+        "que", "este", "esta", "estos", "estas", "esto", "ese", "esa", "esos",
+        "esas", "aquel", "aquella", "hoy", "ayer", "manana", "ahora", "siempre",
+        "nunca", "muy", "mas", "menos", "tambien", "solo", "puede", "puedo",
+        "podes", "podrias", "quiero", "quisiera", "necesito", "dame", "decime",
+        "mostrame", "busca", "buscar", "buscame", "informacion", "info", "sobre",
+        "acerca", "porque", "entonces", "aunque", "mientras", "durante", "despues",
+        "antes", "sera", "estar", "estado", "estuvo", "estan", "hay", "tiene",
+        "tenes", "hace", "hacer", "va", "van", "ir", "ver", "vamos",
+        "the", "and", "for", "with", "from", "that", "this", "these", "those",
+        "what", "when", "where", "which", "who", "why", "how", "does", "did",
+        "can", "could", "will", "would", "should", "may", "might", "about",
+        "into", "over", "under", "today", "tomorrow", "yesterday", "now",
+        "please", "give", "show", "tell", "need", "want", "search", "find",
+        "query", "test", "example", "sample", "demo", "foo", "bar", "hola",
+        "hello",
+        "lunes", "martes", "miercoles", "jueves", "viernes", "sabado", "domingo",
+        "enero", "febrero", "marzo", "abril", "mayo", "junio", "julio", "agosto",
+        "septiembre", "setiembre", "octubre", "noviembre", "diciembre",
+        "dia", "dias", "semana", "mes", "ano", "anos", "year", "month", "week",
+        "monday", "tuesday", "wednesday", "thursday", "friday", "saturday",
+        "sunday", "january", "february", "march", "april", "june", "july",
+        "august", "september", "october", "november", "december",
+    ];
+}
+
+fn query_noise_words() -> List<Text> {
+    return [
+        "hoy", "actual", "actualmente",
+        "como", "cuanto", "donde", "que",
+        "en", "el", "la", "los", "las", "un", "una", "de", "del", "por", "para", "con",
+    ];
+}
+
+fn fold_text(value: Text) -> Text {
+    let out = std::text::to_lower(value);
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "à", "a");
+    out = std::text::replace(out, "â", "a");
+    out = std::text::replace(out, "ä", "a");
+    out = std::text::replace(out, "ã", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "è", "e");
+    out = std::text::replace(out, "ê", "e");
+    out = std::text::replace(out, "ë", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ì", "i");
+    out = std::text::replace(out, "î", "i");
+    out = std::text::replace(out, "ï", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ò", "o");
+    out = std::text::replace(out, "ô", "o");
+    out = std::text::replace(out, "ö", "o");
+    out = std::text::replace(out, "õ", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ù", "u");
+    out = std::text::replace(out, "û", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    out = std::text::replace(out, "ç", "c");
+    return out;
+}
+
+fn normalize_spaces(value: Text) -> Text {
+    return std::text::trim(std::regex::replace("\\s+", value, " "));
+}
+
+fn is_year(token: Text) -> Boolean {
+    return std::regex::is_match("^(19|20)[0-9]{2}$", token);
+}
+
+fn is_all_digits(token: Text) -> Boolean {
+    return std::regex::is_match("^[0-9]+$", token);
+}
+
+fn strip_query_punct(token: Text) -> Text {
+    let out = std::regex::replace("^[?,.!]+", token, "");
+    out = std::regex::replace("[?,.!]+$", out, "");
+    return out;
+}
+
+fn distill_query(query: Text) -> Text {
+    let noise = map_of_list(query_noise_words());
+    let words = std::text::split(normalize_spaces(query), " ");
+    let kept: List<Text> = [];
+    if normalize_spaces(query) != "" {
+        for word in words {
+            let token = strip_query_punct(fold_text(word));
+            let drop = std::map::has(noise, token) || is_year(token);
+            if !drop {
+                std::list::push(kept, word);
+            }
+        }
+    }
+    let distilled = std::text::join(kept, " ");
+    let out = query;
+    if std::list::len(kept) >= 2
+        && distilled != ""
+        && std::text::to_lower(distilled) != std::text::to_lower(query) {
+        out = distilled;
+    }
+    return out;
+}
+
+fn distinctive_terms(query: Text) -> List<Text> {
+    let folded = fold_text(query);
+    let spaced = std::text::trim(std::regex::replace("[^a-z0-9]+", folded, " "));
+    let stop = map_of_list(relevance_stopwords());
+    let generic = map_of_list(generic_url_tokens());
+    let out: List<Text> = [];
+    if spaced != "" {
+        for token in std::text::split(spaced, " ") {
+            if std::text::length(token) >= 3
+                && !is_all_digits(token)
+                && !is_year(token)
+                && !std::map::has(stop, token)
+                && !std::map::has(generic, token) {
+                std::list::push(out, token);
+            }
+        }
+    }
+    return out;
+}
+
+fn candidate_haystack(candidate: SearchCandidate) -> Text {
+    return fold_text(candidate.title + " " + candidate.snippet + " " + candidate.url);
+}
+
+fn has_distinctive_overlap(query: Text, candidates: List<SearchCandidate>) -> Boolean {
+    let terms = distinctive_terms(query);
+    let matched = false;
+    if std::list::len(terms) == 0 {
+        matched = true;
+    } else {
+        for candidate in candidates {
+            let haystack = candidate_haystack(candidate);
+            for term in terms {
+                if std::text::contains(haystack, term) {
+                    matched = true;
+                }
+            }
+        }
+    }
+    return matched;
+}
+
+fn resolve_search_provider(requested: Text, keyed_available: List<Text>) -> ProviderSelection {
+    let wanted = std::text::to_lower(std::text::trim(requested));
+    if wanted == "" {
+        wanted = "auto";
+    }
+    let providers: List<Text> = [];
+    let notes: List<Text> = [];
+    if wanted == "auto" {
+        let chosen = "searxng";
+        for candidate in keyed_providers() {
+            if chosen == "searxng" && list_contains(keyed_available, candidate) {
+                chosen = candidate;
+            }
+        }
+        std::list::push(providers, chosen);
+    } else if !list_contains(all_providers(), wanted) {
+        std::list::push(providers, "searxng");
+        std::list::push(notes, wanted + ": unknown provider");
+    } else if wanted != "searxng" && !list_contains(keyed_available, wanted) {
+        std::list::push(providers, "searxng");
+        std::list::push(notes, wanted + ": missing API key");
+    } else {
+        std::list::push(providers, wanted);
+    }
+    return record ProviderSelection { providers: providers, notes: notes };
+}
+
+fn provider_chain(requested: Text, keyed_available: List<Text>) -> ProviderSelection {
+    let wanted = std::text::to_lower(std::text::trim(requested));
+    if wanted == "" {
+        wanted = "auto";
+    }
+    let providers: List<Text> = [];
+    let notes: List<Text> = [];
+    if wanted == "auto" {
+        for candidate in keyed_providers() {
+            if list_contains(keyed_available, candidate) {
+                std::list::push(providers, candidate);
+            }
+        }
+        std::list::push(providers, "searxng");
+    } else if !list_contains(all_providers(), wanted) {
+        std::list::push(providers, "searxng");
+        std::list::push(notes, wanted + ": unknown provider");
+    } else if wanted != "searxng" && !list_contains(keyed_available, wanted) {
+        std::list::push(providers, "searxng");
+        std::list::push(notes, wanted + ": missing API key");
+    } else {
+        std::list::push(providers, wanted);
+    }
+    return record ProviderSelection { providers: providers, notes: notes };
+}
+
+fn pool_size(max_results: Integer) -> Integer {
+    let target = max_results;
+    if target < 1 {
+        target = 1;
+    }
+    if target > max_pool_size() {
+        target = max_pool_size();
+    }
+    let pool = target * pool_multiplier();
+    if pool < min_pool_size() {
+        pool = min_pool_size();
+    }
+    if pool > max_pool_size() {
+        pool = max_pool_size();
+    }
+    return pool;
+}
+
+fn chain_budget(timeout_sec: Real, chain_len: Integer) -> Real {
+    let span = timeout_sec;
+    if chain_len > 1 {
+        span = timeout_sec * std::math::to_real(chain_len);
+    }
+    if span > max_chain_budget_sec() {
+        span = max_chain_budget_sec();
+    }
+    return span;
+}
+
+fn attempt_timeout(timeout_sec: Real, remaining_sec: Real) -> Real {
+    let cap = timeout_sec;
+    if remaining_sec < cap {
+        cap = remaining_sec;
+    }
+    if cap < min_attempt_timeout_sec() {
+        cap = min_attempt_timeout_sec();
+    }
+    return cap;
+}
+
+fn endpoint_for(provider_name: Text, override: Text) -> Text {
+    let out = override;
+    if out == "" {
+        out = default_provider_url(provider_name);
+    }
+    return out;
+}
+
+fn searxng_url(base_url: Text, query: Text) -> Text {
+    let base = endpoint_for("searxng", base_url);
+    return base + "?q=" + std::http::url_encode(query) + "&format=json";
+}
+
+fn brave_url(base_url: Text, query: Text, count: Integer) -> Text {
+    let base = endpoint_for("brave", base_url);
+    return base + "?q=" + std::http::url_encode(query) + "&count=" + std::text::from_int(count);
+}
+
+fn searxng_request(query: Text, base_url: Text) -> HttpRequestSpec {
+    let headers = [
+        "User-Agent: " + user_agent(),
+        "Accept: application/json",
+    ];
+    return record HttpRequestSpec {
+        method: "GET",
+        url: searxng_url(base_url, query),
+        headers: headers,
+        body: "",
+    };
+}
+
+fn brave_request(query: Text, count: Integer, api_key: Text, base_url: Text) -> HttpRequestSpec {
+    let headers = [
+        "Accept: application/json",
+        "X-Subscription-Token: " + api_key,
+        "User-Agent: " + user_agent(),
+    ];
+    return record HttpRequestSpec {
+        method: "GET",
+        url: brave_url(base_url, query, count),
+        headers: headers,
+        body: "",
+    };
+}
+
+fn encode_body(value: Text) -> Text {
+    let out = "{}";
+    match std::serde::json_encode(value) {
+        case Ok(document): { out = document; }
+        case Error(_): { out = "{}"; }
+    }
+    return out;
+}
+
+fn tavily_request(query: Text, max_results: Integer, api_key: Text, base_url: Text) -> HttpRequestSpec {
+    let body_value = std::serde::object(
+        ["query", "max_results", "search_depth"],
+        [
+            std::serde::text(query),
+            std::serde::integer(max_results),
+            std::serde::text("basic"),
+        ]
+    );
+    let headers = [
+        "Accept: application/json",
+        "Content-Type: application/json",
+        "Authorization: Bearer " + api_key,
+        "User-Agent: " + user_agent(),
+    ];
+    return record HttpRequestSpec {
+        method: "POST",
+        url: endpoint_for("tavily", base_url),
+        headers: headers,
+        body: encode_body(body_value),
+    };
+}
+
+fn langsearch_request(query: Text, max_results: Integer, api_key: Text, base_url: Text) -> HttpRequestSpec {
+    let body_value = std::serde::object(
+        ["query", "count"],
+        [std::serde::text(query), std::serde::integer(max_results)]
+    );
+    let headers = [
+        "Accept: application/json",
+        "Content-Type: application/json",
+        "Authorization: Bearer " + api_key,
+        "User-Agent: " + user_agent(),
+    ];
+    return record HttpRequestSpec {
+        method: "POST",
+        url: endpoint_for("langsearch", base_url),
+        headers: headers,
+        body: encode_body(body_value),
+    };
+}
+
+fn provider_request(provider_name: Text, query: Text, max_results: Integer, base_url: Text, api_key: Text) -> Result<HttpRequestSpec, Text> {
+    let name = std::text::to_lower(std::text::trim(provider_name));
+    let result: Result<HttpRequestSpec, Text> = Error("unknown provider: " + name);
+    if name == "searxng" {
+        result = Ok(searxng_request(query, base_url));
+    } else if name == "brave" {
+        if api_key == "" {
+            result = Error("brave: missing API key");
+        } else {
+            result = Ok(brave_request(query, max_results, api_key, base_url));
+        }
+    } else if name == "tavily" {
+        if api_key == "" {
+            result = Error("tavily: missing API key");
+        } else {
+            result = Ok(tavily_request(query, max_results, api_key, base_url));
+        }
+    } else if name == "langsearch" {
+        if api_key == "" {
+            result = Error("langsearch: missing API key");
+        } else {
+            result = Ok(langsearch_request(query, max_results, api_key, base_url));
+        }
+    }
+    return result;
+}
+
+// -- providers_tried observability ------------------------------------------
+
+fn truncate_detail(message: Text) -> Text {
+    let out = message;
+    if std::text::length(out) > 200 {
+        out = std::text::slice(out, 0, 200);
+    }
+    return out;
+}
+
+fn attempt_empty(provider_name: Text, query: Text) -> ProviderAttempt {
+    return record ProviderAttempt {
+        provider_name: provider_name,
+        query: query,
+        outcome: "empty",
+        detail: "no results returned",
+    };
+}
+
+fn attempt_irrelevant(provider_name: Text, query: Text, count: Integer) -> ProviderAttempt {
+    return record ProviderAttempt {
+        provider_name: provider_name,
+        query: query,
+        outcome: "irrelevant",
+        detail: "none of the query's distinctive terms appear in " + std::text::from_int(count) + " results",
+    };
+}
+
+fn attempt_selected(provider_name: Text, query: Text, count: Integer) -> ProviderAttempt {
+    return record ProviderAttempt {
+        provider_name: provider_name,
+        query: query,
+        outcome: "selected",
+        detail: std::text::from_int(count) + " results",
+    };
+}
+
+fn attempt_error(provider_name: Text, query: Text, message: Text) -> ProviderAttempt {
+    return record ProviderAttempt {
+        provider_name: provider_name,
+        query: query,
+        outcome: "error",
+        detail: truncate_detail(message),
+    };
+}
+
+fn attempt_skipped(provider_name: Text, query: Text) -> ProviderAttempt {
+    return record ProviderAttempt {
+        provider_name: provider_name,
+        query: query,
+        outcome: "skipped",
+        detail: "chain time budget exhausted",
+    };
+}
+
+fn evaluate_pool(provider_name: Text, query: Text, candidates: List<SearchCandidate>) -> ProviderAttempt {
+    let count = std::list::len(candidates);
+    let attempt = attempt_empty(provider_name, query);
+    if count == 0 {
+        attempt = attempt_empty(provider_name, query);
+    } else if !has_distinctive_overlap(query, candidates) {
+        attempt = attempt_irrelevant(provider_name, query, count);
+    } else {
+        attempt = attempt_selected(provider_name, query, count);
+    }
+    return attempt;
+}
+
+fn abandonment_reason(attempt: ProviderAttempt) -> Text {
+    let out = attempt.detail;
+    if attempt.outcome == "selected" {
+        out = "";
+    }
+    return out;
+}
+
+fn describe_attempt(attempt: ProviderAttempt) -> Text {
+    return attempt.provider_name + ":" + attempt.outcome + ":" + attempt.detail;
+}
+
+fn attempt_value(attempt: ProviderAttempt) -> Text {
+    return std::serde::object(
+        ["provider", "query", "outcome", "detail"],
+        [
+            std::serde::text(attempt.provider_name),
+            std::serde::text(attempt.query),
+            std::serde::text(attempt.outcome),
+            std::serde::text(attempt.detail),
+        ]
+    );
+}
+
+fn attempts_json(attempts: List<ProviderAttempt>) -> Text {
+    let values: List<Text> = [];
+    for attempt in attempts {
+        std::list::push(values, attempt_value(attempt));
+    }
+    return encode_body(std::serde::list(values));
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_provider_chain_auto_order() -> Boolean {
+    let empty: List<Text> = [];
+    let none = provider_chain("auto", empty);
+    let some = provider_chain("auto", ["tavily", "brave"]);
+    let all = provider_chain("auto", ["brave", "tavily", "langsearch"]);
+    return std::text::join(none.providers, ",") == "searxng"
+        && std::list::len(none.notes) == 0
+        && std::text::join(some.providers, ",") == "brave,tavily,searxng"
+        && std::text::join(all.providers, ",") == "brave,tavily,langsearch,searxng";
+}
+
+fn test_provider_chain_explicit_and_notes() -> Boolean {
+    let empty: List<Text> = [];
+    let forced = provider_chain("  TAVILY ", ["tavily"]);
+    let keyless = provider_chain("tavily", empty);
+    let unknown = provider_chain("bing", ["brave"]);
+    let searx = provider_chain("searxng", empty);
+    let auto_empty = provider_chain("", empty);
+    return std::text::join(forced.providers, ",") == "tavily"
+        && std::list::len(forced.notes) == 0
+        && std::text::join(keyless.providers, ",") == "searxng"
+        && std::list::len(keyless.notes) == 1
+        && std::list::get(keyless.notes, 0) == "tavily: missing API key"
+        && std::text::join(unknown.providers, ",") == "searxng"
+        && std::list::get(unknown.notes, 0) == "bing: unknown provider"
+        && std::text::join(searx.providers, ",") == "searxng"
+        && std::text::join(auto_empty.providers, ",") == "searxng";
+}
+
+fn test_resolve_search_provider() -> Boolean {
+    let empty: List<Text> = [];
+    let auto_none = resolve_search_provider("auto", empty);
+    let auto_keyed = resolve_search_provider("auto", ["tavily", "brave"]);
+    let explicit = resolve_search_provider("langsearch", ["langsearch"]);
+    return std::text::join(auto_none.providers, ",") == "searxng"
+        && std::text::join(auto_keyed.providers, ",") == "brave"
+        && std::text::join(explicit.providers, ",") == "langsearch";
+}
+
+fn test_request_builders() -> Boolean {
+    let searx = searxng_request("kuzu db", "");
+    let brave = brave_request("kuzu db", 10, "brave-key", "");
+    let tavily = tavily_request("kuzu db", 7, "tavily-key", "");
+    let langsearch = langsearch_request("kuzu db", 7, "lang-key", "");
+    let brave_header = false;
+    for header in brave.headers {
+        if header == "X-Subscription-Token: brave-key" {
+            brave_header = true;
+        }
+    }
+    let tavily_body = match std::serde::json_decode(tavily.body) {
+        case Ok(value): value;
+        case Error(_): std::serde::null();
+    };
+    let tavily_ok = kind_of_name(tavily_body) == "object"
+        && json_text(tavily_body, "query") == "kuzu db"
+        && json_int(tavily_body, "max_results") == 7
+        && json_text(tavily_body, "search_depth") == "basic";
+    let lang_body = match std::serde::json_decode(langsearch.body) {
+        case Ok(value): value;
+        case Error(_): std::serde::null();
+    };
+    let lang_ok = json_text(lang_body, "query") == "kuzu db"
+        && json_int(lang_body, "count") == 7;
+    let auth_ok = false;
+    for header in langsearch.headers {
+        if header == "Authorization: Bearer lang-key" {
+            auth_ok = true;
+        }
+    }
+    return searx.method == "GET"
+        && std::text::contains(searx.url, "q=kuzu%20db")
+        && std::text::contains(searx.url, "format=json")
+        && brave.method == "GET"
+        && brave.url == "https://api.search.brave.com/res/v1/web/search?q=kuzu%20db&count=10"
+        && brave_header
+        && tavily.method == "POST"
+        && tavily.url == "https://api.tavily.com/search"
+        && tavily_ok
+        && langsearch.method == "POST"
+        && langsearch.url == "https://api.langsearch.com/v1/web-search"
+        && lang_ok
+        && auth_ok;
+}
+
+fn kind_of_name(value: Text) -> Text {
+    let out = "";
+    match std::serde::kind(value) {
+        case Ok(name): { out = name; }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn json_text(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(found): { out = found; }
+                case Error(_): { out = ""; }
+            }
+        }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn json_int(value: Text, key: Text) -> Integer {
+    let out = 0;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_integer(member) {
+                case Ok(found): { out = found; }
+                case Error(_): { out = 0; }
+            }
+        }
+        case Error(_): { out = 0; }
+    }
+    return out;
+}
+
+fn test_provider_request_dispatch() -> Boolean {
+    let searx = match provider_request("searxng", "q", 5, "", "") {
+        case Ok(spec): spec.url;
+        case Error(_): "";
+    };
+    let missing_key = match provider_request("brave", "q", 5, "", "") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let unknown = match provider_request("nope", "q", 5, "", "") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let custom = match provider_request("brave", "q", 5, "https://mirror.test/search", "key") {
+        case Ok(spec): spec.url;
+        case Error(_): "";
+    };
+    return std::text::contains(searx, "127.0.0.1:8088/search?q=q&format=json")
+        && missing_key == "brave: missing API key"
+        && unknown == "unknown provider: nope"
+        && custom == "https://mirror.test/search?q=q&count=5";
+}
+
+fn test_fold_text_and_distill_query() -> Boolean {
+    let folded = fold_text("KùzuDB Búsqueda");
+    let distilled = distill_query("como funciona KuzuDB en 2026");
+    let all_noise = distill_query("que es");
+    let kept = distill_query("KuzuDB bitmap search");
+    return folded == "kuzudb busqueda"
+        && distilled == "funciona KuzuDB"
+        && all_noise == "que es"
+        && kept == "KuzuDB bitmap search";
+}
+
+fn test_distinctive_terms_and_overlap() -> Boolean {
+    let terms = distinctive_terms("¿Cómo funciona KùzuDB en 2026?");
+    let none = distinctive_terms("the and 2026 github.com");
+    let relevant = [
+        record SearchCandidate {
+            title: "KùzuDB graph engine",
+            snippet: "embedded property graph",
+            url: "https://example.com/kuzudb",
+        },
+    ];
+    let unrelated = [
+        record SearchCandidate {
+            title: "Weather report",
+            snippet: "sunny tomorrow",
+            url: "https://example.com/weather",
+        },
+    ];
+    let empty: List<SearchCandidate> = [];
+    return std::text::join(terms, ",") == "funciona,kuzudb"
+        && std::list::len(none) == 0
+        && has_distinctive_overlap("KùzuDB engine", relevant)
+        && !has_distinctive_overlap("KùzuDB engine", unrelated)
+        && !has_distinctive_overlap("KùzuDB engine", empty)
+        && has_distinctive_overlap("the of and", unrelated);
+}
+
+fn test_pool_and_timeout_bounds() -> Boolean {
+    let budget = chain_budget(6.0, 4);
+    let short = chain_budget(1.0, 1);
+    let capped_attempt = attempt_timeout(6.0, 0.2);
+    let full_attempt = attempt_timeout(6.0, 100.0);
+    let floor_attempt = attempt_timeout(0.3, 1.0);
+    return pool_size(5) == 15
+        && pool_size(1) == 10
+        && pool_size(100) == 15
+        && budget > 19.999 && budget < 20.001
+        && short > 0.999 && short < 1.001
+        && capped_attempt > 0.499 && capped_attempt < 0.501
+        && full_attempt == 6.0
+        && floor_attempt > 0.499 && floor_attempt < 0.501;
+}
+
+fn test_attempts_and_evaluate_pool() -> Boolean {
+    let empty_pool: List<SearchCandidate> = [];
+    let relevant = [
+        record SearchCandidate {
+            title: "KùzuDB graph engine",
+            snippet: "embedded property graph",
+            url: "https://example.com/kuzudb",
+        },
+    ];
+    let unrelated = [
+        record SearchCandidate {
+            title: "Weather report",
+            snippet: "sunny tomorrow",
+            url: "https://example.com/weather",
+        },
+    ];
+    let empty_attempt = evaluate_pool("brave", "KùzuDB engine", empty_pool);
+    let irrelevant_attempt = evaluate_pool("tavily", "KùzuDB engine", unrelated);
+    let selected_attempt = evaluate_pool("searxng", "KùzuDB engine", relevant);
+    let attempts = [
+        empty_attempt,
+        irrelevant_attempt,
+        selected_attempt,
+        attempt_error("brave", "q", "boom"),
+        attempt_skipped("tavily", "q"),
+    ];
+    let report = attempts_json(attempts);
+    let report_value = std::serde::null();
+    match std::serde::json_decode(report) {
+        case Ok(value): { report_value = value; }
+        case Error(_): { }
+    }
+    let decoded = 0;
+    match std::serde::len(report_value) {
+        case Ok(count): { decoded = count; }
+        case Error(_): { decoded = 0; }
+    }
+    return empty_attempt.outcome == "empty"
+        && irrelevant_attempt.outcome == "irrelevant"
+        && std::text::contains(irrelevant_attempt.detail, "1 results")
+        && selected_attempt.outcome == "selected"
+        && selected_attempt.detail == "1 results"
+        && abandonment_reason(selected_attempt) == ""
+        && abandonment_reason(irrelevant_attempt) == irrelevant_attempt.detail
+        && describe_attempt(empty_attempt) == "brave:empty:no results returned"
+        && attempt_error("x", "q", "long").detail == "long"
+        && attempt_skipped("x", "q").detail == "chain time budget exhausted"
+        && decoded == 5
+        && std::text::contains(report, "irrelevant");
+}
+
+fn test_truncate_error_detail() -> Boolean {
+    let long = std::text::join(std::list::repeat(30, "0123456789"), "");
+    let overflow = attempt_error("brave", "q", long);
+    return std::text::length(overflow.detail) == 200
+        && std::text::length(overflow.query) == 1;
+}

@@ -1,0 +1,664 @@
+// registry.hl — typed MCP tool registry, capability selection and dispatch
+// router for src/mcp/registry.py.
+//
+// The catalogue order, capability tags, core fallback and keyword vocabulary
+// mirror the src registry exactly (16 builtins). Schemas are generated as
+// object schemas carrying the required string fields; the full per-property
+// descriptions stay in the src schemas. Dispatch is pure: it validates the
+// tool name, the required arguments, the host_cli allowlist and the web_search
+// query, then returns the canonical route JSON for the effectful layer.
+
+import "./web_search.hl";
+import "./host_cli.hl";
+
+struct ToolDescriptor {
+    name: Text,
+    capabilities: List<Text>,
+    description: Text,
+    required_fields: List<Text>,
+    schema_json: Text,
+}
+
+struct RankedTool {
+    order: Integer,
+    matches: Integer,
+    index: Integer,
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn kind_of(value: Text) -> Text {
+    let out = "";
+    match std::serde::kind(value) {
+        case Ok(name): { out = name; }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn text_of(value: Text) -> Text {
+    let out = "";
+    match std::serde::as_text(value) {
+        case Ok(found): { out = found; }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn encode_json(value: Text) -> Text {
+    let out = "{}";
+    match std::serde::json_encode(value) {
+        case Ok(document): { out = document; }
+        case Error(_): { out = "{}"; }
+    }
+    return out;
+}
+
+fn field_schema() -> Text {
+    return std::serde::object(["type"], [std::serde::text("string")]);
+}
+
+fn object_schema(required_fields: List<Text>) -> Text {
+    let keys: List<Text> = [];
+    let values: List<Text> = [];
+    let required_values: List<Text> = [];
+    for field in required_fields {
+        std::list::push(keys, field);
+        std::list::push(values, field_schema());
+        std::list::push(required_values, std::serde::text(field));
+    }
+    let root = std::serde::object(
+        ["type", "properties", "required"],
+        [
+            std::serde::text("object"),
+            std::serde::object(keys, values),
+            std::serde::list(required_values),
+        ]
+    );
+    return encode_json(root);
+}
+
+fn make_descriptor(name: Text, capabilities: List<Text>, description: Text, required_fields: List<Text>) -> ToolDescriptor {
+    return record ToolDescriptor {
+        name: name,
+        capabilities: capabilities,
+        description: description,
+        required_fields: required_fields,
+        schema_json: object_schema(required_fields),
+    };
+}
+
+fn builtin_registry() -> List<ToolDescriptor> {
+    let tools: List<ToolDescriptor> = [];
+    let no_fields: List<Text> = [];
+    std::list::push(tools, make_descriptor(
+        "web_search",
+        ["search"],
+        "Search the web through the configured provider chain and return verified, reranked results.",
+        ["query"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "verify_source",
+        ["search"],
+        "Verify whether a web source URL is live and reachable (HTTP 200..399).",
+        ["url"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "host_cli",
+        ["execute", "diagnostics"],
+        "Execute a safe host diagnostic CLI command from the allowlisted binaries.",
+        ["command"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "docker_sandbox",
+        ["execute", "code"],
+        "Run code inside an isolated Docker sandbox.",
+        ["code"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "deep_reasoning",
+        ["reason"],
+        "Analyze a problem through the cognitive reasoning graph.",
+        ["problem"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "ocr",
+        ["vision"],
+        "Extract text from an image with OCR.",
+        ["image_path"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "record_dead_end",
+        ["memory"],
+        "Record a failed approach as a dead end in cognitive memory.",
+        ["concept_name", "rationale"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "spawn_subagent",
+        ["delegate"],
+        "Delegate an isolated task to a subagent.",
+        ["task"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "git_clone",
+        ["git", "workspace"],
+        "Clone a git repository into a target directory.",
+        ["repo_url", "target_dir"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "git_inspect",
+        ["git", "workspace"],
+        "Inspect a repository: status, log, diff, branches and changed files.",
+        no_fields
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_index",
+        ["workspace"],
+        "Index or incrementally refresh a project workspace.",
+        no_fields
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_map",
+        ["workspace"],
+        "Return a Tier-0 structural atlas of a workspace (directories, symbols, schemas).",
+        no_fields
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_query",
+        ["workspace"],
+        "Query workspace datasets (SQL), the code symbol graph or indexed text chunks.",
+        ["query"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_inspect",
+        ["workspace"],
+        "Read a surgical line range or symbol definition from a workspace file.",
+        ["file_path"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_write",
+        ["workspace", "write", "code"],
+        "Create or overwrite a file inside the workspace.",
+        ["file_path", "content"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "workspace_exec",
+        ["workspace", "execute", "code"],
+        "Execute a verification, build or test command inside the workspace.",
+        ["command"]
+    ));
+    return tools;
+}
+
+fn tool_names(tools: List<ToolDescriptor>) -> List<Text> {
+    let out: List<Text> = [];
+    for tool in tools {
+        std::list::push(out, tool.name);
+    }
+    return out;
+}
+
+fn find_tool(tools: List<ToolDescriptor>, name: Text) -> Result<ToolDescriptor, Text> {
+    let found: Result<ToolDescriptor, Text> = Error("tool '" + name + "' is not registered");
+    let matched = false;
+    for tool in tools {
+        if !matched && tool.name == name {
+            found = Ok(tool);
+            matched = true;
+        }
+    }
+    return found;
+}
+
+fn capability_names() -> List<Text> {
+    return [
+        "search", "execute", "code", "write", "workspace", "git",
+        "vision", "reason", "delegate", "memory", "diagnostics",
+    ];
+}
+
+fn capability_keywords(capability: Text) -> List<Text> {
+    let out: List<Text> = [];
+    if capability == "search" {
+        out = [
+            "busca", "buscar", "internet", "web", "url", "enlace", "link", "noticia",
+            "noticias", "documentacion", "docs", "precio", "clima", "github",
+            "repositorio", "search", "latest", "version", "descarga", "download",
+        ];
+    } else if capability == "execute" {
+        out = [
+            "ejecuta", "corre", "test", "tests", "pytest", "compila", "script",
+            "terminal", "comando", "run", "execute", "bash", "shell", "benchmark",
+        ];
+    } else if capability == "code" {
+        out = [
+            "codigo", "code", "programa", "funcion", "clase", "implementa",
+            "refactor", "bug", "debug", "fix",
+        ];
+    } else if capability == "write" {
+        out = [
+            "escribe", "escribi", "guarda", "crea", "modifica", "edita", "write",
+            "save", "create", "edit", "patch",
+        ];
+    } else if capability == "workspace" {
+        out = [
+            "archivo", "archivos", "directorio", "carpeta", "file", "files",
+            "directory", "workspace", "repo", "proyecto", "project", "ruta", "path",
+        ];
+    } else if capability == "git" {
+        out = [
+            "git", "commit", "diff", "branch", "rama", "clone", "clona", "merge",
+            "rebase",
+        ];
+    } else if capability == "vision" {
+        out = [
+            "imagen", "foto", "captura", "ocr", "pdf", "documento", "escanea",
+            "image", "screenshot",
+        ];
+    } else if capability == "reason" {
+        out = [
+            "analiza", "razona", "por que", "disena", "arquitectura", "compara",
+            "why", "analyze", "design", "plan", "explica",
+        ];
+    } else if capability == "delegate" {
+        out = [
+            "subagente", "subagent", "delega", "delegate", "paralelo", "parallel",
+        ];
+    } else if capability == "memory" {
+        out = [
+            "recorda", "memoria", "dead end", "callejon", "antipatron", "no repitas",
+            "aprendi", "remember",
+        ];
+    } else if capability == "diagnostics" {
+        out = [
+            "diagnostico", "estado", "proceso", "cpu", "ram", "disco", "disk",
+            "nvidia", "gpu", "vram",
+        ];
+    }
+    return out;
+}
+
+fn detect_capabilities(intent: Text) -> List<Text> {
+    let normalized = web_search::fold_text(intent);
+    let matched: List<Text> = [];
+    for capability in capability_names() {
+        let hit = false;
+        for keyword in capability_keywords(capability) {
+            let pattern = "\\b" + keyword + "\\b";
+            if std::regex::is_match(pattern, normalized) {
+                hit = true;
+            }
+        }
+        if hit {
+            std::list::push(matched, capability);
+        }
+    }
+    return matched;
+}
+
+fn select_tools(tools: List<ToolDescriptor>, intent: Text, limit: Integer) -> List<ToolDescriptor> {
+    let selected: List<ToolDescriptor> = [];
+    if limit <= 0 {
+        return selected;
+    }
+    let capabilities = detect_capabilities(intent);
+    let ranked: List<RankedTool> = [];
+    let count = std::list::len(tools);
+    let index = 0;
+    while index < count {
+        let tool = std::list::get(tools, index);
+        let matches = 0;
+        for capability in tool.capabilities {
+            if list_contains(capabilities, capability) {
+                matches = matches + 1;
+            }
+        }
+        if matches > 0 {
+            std::list::push(ranked, record RankedTool {
+                order: index,
+                matches: matches,
+                index: index,
+            });
+        }
+        index = index + 1;
+    }
+    let ranked_count = std::list::len(ranked);
+    let a = 0;
+    while a < ranked_count {
+        let b = a + 1;
+        while b < ranked_count {
+            let left = std::list::get(ranked, a);
+            let right = std::list::get(ranked, b);
+            let swap = false;
+            if right.matches > left.matches {
+                swap = true;
+            } else if right.matches == left.matches && right.order < left.order {
+                swap = true;
+            }
+            if swap {
+                std::list::set(ranked, a, right);
+                std::list::set(ranked, b, left);
+            }
+            b = b + 1;
+        }
+        a = a + 1;
+    }
+    let i = 0;
+    while i < ranked_count && std::list::len(selected) < limit {
+        let entry = std::list::get(ranked, i);
+        std::list::push(selected, std::list::get(tools, entry.index));
+        i = i + 1;
+    }
+    if std::list::len(selected) == 0 {
+        for core_name in ["web_search", "workspace_query", "record_dead_end"] {
+            if std::list::len(selected) < limit && list_contains(tool_names(tools), core_name) {
+                match find_tool(tools, core_name) {
+                    case Ok(tool): { std::list::push(selected, tool); }
+                    case Error(_): { }
+                }
+            }
+        }
+        for tool in tools {
+            if std::list::len(selected) < limit
+                && std::list::len(tool.capabilities) == 0
+                && !list_contains(tool_names(selected), tool.name) {
+                std::list::push(selected, tool);
+            }
+        }
+    }
+    return selected;
+}
+
+fn dispatch(tools: List<ToolDescriptor>, name: Text, arguments_json: Text) -> Result<Text, Text> {
+    let descriptor = match find_tool(tools, name) {
+        case Ok(found): found;
+        case Error(_): return Error(
+            "tool '" + name + "' is not registered. Available: "
+                + std::text::join(tool_names(tools), ", ")
+        );
+    };
+    let doc = match std::serde::json_decode(arguments_json) {
+        case Ok(value): value;
+        case Error(reason): return Error("invalid arguments for " + name + ": " + reason);
+    };
+    if kind_of(doc) != "object" {
+        return Error("invalid arguments for " + name + ": expected a JSON object");
+    }
+    for field in descriptor.required_fields {
+        let present = false;
+        let is_null = false;
+        match std::serde::get(doc, field) {
+            case Ok(value): {
+                present = true;
+                is_null = kind_of(value) == "null";
+            }
+            case Error(_): { present = false; }
+        }
+        if !present {
+            return Error("missing required argument '" + field + "' for " + name);
+        }
+        if is_null {
+            return Error("argument '" + field + "' for " + name + " cannot be null");
+        }
+    }
+    if name == "host_cli" {
+        let command = "";
+        let command_kind = "";
+        match std::serde::get(doc, "command") {
+            case Ok(value): {
+                command_kind = kind_of(value);
+                command = text_of(value);
+            }
+            case Error(_): { }
+        }
+        if command_kind != "text" {
+            return Error("argument 'command' for host_cli must be a string");
+        }
+        match host_cli::validate_command(command) {
+            case Ok(_): { }
+            case Error(reason): return Error("host_cli rejected: " + reason);
+        }
+    } else if name == "web_search" {
+        let query = "";
+        let query_kind = "";
+        match std::serde::get(doc, "query") {
+            case Ok(value): {
+                query_kind = kind_of(value);
+                query = text_of(value);
+            }
+            case Error(_): { }
+        }
+        if query_kind != "text" {
+            return Error("argument 'query' for web_search must be a string");
+        }
+        if std::text::trim(query) == "" {
+            return Error("web_search query cannot be empty");
+        }
+    }
+    let capabilities: List<Text> = [];
+    for capability in descriptor.capabilities {
+        std::list::push(capabilities, std::serde::text(capability));
+    }
+    let route = std::serde::object(
+        ["tool", "capabilities", "arguments"],
+        [std::serde::text(name), std::serde::list(capabilities), doc]
+    );
+    return Ok(encode_json(route));
+}
+
+fn register_in_mcp(server_id: Integer, tools: List<ToolDescriptor>) -> Integer {
+    let registered = 0;
+    for tool in tools {
+        let required_cap = "core";
+        if std::list::len(tool.capabilities) > 0 {
+            required_cap = std::list::get(tool.capabilities, 0);
+        }
+        if std::mcp::tool_register(
+            server_id,
+            tool.name,
+            tool.description,
+            required_cap,
+            tool.schema_json
+        ) {
+            registered = registered + 1;
+        }
+    }
+    return registered;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_builtin_registry_catalogue() -> Boolean {
+    let tools = builtin_registry();
+    let names = std::text::join(tool_names(tools), ",");
+    return std::list::len(tools) == 16
+        && std::text::starts_with(names, "web_search,verify_source,host_cli,docker_sandbox")
+        && std::text::ends_with(names, "workspace_write,workspace_exec")
+        && std::text::contains(std::list::get(tools, 0).schema_json, "\"required\":[\"query\"]")
+        && std::list::len(std::list::get(tools, 9).required_fields) == 0;
+}
+
+fn test_find_tool() -> Boolean {
+    let tools = builtin_registry();
+    let good = match find_tool(tools, "workspace_map") {
+        case Ok(tool): tool.name == "workspace_map"
+            && std::text::join(tool.capabilities, ",") == "workspace"
+            && std::text::length(tool.schema_json) > 2;
+        case Error(_): false;
+    };
+    let missing = match find_tool(tools, "nope") {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "not registered");
+    };
+    return good && missing;
+}
+
+fn test_detect_capabilities() -> Boolean {
+    return std::text::join(detect_capabilities("search the web"), ",") == "search"
+        && std::text::join(detect_capabilities("run pytest tests"), ",") == "execute"
+        && std::text::join(detect_capabilities("recorda el dead end"), ",") == "memory"
+        && std::text::join(detect_capabilities("analiza la arquitectura por que"), ",") == "reason"
+        && std::text::join(detect_capabilities("genera un subagente paralelo"), ",") == "delegate"
+        && std::text::join(detect_capabilities("nvidia gpu vram"), ",") == "diagnostics"
+        && std::text::join(detect_capabilities("git commit diff"), ",") == "git"
+        && std::text::join(detect_capabilities("imagen ocr"), ",") == "vision"
+        && std::text::join(detect_capabilities("busca informacion oficial"), ",") == "search"
+        && std::list::len(detect_capabilities("buscarmelo")) == 0;
+}
+
+fn test_select_tools_scoring_and_core_fallback() -> Boolean {
+    let tools = builtin_registry();
+    let none = select_tools(tools, "search the web", 0);
+    let one = select_tools(tools, "search the web", 1);
+    let two = select_tools(tools, "search the web", 2);
+    let git = select_tools(tools, "git diff", 3);
+    let write = select_tools(tools, "workspace write", 1);
+    let core = select_tools(tools, "xyzzy", 8);
+    let core_limited = select_tools(tools, "xyzzy", 2);
+    return std::list::len(none) == 0
+        && std::list::len(one) == 1
+        && std::list::get(one, 0).name == "web_search"
+        && std::list::len(two) == 2
+        && std::list::get(two, 0).name == "web_search"
+        && std::list::get(two, 1).name == "verify_source"
+        && std::list::len(git) == 2
+        && std::list::get(git, 0).name == "git_clone"
+        && std::list::get(git, 1).name == "git_inspect"
+        && std::list::len(write) == 1
+        && std::list::get(write, 0).name == "workspace_write"
+        && std::text::join(tool_names(core), ",") == "web_search,workspace_query,record_dead_end"
+        && std::text::join(tool_names(core_limited), ",") == "web_search,workspace_query";
+}
+
+fn test_dispatch_routes_valid_arguments() -> Boolean {
+    let tools = builtin_registry();
+    let search = match dispatch(tools, "web_search", "{\"query\":\"kuzu db\",\"max_results\":5}") {
+        case Ok(route): route;
+        case Error(_): "";
+    };
+    let decoded = std::serde::null();
+    match std::serde::json_decode(search) {
+        case Ok(value): { decoded = value; }
+        case Error(_): { }
+    }
+    let tool_name = "";
+    let query = "";
+    let has_search_cap = false;
+    match std::serde::get(decoded, "tool") {
+        case Ok(value): { tool_name = text_of(value); }
+        case Error(_): { }
+    }
+    match std::serde::get(decoded, "arguments") {
+        case Ok(args): {
+            match std::serde::get(args, "query") {
+                case Ok(value): { query = text_of(value); }
+                case Error(_): { }
+            }
+        }
+        case Error(_): { }
+    }
+    match std::serde::get(decoded, "capabilities") {
+        case Ok(caps): {
+            let n = 0;
+            match std::serde::len(caps) {
+                case Ok(length): { n = length; }
+                case Error(_): { n = 0; }
+            }
+            let i = 0;
+            while i < n {
+                match std::serde::at(caps, i) {
+                    case Ok(value): {
+                        if text_of(value) == "search" {
+                            has_search_cap = true;
+                        }
+                    }
+                    case Error(_): { }
+                }
+                i = i + 1;
+            }
+        }
+        case Error(_): { }
+    }
+    let host = match dispatch(tools, "host_cli", "{\"command\":\"df -h\"}") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let empty_write = match dispatch(tools, "workspace_write", "{\"file_path\":\"a.py\",\"content\":\"\"}") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let no_args = match dispatch(tools, "git_inspect", "{}") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return tool_name == "web_search"
+        && query == "kuzu db"
+        && has_search_cap
+        && host
+        && empty_write
+        && no_args;
+}
+
+fn test_dispatch_rejects_invalid_calls() -> Boolean {
+    let tools = builtin_registry();
+    let unknown = match dispatch(tools, "nope", "{}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let missing = match dispatch(tools, "web_search", "{}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let null_arg = match dispatch(tools, "web_search", "{\"query\":null}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let non_object = match dispatch(tools, "web_search", "[]") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let bad_json = match dispatch(tools, "web_search", "not json") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let empty_query = match dispatch(tools, "web_search", "{\"query\":\"  \"}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let bad_type = match dispatch(tools, "web_search", "{\"query\":5}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let host_denied = match dispatch(tools, "host_cli", "{\"command\":\"rm -rf /\"}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let host_type = match dispatch(tools, "host_cli", "{\"command\":5}") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    return std::text::contains(unknown, "not registered")
+        && std::text::contains(unknown, "Available:")
+        && std::text::contains(missing, "missing required argument 'query'")
+        && std::text::contains(null_arg, "cannot be null")
+        && std::text::contains(non_object, "expected a JSON object")
+        && std::text::contains(bad_json, "invalid arguments")
+        && std::text::contains(empty_query, "query cannot be empty")
+        && std::text::contains(bad_type, "must be a string")
+        && std::text::contains(host_denied, "host_cli rejected")
+        && std::text::contains(host_type, "must be a string");
+}
+
+fn test_register_in_mcp() -> Boolean {
+    let server = std::mcp::server_create("registry-test", "1.0.0");
+    let registered = register_in_mcp(server, builtin_registry());
+    return registered == 16;
+}
