@@ -1,0 +1,607 @@
+// slash.hl — pure slash-command grammar and autocomplete for the Synap REPLs.
+//
+// Mirrors src/cli/repl/router.py and the command registrations in
+// src/cli/repl/commands.py, src/cli/commands/chat.py and src/cli/prompt.py:
+// both REPLs share one command table, aliases resolve to their canonical
+// command, and malformed invocations fail with a typed Result instead of
+// silently falling through to the model.
+
+struct SlashCommand {
+    kind: Text,
+    raw: Text,
+    args: Text,
+    primary: Text,
+    subcommand: Text,
+    approach: Text,
+    deep: Boolean,
+    drop: Boolean,
+    outcome: Text,
+}
+
+fn dialectic_approaches() -> List<Text> {
+    return ["standard", "socratic", "hegelian", "steelman", "devil_advocate"];
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn split_ws(text: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let parts = std::text::split(std::text::trim(text), " ");
+    for part in parts {
+        let token = std::text::trim(part);
+        if token != "" {
+            std::list::push(out, token);
+        }
+    }
+    return out;
+}
+
+fn join_from(values: List<Text>, start: Integer) -> Text {
+    let out: List<Text> = [];
+    let i = start;
+    while i < std::list::len(values) {
+        std::list::push(out, std::list::get(values, i));
+        i = i + 1;
+    }
+    return std::text::join(out, " ");
+}
+
+fn empty_slash(kind: Text, raw: Text) -> SlashCommand {
+    return record SlashCommand {
+        kind: kind,
+        raw: raw,
+        args: "",
+        primary: "",
+        subcommand: "",
+        approach: "",
+        deep: false,
+        drop: false,
+        outcome: "handled",
+    };
+}
+
+fn is_slash(input: Text) -> Boolean {
+    let clean = std::text::trim(input);
+    let out = false;
+    if clean != "" && std::text::starts_with(clean, "/") {
+        out = true;
+    }
+    return out;
+}
+
+fn parse_slash(input: Text) -> Result<SlashCommand, Text> {
+    let out: Result<SlashCommand, Text> = Error("not a slash command");
+    let clean = std::text::trim(input);
+    if clean == "" || !std::text::starts_with(clean, "/") {
+        out = Error("not a slash command: " + input);
+    } else {
+        let tokens = split_ws(clean);
+        if std::list::len(tokens) == 0 {
+            out = Error("empty slash command");
+        } else {
+            let head = std::list::get(tokens, 0);
+            let rest = std::list::slice(tokens, 1, std::list::len(tokens));
+            let count = std::list::len(rest);
+            let args = join_from(tokens, 1);
+            let primary = "";
+            if count > 0 {
+                primary = std::list::get(rest, 0);
+            }
+            if head == "/exit" || head == "/quit" {
+                if count == 0 {
+                    let cmd = empty_slash("/exit", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: cmd.args,
+                        primary: cmd.primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: false,
+                        outcome: "exit",
+                    });
+                } else if count == 1 && std::list::get(rest, 0) == "--drop" {
+                    let cmd = empty_slash("/exit", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: cmd.args,
+                        primary: cmd.primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: true,
+                        outcome: "exit",
+                    });
+                } else {
+                    out = Error("usage: " + head + " [--drop]");
+                }
+            } else if head == "/help" || head == "/?" {
+                if count != 0 {
+                    out = Error("usage: /help (takes no arguments)");
+                } else {
+                    out = Ok(empty_slash("/help", head));
+                }
+            } else if head == "/goal" {
+                if count == 0 {
+                    out = Error("usage: /goal <objective>");
+                } else {
+                    let cmd = empty_slash("/goal", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/think" || head == "/think:deep" {
+                if count == 0 {
+                    out = Error("usage: " + head + " <problem or objective>");
+                } else {
+                    let deep = head == "/think:deep";
+                    let cmd = empty_slash("/think", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/dialectic" {
+                let approach = "";
+                let problem: List<Text> = [];
+                let bad = "";
+                let i = 0;
+                while i < count && bad == "" {
+                    let token = std::list::get(rest, i);
+                    if token == "--approach" {
+                        if i + 1 >= count {
+                            bad = "--approach requires a value";
+                        } else {
+                            approach = std::text::to_lower(std::text::trim(std::list::get(rest, i + 1)));
+                            if approach == "" {
+                                bad = "--approach requires a non-empty value";
+                            }
+                            i = i + 2;
+                        }
+                    } else if std::text::starts_with(token, "--approach=") {
+                        let start = std::text::length("--approach=");
+                        approach = std::text::to_lower(std::text::trim(std::text::slice(token, start, std::text::length(token))));
+                        if approach == "" {
+                            bad = "--approach requires a non-empty value";
+                        }
+                        i = i + 1;
+                    } else {
+                        std::list::push(problem, token);
+                        i = i + 1;
+                    }
+                }
+                if bad == "" && approach != "" && !list_contains(dialectic_approaches(), approach) {
+                    bad = "unknown dialectic approach: " + approach
+                        + " (valid: " + std::text::join(dialectic_approaches(), " | ") + ")";
+                }
+                if bad == "" && std::list::len(problem) == 0 {
+                    bad = "usage: /dialectic [--approach <name>] <problem>";
+                }
+                if bad != "" {
+                    out = Error(bad);
+                } else {
+                    let cmd = empty_slash("/dialectic", head);
+                    let problem_text = std::text::join(problem, " ");
+                    let problem_primary = std::list::get(problem, 0);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: problem_text,
+                        primary: problem_primary,
+                        subcommand: cmd.subcommand,
+                        approach: approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/curiosity" {
+                let sub = "status";
+                if count > 0 {
+                    sub = std::text::to_lower(std::list::get(rest, 0));
+                }
+                let bad = "";
+                if !list_contains(["status", "harvest", "explore"], sub) {
+                    bad = "usage: /curiosity [status|harvest|explore [cue]]";
+                } else if (sub == "status" || sub == "harvest") && count > 1 {
+                    bad = "usage: /curiosity " + sub + " (takes no arguments)";
+                } else if sub == "explore" && count > 2 {
+                    bad = "usage: /curiosity explore [cue]";
+                }
+                if bad != "" {
+                    out = Error(bad);
+                } else {
+                    let cmd = empty_slash("/curiosity", head);
+                    let cue = "";
+                    if count > 1 {
+                        cue = std::list::get(rest, 1);
+                    }
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: cue,
+                        subcommand: sub,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/dream" {
+                let sub = "status";
+                if count > 0 {
+                    sub = std::text::to_lower(std::list::get(rest, 0));
+                }
+                let bad = "";
+                if !list_contains(["status", "cycle"], sub) {
+                    bad = "usage: /dream [status|cycle]";
+                } else if count > 1 {
+                    bad = "usage: /dream [status|cycle] (takes no extra arguments)";
+                }
+                if bad != "" {
+                    out = Error(bad);
+                } else {
+                    let cmd = empty_slash("/dream", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: sub,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/command" {
+                if count == 0 {
+                    out = Error("usage: /command <diagnostic command>");
+                } else {
+                    let cmd = empty_slash("/command", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/fork" {
+                if count == 0 {
+                    out = Error("usage: /fork <new-universe-id> [name]");
+                } else if count > 2 {
+                    out = Error("usage: /fork <new-universe-id> [name]");
+                } else {
+                    let cmd = empty_slash("/fork", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else if head == "/reflect" || head == "/stats" || head == "/warnings"
+                || head == "/clear" || head == "/abort" {
+                if count != 0 {
+                    out = Error("usage: " + head + " (takes no arguments)");
+                } else {
+                    let cmd = empty_slash(head, head);
+                    let outcome = "handled";
+                    if head == "/abort" {
+                        outcome = "exit";
+                    }
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: cmd.args,
+                        primary: cmd.primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: outcome,
+                    });
+                }
+            } else if head == "/purge" {
+                let cmd = empty_slash("/purge", head);
+                out = Ok(record SlashCommand {
+                    kind: cmd.kind,
+                    raw: cmd.raw,
+                    args: args,
+                    primary: primary,
+                    subcommand: cmd.subcommand,
+                    approach: cmd.approach,
+                    deep: cmd.deep,
+                    drop: cmd.drop,
+                    outcome: "handled",
+                });
+            } else if head == "/reject" {
+                if count == 0 {
+                    out = Error("usage: /reject <reason>");
+                } else {
+                    let cmd = empty_slash("/reject", head);
+                    out = Ok(record SlashCommand {
+                        kind: cmd.kind,
+                        raw: cmd.raw,
+                        args: args,
+                        primary: primary,
+                        subcommand: cmd.subcommand,
+                        approach: cmd.approach,
+                        deep: cmd.deep,
+                        drop: cmd.drop,
+                        outcome: "handled",
+                    });
+                }
+            } else {
+                out = Error("unknown slash command: " + head);
+            }
+        }
+    }
+    return out;
+}
+
+fn slash_outcome(input: Text) -> Text {
+    let out = "message";
+    if is_slash(input) {
+        match parse_slash(input) {
+            case Ok(command): {
+                out = command.outcome;
+            }
+            case Error(_): {
+                out = "message";
+            }
+        }
+    }
+    return out;
+}
+
+fn candidate_names() -> List<Text> {
+    let names: List<Text> = [
+        "/goal",
+        "/think",
+        "/think:deep",
+        "/dialectic",
+        "/curiosity",
+        "/dream",
+        "/command",
+        "/reflect",
+        "/fork",
+        "/stats",
+        "/warnings",
+        "/help",
+        "/?",
+        "/exit",
+        "/quit",
+        "/clear",
+        "/abort",
+        "/purge",
+        "/reject",
+    ];
+    return std::list::sort(names);
+}
+
+fn candidates(prefix: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let word = std::text::trim(prefix);
+    if word != "" && std::text::starts_with(word, "/") && !std::text::contains(word, " ") {
+        for name in candidate_names() {
+            if std::text::starts_with(name, word) && name != word {
+                std::list::push(out, name);
+            }
+        }
+    }
+    return out;
+}
+
+fn slash_is(result: Result<SlashCommand, Text>, kind: Text, args: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(command): {
+            out = command.kind == kind && command.args == args;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn slash_is_error(result: Result<SlashCommand, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): {
+            out = false;
+        }
+        case Error(_): {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn slash_value(result: Result<SlashCommand, Text>) -> SlashCommand {
+    let out = empty_slash("", "");
+    match result {
+        case Ok(command): {
+            out = command;
+        }
+        case Error(_): {
+            out = empty_slash("", "");
+        }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_parse_goal_requires_objective() -> Boolean {
+    return slash_is_error(parse_slash("/goal"))
+        && slash_is_error(parse_slash("/goal   "));
+}
+
+fn test_parse_goal_and_command_keep_args() -> Boolean {
+    let goal = parse_slash("/goal write a book about linear algebra");
+    let command = parse_slash("/command git status");
+    return slash_is(goal, "/goal", "write a book about linear algebra")
+        && slash_is(command, "/command", "git status");
+}
+
+fn test_parse_think_and_think_deep() -> Boolean {
+    let plain = parse_slash("/think compare graph engines");
+    let deep = parse_slash("/think:deep balance GPU and CPU");
+    let deep_cmd = slash_value(deep);
+    return slash_is(plain, "/think", "compare graph engines")
+        && !slash_value(plain).deep
+        && slash_is(deep, "/think", "balance GPU and CPU")
+        && deep_cmd.deep
+        && deep_cmd.raw == "/think:deep"
+        && slash_is_error(parse_slash("/think"))
+        && slash_is_error(parse_slash("/think:deep"));
+}
+
+fn test_parse_dialectic_approach_forms() -> Boolean {
+    let spaced = slash_value(parse_slash("/dialectic --approach socratic is X safe?"));
+    let equals = slash_value(parse_slash("/dialectic --approach=HEGELIAN is X safe?"));
+    let none = slash_value(parse_slash("/dialectic is X safe?"));
+    return spaced.kind == "/dialectic"
+        && spaced.approach == "socratic"
+        && spaced.args == "is X safe?"
+        && equals.approach == "hegelian"
+        && equals.args == "is X safe?"
+        && none.approach == ""
+        && none.args == "is X safe?";
+}
+
+fn test_parse_dialectic_rejects_bad_inputs() -> Boolean {
+    return slash_is_error(parse_slash("/dialectic"))
+        && slash_is_error(parse_slash("/dialectic --approach standard"))
+        && slash_is_error(parse_slash("/dialectic --approach"))
+        && slash_is_error(parse_slash("/dialectic --approach=nope is X safe?"))
+        && slash_is_error(parse_slash("/dialectic --approach= is X safe?"));
+}
+
+fn test_parse_curiosity_subcommands() -> Boolean {
+    let status = slash_value(parse_slash("/curiosity"));
+    let harvest = slash_value(parse_slash("/curiosity harvest"));
+    let explore = slash_value(parse_slash("/curiosity explore cue-9"));
+    return status.kind == "/curiosity" && status.subcommand == "status"
+        && harvest.subcommand == "harvest"
+        && explore.subcommand == "explore" && explore.primary == "cue-9"
+        && slash_is_error(parse_slash("/curiosity harvest extra"))
+        && slash_is_error(parse_slash("/curiosity dance"))
+        && slash_is_error(parse_slash("/curiosity explore a b"));
+}
+
+fn test_parse_dream_subcommands() -> Boolean {
+    let status = slash_value(parse_slash("/dream"));
+    let cycle = slash_value(parse_slash("/dream CYCLE"));
+    return status.kind == "/dream" && status.subcommand == "status"
+        && cycle.subcommand == "cycle"
+        && slash_is_error(parse_slash("/dream sleep"))
+        && slash_is_error(parse_slash("/dream cycle now"));
+}
+
+fn test_parse_fork_requires_id_and_allows_name() -> Boolean {
+    let one = slash_value(parse_slash("/fork univ-experiment-2"));
+    let two = slash_value(parse_slash("/fork univ-experiment-2 branch"));
+    return one.kind == "/fork" && one.primary == "univ-experiment-2"
+        && slash_is_error(parse_slash("/fork"))
+        && slash_is_error(parse_slash("/fork univ-experiment-2 branch extra"))
+        && two.args == "univ-experiment-2 branch";
+}
+
+fn test_parse_no_argument_commands_validate_usage() -> Boolean {
+    let reflect = slash_value(parse_slash("/reflect"));
+    let stats = slash_value(parse_slash("/stats"));
+    let warnings = slash_value(parse_slash("/warnings"));
+    let help = slash_value(parse_slash("/?"));
+    return reflect.kind == "/reflect" && reflect.outcome == "handled"
+        && stats.kind == "/stats"
+        && warnings.kind == "/warnings"
+        && help.kind == "/help"
+        && slash_is_error(parse_slash("/reflect now"))
+        && slash_is_error(parse_slash("/stats --json"))
+        && slash_is_error(parse_slash("/warnings all"))
+        && slash_is_error(parse_slash("/help me"));
+}
+
+fn test_parse_exit_and_aliases() -> Boolean {
+    let exit_cmd = slash_value(parse_slash("/exit"));
+    let quit_cmd = slash_value(parse_slash("/quit"));
+    let drop_cmd = slash_value(parse_slash("/exit --drop"));
+    let abort_cmd = slash_value(parse_slash("/abort"));
+    return exit_cmd.kind == "/exit" && exit_cmd.outcome == "exit" && !exit_cmd.drop
+        && quit_cmd.kind == "/exit" && quit_cmd.outcome == "exit"
+        && drop_cmd.kind == "/exit" && drop_cmd.outcome == "exit" && drop_cmd.drop
+        && abort_cmd.kind == "/abort" && abort_cmd.outcome == "exit"
+        && slash_is_error(parse_slash("/exit now"))
+        && slash_is_error(parse_slash("/exit --drop now"));
+}
+
+fn test_parse_rejects_unknown_and_non_slash() -> Boolean {
+    return slash_is_error(parse_slash("hello world"))
+        && slash_is_error(parse_slash(""))
+        && slash_is_error(parse_slash("/does-not-exist"));
+}
+
+fn test_slash_outcome_routes_message_exit_handled() -> Boolean {
+    return slash_outcome("plain message") == "message"
+        && slash_outcome("  /exit  ") == "exit"
+        && slash_outcome("/stats") == "handled"
+        && slash_outcome("/goal ship it") == "handled"
+        && slash_outcome("/unknown") == "message";
+}
+
+fn test_candidates_filter_and_exclude_exact() -> Boolean {
+    let slash = candidates("/");
+    let think = candidates("/think");
+    let th = candidates("/th");
+    let spaced = candidates("/goal now");
+    let plain = candidates("goal");
+    let slash_len = std::list::len(slash);
+    let has_goal = list_contains(slash, "/goal");
+    let has_deep = list_contains(slash, "/think:deep");
+    let think_len = std::list::len(think);
+    return has_goal && has_deep
+        && slash_len == std::list::len(candidate_names())
+        && think_len == 1 && std::list::get(think, 0) == "/think:deep"
+        && std::list::len(th) == 2
+        && std::list::len(spaced) == 0
+        && std::list::len(plain) == 0;
+}

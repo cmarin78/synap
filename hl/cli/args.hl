@@ -1,0 +1,516 @@
+// args.hl — strict pure argument parser for the Synap CLI.
+//
+// Mirrors the command surface of src/cli/main.py and
+// src/cli/commands/{service,status,chat,graph,session,server}.py without any
+// side effects: argv is supplied by the caller and every failure is a typed
+// Result<CliArgs, Text>. Targets/fuel values are validated before dispatch so
+// the binary never runs a half-parsed command.
+
+struct CliArgs {
+    command: Text,
+    target: Text,
+    action: Text,
+    message: Text,
+    universe: Text,
+    limit: Integer,
+    simulated: Boolean,
+    json: Boolean,
+}
+
+fn command_names() -> List<Text> {
+    return [
+        "start",
+        "stop",
+        "restart",
+        "status",
+        "chat",
+        "graph",
+        "session",
+        "server",
+        "help",
+    ];
+}
+
+fn target_names() -> List<Text> {
+    return ["gateway", "server", "worker", "all"];
+}
+
+fn graph_actions() -> List<Text> {
+    return ["stats", "dead-ends", "deadends", "audit", "history", "revalidate"];
+}
+
+fn session_actions() -> List<Text> {
+    return ["list", "fork"];
+}
+
+fn server_actions() -> List<Text> {
+    return ["start", "stop", "status"];
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn default_args() -> CliArgs {
+    return record CliArgs {
+        command: "",
+        target: "",
+        action: "",
+        message: "",
+        universe: "",
+        limit: 10,
+        simulated: false,
+        json: false,
+    };
+}
+
+fn join_names(values: List<Text>) -> Text {
+    return std::text::join(values, " | ");
+}
+
+fn help_text() -> Text {
+    let lines: List<Text> = [];
+    std::list::push(lines, "synap-cli (pure-Helios Wave 5A)");
+    std::list::push(lines, "Usage: synap-cli <command> [target|action] [flags]");
+    std::list::push(lines, "");
+    std::list::push(lines, "Commands:");
+    std::list::push(lines, "  start|stop|restart [all|gateway|server|worker]");
+    std::list::push(lines, "  status [--json]");
+    std::list::push(lines, "  chat [--simulated] [-m <message>] [--universe <id>]");
+    std::list::push(lines, "  graph [stats|dead-ends|audit|history|revalidate] [--limit <n>] [--json]");
+    std::list::push(lines, "  session [list|fork] [--universe <id>] [--json]");
+    std::list::push(lines, "  server [start|stop|status] [--json]");
+    std::list::push(lines, "  help");
+    std::list::push(lines, "");
+    std::list::push(lines, "Flags: --simulated, -m/--message, --universe, --limit, --json, --help");
+    std::list::push(lines, "This Wave 5A binary dispatches help, status and graph stats.");
+    return std::text::join(lines, "\n");
+}
+
+fn is_flag(token: Text) -> Boolean {
+    return token == "-h" || token == "--help" || std::text::starts_with(token, "--") || token == "-m";
+}
+
+fn parse_positive_int(raw: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("expected a positive integer: " + raw);
+    match std::text::parse_int(std::text::trim(raw)) {
+        case Ok(value): {
+            if value >= 1 {
+                out = Ok(value);
+            } else {
+                out = Error("expected an integer >= 1: " + raw);
+            }
+        }
+        case Error(reason): {
+            out = Error("expected an integer: " + raw + " (" + reason + ")");
+        }
+    }
+    return out;
+}
+
+fn parse_argv(argv: List<Text>) -> Result<CliArgs, Text> {
+    let out: Result<CliArgs, Text> = Error("invalid arguments");
+    let count = std::list::len(argv);
+    if count == 0 {
+        out = Error("missing command (valid: " + join_names(command_names()) + ")");
+    } else {
+        let raw_command = std::list::get(argv, 0);
+        let command = std::text::to_lower(std::text::trim(raw_command));
+        if command == "--help" || command == "-h" {
+            let help = default_args();
+            out = Ok(record CliArgs {
+                command: "help",
+                target: help.target,
+                action: help.action,
+                message: help.message,
+                universe: help.universe,
+                limit: help.limit,
+                simulated: help.simulated,
+                json: help.json,
+            });
+        } else if !list_contains(command_names(), command) {
+            out = Error("unknown command: " + raw_command + " (valid: " + join_names(command_names()) + ")");
+        } else {
+            let target = "";
+            let action = "";
+            let message = "";
+            let universe = "";
+            let limit = 10;
+            let simulated = false;
+            let json = false;
+            let help_requested = false;
+            let error = "";
+            let positionals: List<Text> = [];
+            let i = 1;
+            while i < count && error == "" {
+                let token = std::list::get(argv, i);
+                if token == "--help" || token == "-h" {
+                    help_requested = true;
+                } else if token == "--simulated" {
+                    if command != "chat" {
+                        error = "--simulated is only valid for chat";
+                    } else {
+                        simulated = true;
+                    }
+                } else if token == "-m" || token == "--message" {
+                    if command != "chat" {
+                        error = token + " is only valid for chat";
+                    } else if i + 1 >= count {
+                        error = token + " requires a message argument";
+                    } else {
+                        message = std::list::get(argv, i + 1);
+                        if message == "" {
+                            error = token + " requires a non-empty message argument";
+                        }
+                        i = i + 1;
+                    }
+                } else if std::text::starts_with(token, "--message=") {
+                    if command != "chat" {
+                        error = "--message is only valid for chat";
+                    } else {
+                        let start = std::text::length("--message=");
+                        message = std::text::slice(token, start, std::text::length(token));
+                        if message == "" {
+                            error = "--message requires a non-empty value";
+                        }
+                    }
+                } else if token == "--universe" {
+                    if command != "chat" && command != "session" {
+                        error = "--universe is only valid for chat and session";
+                    } else if i + 1 >= count {
+                        error = "--universe requires a universe id";
+                    } else {
+                        universe = std::text::trim(std::list::get(argv, i + 1));
+                        if universe == "" {
+                            error = "--universe requires a non-empty universe id";
+                        }
+                        i = i + 1;
+                    }
+                } else if std::text::starts_with(token, "--universe=") {
+                    if command != "chat" && command != "session" {
+                        error = "--universe is only valid for chat and session";
+                    } else {
+                        let start = std::text::length("--universe=");
+                        universe = std::text::trim(std::text::slice(token, start, std::text::length(token)));
+                        if universe == "" {
+                            error = "--universe requires a non-empty universe id";
+                        }
+                    }
+                } else if token == "--limit" {
+                    if command != "graph" {
+                        error = "--limit is only valid for graph";
+                    } else if i + 1 >= count {
+                        error = "--limit requires a positive integer";
+                    } else {
+                        match parse_positive_int(std::list::get(argv, i + 1)) {
+                            case Ok(value): {
+                                limit = value;
+                            }
+                            case Error(reason): {
+                                error = "--limit: " + reason;
+                            }
+                        }
+                        i = i + 1;
+                    }
+                } else if std::text::starts_with(token, "--limit=") {
+                    if command != "graph" {
+                        error = "--limit is only valid for graph";
+                    } else {
+                        let start = std::text::length("--limit=");
+                        match parse_positive_int(std::text::slice(token, start, std::text::length(token))) {
+                            case Ok(value): {
+                                limit = value;
+                            }
+                            case Error(reason): {
+                                error = "--limit: " + reason;
+                            }
+                        }
+                    }
+                } else if token == "--json" {
+                    json = true;
+                } else if is_flag(token) {
+                    error = "unknown flag: " + token;
+                } else {
+                    std::list::push(positionals, token);
+                }
+                i = i + 1;
+            }
+            if error != "" {
+                out = Error(error);
+            } else if help_requested {
+                let help = default_args();
+                out = Ok(record CliArgs {
+                    command: "help",
+                    target: help.target,
+                    action: help.action,
+                    message: help.message,
+                    universe: help.universe,
+                    limit: help.limit,
+                    simulated: help.simulated,
+                    json: help.json,
+                });
+            } else if std::list::len(positionals) > 1 {
+                out = Error("unexpected argument: " + std::list::get(positionals, 1));
+            } else {
+                let positional = "";
+                if std::list::len(positionals) == 1 {
+                    positional = std::text::trim(std::list::get(positionals, 0));
+                }
+                let problem = "";
+                if command == "start" || command == "stop" || command == "restart" {
+                    target = "all";
+                    if positional != "" {
+                        target = std::text::to_lower(positional);
+                        if !list_contains(target_names(), target) {
+                            problem = "unknown target: " + positional + " (valid: " + join_names(target_names()) + ")";
+                        }
+                    }
+                } else if command == "server" {
+                    action = "status";
+                    if positional != "" {
+                        action = std::text::to_lower(positional);
+                        if !list_contains(server_actions(), action) {
+                            problem = "unknown server action: " + positional + " (valid: " + join_names(server_actions()) + ")";
+                        }
+                    }
+                } else if command == "graph" {
+                    action = "stats";
+                    if positional != "" {
+                        action = std::text::to_lower(positional);
+                        if !list_contains(graph_actions(), action) {
+                            problem = "unknown graph action: " + positional + " (valid: " + join_names(graph_actions()) + ")";
+                        }
+                    }
+                } else if command == "session" {
+                    action = "list";
+                    if positional != "" {
+                        action = std::text::to_lower(positional);
+                        if !list_contains(session_actions(), action) {
+                            problem = "unknown session action: " + positional + " (valid: " + join_names(session_actions()) + ")";
+                        }
+                    }
+                } else if positional != "" {
+                    problem = "unexpected argument for " + command + ": " + positional;
+                }
+                if problem != "" {
+                    out = Error(problem);
+                } else if command == "help" && positional != "" {
+                    out = Error("help takes no arguments");
+                } else {
+                    if command == "chat" && universe == "" {
+                        universe = "univ-default";
+                    }
+                    out = Ok(record CliArgs {
+                        command: command,
+                        target: target,
+                        action: action,
+                        message: message,
+                        universe: universe,
+                        limit: limit,
+                        simulated: simulated,
+                        json: json,
+                    });
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn parsed_is(parsed: Result<CliArgs, Text>, command: Text, target: Text, action: Text) -> Boolean {
+    let out = false;
+    match parsed {
+        case Ok(value): {
+            out = value.command == command && value.target == target && value.action == action;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn parsed_level(parsed: Result<CliArgs, Text>) -> CliArgs {
+    let out = default_args();
+    match parsed {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+            out = default_args();
+        }
+    }
+    return out;
+}
+
+fn parsed_is_error(parsed: Result<CliArgs, Text>) -> Boolean {
+    let out = false;
+    match parsed {
+        case Ok(_): {
+            out = false;
+        }
+        case Error(_): {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn error_text(parsed: Result<CliArgs, Text>) -> Text {
+    let out = "";
+    match parsed {
+        case Ok(_): {
+            out = "";
+        }
+        case Error(reason): {
+            out = reason;
+        }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_parse_empty_is_error() -> Boolean {
+    let argv: List<Text> = [];
+    return parsed_is_error(parse_argv(argv));
+}
+
+fn test_parse_help_forms() -> Boolean {
+    let flag: List<Text> = ["--help"];
+    let short: List<Text> = ["-h"];
+    let word: List<Text> = ["help"];
+    let trailing: List<Text> = ["status", "--help"];
+    return parsed_is(parse_argv(flag), "help", "", "")
+        && parsed_is(parse_argv(short), "help", "", "")
+        && parsed_is(parse_argv(word), "help", "", "")
+        && parsed_is(parse_argv(trailing), "help", "", "");
+}
+
+fn test_parse_status_defaults_and_json() -> Boolean {
+    let plain: List<Text> = ["status"];
+    let with_json: List<Text> = ["status", "--json"];
+    let a = parsed_level(parse_argv(plain));
+    let b = parsed_level(parse_argv(with_json));
+    return a.command == "status" && !a.json && b.json && b.limit == 10;
+}
+
+fn test_parse_lifecycle_targets() -> Boolean {
+    let start_default: List<Text> = ["start"];
+    let start_gateway: List<Text> = ["start", "gateway"];
+    let stop_worker: List<Text> = ["stop", "worker"];
+    let restart_all: List<Text> = ["restart", "ALL"];
+    let bad: List<Text> = ["start", "database"];
+    return parsed_is(parse_argv(start_default), "start", "all", "")
+        && parsed_is(parse_argv(start_gateway), "start", "gateway", "")
+        && parsed_is(parse_argv(stop_worker), "stop", "worker", "")
+        && parsed_is(parse_argv(restart_all), "restart", "all", "")
+        && parsed_is_error(parse_argv(bad));
+}
+
+fn test_parse_chat_flags() -> Boolean {
+    let argv: List<Text> = ["chat", "--simulated", "-m", "hello world", "--universe", "u-42"];
+    let parsed = parsed_level(parse_argv(argv));
+    let default_universe: List<Text> = ["chat"];
+    let defaults = parsed_level(parse_argv(default_universe));
+    return parsed.command == "chat"
+        && parsed.simulated
+        && parsed.message == "hello world"
+        && parsed.universe == "u-42"
+        && defaults.universe == "univ-default"
+        && defaults.message == "";
+}
+
+fn test_parse_chat_equals_forms() -> Boolean {
+    let argv: List<Text> = ["chat", "--message=ping", "--universe=u-7"];
+    let parsed = parsed_level(parse_argv(argv));
+    return parsed.command == "chat" && parsed.message == "ping" && parsed.universe == "u-7";
+}
+
+fn test_parse_graph_stats_and_limit() -> Boolean {
+    let default_stats: List<Text> = ["graph"];
+    let stats: List<Text> = ["graph", "stats"];
+    let limited: List<Text> = ["graph", "dead-ends", "--limit", "25", "--json"];
+    let equals: List<Text> = ["graph", "stats", "--limit=5"];
+    let a = parsed_level(parse_argv(limited));
+    let b = parsed_level(parse_argv(equals));
+    return parsed_is(parse_argv(default_stats), "graph", "", "stats")
+        && parsed_is(parse_argv(stats), "graph", "", "stats")
+        && a.action == "dead-ends" && a.limit == 25 && a.json
+        && b.limit == 5;
+}
+
+fn test_parse_rejects_bad_graph_and_limit() -> Boolean {
+    let bad_action: List<Text> = ["graph", "explode"];
+    let zero: List<Text> = ["graph", "stats", "--limit", "0"];
+    let text: List<Text> = ["graph", "stats", "--limit", "many"];
+    let missing: List<Text> = ["graph", "stats", "--limit"];
+    return parsed_is_error(parse_argv(bad_action))
+        && parsed_is_error(parse_argv(zero))
+        && parsed_is_error(parse_argv(text))
+        && parsed_is_error(parse_argv(missing));
+}
+
+fn test_parse_session_and_server_actions() -> Boolean {
+    let session_default: List<Text> = ["session"];
+    let session_fork: List<Text> = ["session", "fork", "--universe", "u-2"];
+    let server_default: List<Text> = ["server"];
+    let server_stop: List<Text> = ["server", "stop"];
+    let bad_session: List<Text> = ["session", "delete"];
+    let bad_server: List<Text> = ["server", "buy"];
+    let fork = parsed_level(parse_argv(session_fork));
+    return parsed_is(parse_argv(session_default), "session", "", "list")
+        && fork.action == "fork" && fork.universe == "u-2"
+        && parsed_is(parse_argv(server_default), "server", "", "status")
+        && parsed_is(parse_argv(server_stop), "server", "", "stop")
+        && parsed_is_error(parse_argv(bad_session))
+        && parsed_is_error(parse_argv(bad_server));
+}
+
+fn test_parse_flag_scopes_reject_misuse() -> Boolean {
+    let simulated: List<Text> = ["status", "--simulated"];
+    let message: List<Text> = ["status", "-m", "hi"];
+    let universe: List<Text> = ["status", "--universe", "u"];
+    let limit: List<Text> = ["chat", "--limit", "3"];
+    return parsed_is_error(parse_argv(simulated))
+        && parsed_is_error(parse_argv(message))
+        && parsed_is_error(parse_argv(universe))
+        && parsed_is_error(parse_argv(limit));
+}
+
+fn test_parse_unknown_and_extra_arguments() -> Boolean {
+    let unknown_command: List<Text> = ["frobnicate"];
+    let unknown_flag: List<Text> = ["status", "--turbo"];
+    let extra: List<Text> = ["status", "now"];
+    let extra_target: List<Text> = ["start", "gateway", "extra"];
+    let empty_message: List<Text> = ["chat", "--message="];
+    return parsed_is_error(parse_argv(unknown_command))
+        && parsed_is_error(parse_argv(unknown_flag))
+        && parsed_is_error(parse_argv(extra))
+        && parsed_is_error(parse_argv(extra_target))
+        && parsed_is_error(parse_argv(empty_message));
+}
+
+fn test_error_messages_name_the_offender() -> Boolean {
+    let unknown: List<Text> = ["bogus"];
+    let bad_target: List<Text> = ["start", "disk"];
+    let reason_unknown = error_text(parse_argv(unknown));
+    let reason_target = error_text(parse_argv(bad_target));
+    return std::text::contains(reason_unknown, "bogus")
+        && std::text::contains(reason_target, "disk");
+}
+
+fn test_help_text_lists_commands_and_flags() -> Boolean {
+    let text = help_text();
+    return std::text::contains(text, "status")
+        && std::text::contains(text, "graph")
+        && std::text::contains(text, "--simulated")
+        && std::text::contains(text, "--limit")
+        && std::text::contains(text, "--json");
+}

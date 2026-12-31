@@ -1,0 +1,342 @@
+// main.hl — thin pure-Helios CLI entry point for Synap (Wave 5A).
+//
+// Dispatches help, status and graph stats. Status and graph stats are
+// read-only: HTTP probes fail closed to OFFLINE, and no daemon is started,
+// stopped or killed. Unknown or invalid invocations exit non-zero.
+
+import "./args.hl";
+import "./status.hl";
+
+fn env_or(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn strip_slashes(url: Text) -> Text {
+    let out = std::text::trim(url);
+    while std::text::ends_with(out, "/") {
+        let count = std::text::length(out);
+        if count <= 0 {
+            break;
+        }
+        out = std::text::slice(out, 0, count - 1);
+    }
+    return out;
+}
+
+fn map_text(map: Text, key: Text) -> Text {
+    let out = "";
+    match std::map::get_text(map, key) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+fn http_status(url: Text) -> Integer with net {
+    let out = -1;
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let raw_code = std::text::trim(map_text(answer, "status"));
+            match std::text::parse_int(raw_code) {
+                case Ok(code): {
+                    out = code;
+                }
+                case Error(_): {
+                    out = -1;
+                }
+            }
+        }
+        case Error(_): {
+            out = -1;
+        }
+    }
+    return out;
+}
+
+fn http_body(url: Text) -> Result<Text, Text> with net {
+    let out: Result<Text, Text> = Error("request failed: " + url);
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let raw_code = std::text::trim(map_text(answer, "status"));
+            let code = -1;
+            match std::text::parse_int(raw_code) {
+                case Ok(value): {
+                    code = value;
+                }
+                case Error(_): {
+                    code = -1;
+                }
+            }
+            if code == 200 {
+                match std::map::get_text(answer, "body") {
+                    case Ok(body): {
+                        out = Ok(body);
+                    }
+                    case Error(reason): {
+                        out = Error("missing response body: " + reason);
+                    }
+                }
+            } else {
+                out = Error("http status " + raw_code);
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn http_reachable(url: Text) -> Boolean with net {
+    let code = http_status(url);
+    return code == 200 || code == 302;
+}
+
+fn json_text(body: Text, key: Text) -> Text {
+    let out = "";
+    match std::json::get(body, key) {
+        case Ok(value): {
+            if value != "" && value != "null" {
+                out = value;
+            }
+        }
+        case Error(_): {
+            out = "";
+        }
+    }
+    return out;
+}
+
+fn json_int(body: Text, key: Text, fallback: Integer) -> Integer {
+    let out = fallback;
+    match std::json::get(body, key) {
+        case Ok(value): {
+            match std::text::parse_int(std::text::trim(value)) {
+                case Ok(number): {
+                    out = number;
+                }
+                case Error(_): {
+                    out = fallback;
+                }
+            }
+        }
+        case Error(_): {
+            out = fallback;
+        }
+    }
+    return out;
+}
+
+fn probe_llama(
+    url: Text,
+    field: Text,
+    label: Text,
+    fallback_model: Text,
+    fallback_ftype: Text,
+    fallback_slots: Integer,
+    hardware: Text
+) -> status::ComponentStatus with net {
+    let endpoint = strip_slashes(url);
+    let online = false;
+    let body = "";
+    match http_body(endpoint + "/props") {
+        case Ok(text): {
+            online = true;
+            body = text;
+        }
+        case Error(_): {
+            if http_status(endpoint + "/health") == 200 {
+                online = true;
+            }
+        }
+    }
+    let detail = "-";
+    if online {
+        let model = fallback_model;
+        let ftype = fallback_ftype;
+        let slots = fallback_slots;
+        if body != "" {
+            let alias = json_text(body, "model_alias");
+            if alias != "" {
+                model = alias;
+            } else {
+                let path = json_text(body, "model_path");
+                if path != "" {
+                    model = path;
+                }
+            }
+            let parsed_ftype = json_text(body, "model_ftype");
+            if parsed_ftype != "" {
+                ftype = parsed_ftype;
+            }
+            slots = json_int(body, "total_slots", fallback_slots);
+        }
+        detail = model + " (" + ftype + ", " + std::text::from_int(slots) + " slots, " + hardware + ")";
+    }
+    return status::make_component(field, label, endpoint, online, detail);
+}
+
+fn probe_gateway(url: Text) -> status::ComponentStatus with net {
+    let endpoint = strip_slashes(url);
+    let online = false;
+    let detail = "-";
+    match http_body(endpoint + "/health") {
+        case Ok(body): {
+            let state = json_text(body, "status");
+            if state == "ok" {
+                online = true;
+                let universes = json_int(body, "active_universes", 0);
+                detail = "Dual-Memory + ReAct Loop (" + std::text::from_int(universes) + " active universes)";
+            }
+        }
+        case Error(_): {
+            online = false;
+        }
+    }
+    return status::make_component("gateway", "Synap API Gateway", endpoint, online, detail);
+}
+
+fn probe_searxng(url: Text) -> status::ComponentStatus with net {
+    let endpoint = strip_slashes(url);
+    let online = http_reachable(endpoint + "/healthz");
+    if !online {
+        online = http_reachable(endpoint);
+    }
+    let detail = "SearXNG container not answering";
+    if online {
+        detail = "SearXNG + Cognitive Reranker (CPU Cross-Encoder)";
+    }
+    return status::make_component("searxng", "SearXNG Web Search", endpoint, online, detail);
+}
+
+fn probe_storage(db_path: Text, wal_path: Text) -> status::ComponentStatus with fs {
+    let kuzu_present = std::filesystem::exists(db_path);
+    let wal_present = std::filesystem::exists(wal_path);
+    return status::make_storage(db_path, kuzu_present, wal_present);
+}
+
+fn probe_docker() -> status::ComponentStatus with fs {
+    let socket = "/var/run/docker.sock";
+    let online = std::filesystem::exists(socket);
+    let detail = "unavailable";
+    if online {
+        detail = "online (python, alpine, node)";
+    }
+    return status::make_component("docker", "Docker Sandbox", "unix://" + socket, online, detail);
+}
+
+fn collect_status() -> status::ClusterStatus with net, sys, fs {
+    let gpu_url = env_or("SYNAP_GPU_MASTER_URL", status::default_gpu_url());
+    let gpu_override = env_or("SYNAP_INFERNUS_URL", "");
+    if gpu_override != "" {
+        gpu_url = gpu_override;
+    }
+    let cpu_url = env_or("SYNAP_CPU_WORKER_URL", status::default_cpu_url());
+    let gateway_url = env_or("SYNAP_GATEWAY_URL", status::default_gateway_url());
+    let searxng_url = env_or("SYNAP_SEARXNG_URL", status::default_searxng_url());
+    let db_path = env_or("SYNAP_DB_PATH", status::default_db_path());
+    let wal_path = env_or("SYNAP_WAL_PATH", status::default_wal_path());
+    let gpu_label = env_or("SYNAP_HARDWARE_GPU_LABEL", "GPU Master");
+    let ram_label = env_or("SYNAP_HARDWARE_RAM_LABEL", "System RAM");
+    let gpu = probe_llama(gpu_url, "gpu", "GPU Master / Infernus", "Qwen 2.5 14B", "", 2, gpu_label);
+    let cpu = probe_llama(cpu_url, "cpu", "CPU Worker Pool", "Qwen 2.5 3B", "Q8_0", 4, ram_label);
+    let gateway = probe_gateway(gateway_url);
+    let searxng = probe_searxng(searxng_url);
+    let storage = probe_storage(db_path, wal_path);
+    let docker = probe_docker();
+    return record status::ClusterStatus {
+        gpu: gpu,
+        cpu: cpu,
+        gateway: gateway,
+        searxng: searxng,
+        storage: storage,
+        docker: docker,
+    };
+}
+
+fn graph_stats_text(body: Text) -> Text {
+    let lines: List<Text> = [];
+    std::list::push(lines, "Synap graph");
+    std::list::push(lines, "Concepts          " + std::text::from_int(json_int(body, "concepts", 0)));
+    std::list::push(lines, "Correlation edges " + std::text::from_int(json_int(body, "correlation_edges", 0)));
+    std::list::push(lines, "Active universes  " + std::text::from_int(json_int(body, "universes", 0)));
+    std::list::push(lines, "Episodic events   " + std::text::from_int(json_int(body, "episodic_events", 0)));
+    std::list::push(lines, "Decisions         " + std::text::from_int(json_int(body, "decisions", 0)));
+    std::list::push(lines, "served by the running Synap gateway");
+    return std::text::join(lines, "\n");
+}
+
+fn graph_stats_json(body: Text) -> Text {
+    let out = "{\"source\":\"gateway\"";
+    out = out + ",\"concepts\":" + std::text::from_int(json_int(body, "concepts", 0));
+    out = out + ",\"correlation_edges\":" + std::text::from_int(json_int(body, "correlation_edges", 0));
+    out = out + ",\"active_universes\":" + std::text::from_int(json_int(body, "universes", 0));
+    out = out + ",\"episodic_events\":" + std::text::from_int(json_int(body, "episodic_events", 0));
+    out = out + ",\"decisions\":" + std::text::from_int(json_int(body, "decisions", 0));
+    out = out + "}";
+    return out;
+}
+
+fn run_graph_stats(as_json: Boolean) with net, sys {
+    let gateway_url = strip_slashes(env_or("SYNAP_GATEWAY_URL", status::default_gateway_url()));
+    match http_body(gateway_url + "/api/graph/stats") {
+        case Ok(body): {
+            if as_json {
+                print(graph_stats_json(body));
+            } else {
+                print(graph_stats_text(body));
+            }
+        }
+        case Error(_): {
+            if as_json {
+                print("{\"error\":\"gateway OFFLINE\",\"source\":\"gateway\"}");
+            } else {
+                print("Synap graph: OFFLINE (gateway at " + gateway_url + " did not answer /api/graph/stats)");
+            }
+        }
+    }
+}
+
+fn main() with net, sys, fs {
+    let argv = std::env::args();
+    match args::parse_argv(argv) {
+        case Ok(parsed): {
+            if parsed.command == "help" {
+                print(args::help_text());
+            } else if parsed.command == "status" {
+                let cluster = collect_status();
+                if parsed.json {
+                    print(status::format_json(cluster));
+                } else {
+                    print(status::format_text(cluster));
+                }
+            } else if parsed.command == "graph" {
+                if parsed.action == "stats" {
+                    run_graph_stats(parsed.json);
+                } else {
+                    print("synap-cli: graph action not available in the pure-Helios CLI: " + parsed.action);
+                    std::process::exit(2);
+                }
+            } else {
+                print("synap-cli: command not available in the pure-Helios CLI: " + parsed.command);
+                std::process::exit(2);
+            }
+        }
+        case Error(reason): {
+            print("synap-cli: " + reason);
+            print("run 'synap-cli --help' for usage");
+            std::process::exit(2);
+        }
+    }
+}
