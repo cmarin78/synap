@@ -1,0 +1,942 @@
+// triple_extractor.hl — deterministic prompt builder and strict response
+// parser/validator for the MiniMax relational triple extraction contract.
+//
+// Mirrors src/pipeline/triple_extractor.py:
+//   * concept states: HYPOTHESIS | ACTIVE | VALIDATED | FAILED_DEAD_END
+//   * decision states: PROPOSED | COMMITTED | SUPERSEDED | REJECTED
+//   * relation types: ACTIVATES | CORRELATES_WITH | RESULTED_IN
+//   * outcome statuses: SUCCESS | PARTIAL | DEAD_END
+//   * snake_case id normalization and [0, 2] penalty / [0, 1] weight bounds.
+//
+// Differences required by this wave:
+//   * the prompt is fully deterministic (task_id is required or derived with
+//     SHA-256 instead of a random UUID);
+//   * the parser has zero silent drops: every malformed item or duplicate id
+//     becomes an explicit validation problem, and ALL problems are reported.
+//
+// std::json findings (v4.22.0): get(path) reads nested keys and array indices
+// (`concepts[0].id`), get_number/get_bool discriminate scalar JSON types, and
+// is_valid checks the document. There is no array-length or JSON-escape API,
+// so this module probes indexed paths up to MAX_ARRAY_ITEMS (explicit error
+// above the cap, never truncation) and escapes strings locally.
+
+const MAX_ARRAY_ITEMS: Integer = 256;
+
+const STATE_HYPOTHESIS: Text = "HYPOTHESIS";
+const STATE_ACTIVE: Text = "ACTIVE";
+const STATE_VALIDATED: Text = "VALIDATED";
+const STATE_FAILED_DEAD_END: Text = "FAILED_DEAD_END";
+
+struct PromptTurn {
+    id: Text,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+}
+
+struct ExtractedConcept {
+    id: Text,
+    name: Text,
+    domain: Text,
+    state: Text,
+    penalty_weight: Real,
+}
+
+struct ExtractedDecision {
+    id: Text,
+    summary: Text,
+    rationale: Text,
+    state: Text,
+}
+
+struct ExtractedRelation {
+    source_id: Text,
+    target_id: Text,
+    relation_type: Text,
+    weight: Real,
+    outcome_status: Text,
+}
+
+struct ExtractionResponse {
+    task_id: Text,
+    concepts: List<ExtractedConcept>,
+    decisions: List<ExtractedDecision>,
+    relations: List<ExtractedRelation>,
+}
+
+fn empty_concepts() -> List<ExtractedConcept> {
+    let items: List<ExtractedConcept> = [];
+    return items;
+}
+
+fn empty_decisions() -> List<ExtractedDecision> {
+    let items: List<ExtractedDecision> = [];
+    return items;
+}
+
+fn empty_relations() -> List<ExtractedRelation> {
+    let items: List<ExtractedRelation> = [];
+    return items;
+}
+
+fn text_in_list(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    for item in items {
+        if item == wanted {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn concept_states() -> List<Text> {
+    return [STATE_ACTIVE, STATE_FAILED_DEAD_END, STATE_HYPOTHESIS, STATE_VALIDATED];
+}
+
+fn decision_states() -> List<Text> {
+    return ["COMMITTED", "PROPOSED", "REJECTED", "SUPERSEDED"];
+}
+
+fn relation_types() -> List<Text> {
+    return ["ACTIVATES", "CORRELATES_WITH", "RESULTED_IN"];
+}
+
+fn outcome_statuses() -> List<Text> {
+    return ["DEAD_END", "PARTIAL", "SUCCESS"];
+}
+
+fn slug_chars() -> Text {
+    return "abcdefghijklmnopqrstuvwxyz0123456789";
+}
+
+fn is_slug_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::length(ch) == 1 && std::text::contains(slug_chars(), ch);
+}
+
+// _slugify of triple_extractor.py: collapse every non-alphanumeric run to "_"
+// and trim leading/trailing underscores.
+fn slugify(value: Text) -> Text {
+    let lowered = std::text::to_lower(std::text::trim(value));
+    let out = "";
+    let pending = false;
+    let i = 0;
+    let size = std::text::length(lowered);
+    while i < size {
+        let ch = std::text::slice(lowered, i, i + 1);
+        if is_slug_char(ch) {
+            if pending && out != "" {
+                out = out + "_";
+            }
+            pending = false;
+            out = out + ch;
+        } else {
+            pending = true;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// -- JSON helpers ----------------------------------------------------------
+
+fn has_non_string_scalar(obj: Text, key: Text) -> Boolean {
+    let bad = false;
+    match std::json::get_number(obj, key) {
+        case Ok(_): { bad = true; }
+        case Error(_): { }
+    }
+    if !bad {
+        match std::json::get_bool(obj, key) {
+            case Ok(_): { bad = true; }
+            case Error(_): { }
+        }
+    }
+    return bad;
+}
+
+fn string_field(obj: Text, key: Text, required: Boolean) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("missing '" + key + "'");
+    match std::json::get(obj, key) {
+        case Ok(raw): {
+            let trimmed = std::text::trim(raw);
+            if has_non_string_scalar(obj, key)
+                || trimmed == "null"
+                || std::text::starts_with(trimmed, "{")
+                || std::text::starts_with(trimmed, "[") {
+                out = Error("'" + key + "' must be a string");
+            } else {
+                out = Ok(raw);
+            }
+        }
+        case Error(_): {
+            if !required {
+                out = Ok("");
+            }
+        }
+    }
+    return out;
+}
+
+fn array_length(json: Text, key: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("missing required key '" + key + "'");
+    let raw = "";
+    let present = false;
+    match std::json::get(json, key) {
+        case Ok(value): {
+            raw = value;
+            present = true;
+        }
+        case Error(_): { present = false; }
+    }
+    if present {
+        let trimmed = std::text::trim(raw);
+        if !std::text::starts_with(trimmed, "[") || !std::text::ends_with(trimmed, "]") {
+            out = Error("'" + key + "' must be an array");
+        } else {
+            let count = 0;
+            let running = true;
+            let overflow = false;
+            while running {
+                match std::json::get(json, key + "[" + std::text::from_int(count) + "]") {
+                    case Ok(_): {
+                        count = count + 1;
+                        if count > MAX_ARRAY_ITEMS {
+                            running = false;
+                            overflow = true;
+                        }
+                    }
+                    case Error(_): { running = false; }
+                }
+            }
+            if overflow {
+                out = Error("'" + key + "' exceeds the supported maximum of "
+                    + std::text::from_int(MAX_ARRAY_ITEMS) + " items");
+            } else {
+                out = Ok(count);
+            }
+        }
+    }
+    return out;
+}
+
+fn element_text(json: Text, key: Text, index: Integer) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("could not read " + key + "[" + std::text::from_int(index) + "]");
+    match std::json::get(json, key + "[" + std::text::from_int(index) + "]") {
+        case Ok(value): { out = Ok(value); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+fn append_problem(problems: List<Text>, message: Text) -> List<Text> {
+    std::list::push(problems, message);
+    return problems;
+}
+
+// -- item validators -------------------------------------------------------
+
+fn parse_concept(item: Text, index: Integer) -> Result<ExtractedConcept, Text> {
+    let out: Result<ExtractedConcept, Text> = Error("must be a JSON object");
+    if std::text::starts_with(std::text::trim(item), "{") {
+        let problems: List<Text> = [];
+        let name = "";
+        match string_field(item, "name", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "name must be a non-empty string");
+                } else {
+                    name = std::text::trim(value);
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let raw_id = "";
+        match string_field(item, "id", false) {
+            case Ok(value): { raw_id = value; }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let domain = "";
+        match string_field(item, "domain", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "domain must be a non-empty string");
+                } else {
+                    domain = std::text::trim(value);
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let state = "";
+        match string_field(item, "state", true) {
+            case Ok(value): {
+                if text_in_list(concept_states(), value) {
+                    state = value;
+                } else {
+                    problems = append_problem(
+                        problems,
+                        "state must be one of " + std::text::join(concept_states(), ", ")
+                    );
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let penalty = 0.0;
+        match std::json::get_number(item, "penalty_weight") {
+            case Ok(value): {
+                if value < 0.0 || value > 2.0 {
+                    problems = append_problem(problems, "penalty_weight must be within [0.0, 2.0]");
+                } else {
+                    penalty = value;
+                }
+            }
+            case Error(_): {
+                problems = append_problem(problems, "penalty_weight must be a number");
+            }
+        }
+        let concept_id = "";
+        if std::text::trim(raw_id) != "" {
+            concept_id = slugify(raw_id);
+        } else {
+            concept_id = slugify(name);
+        }
+        if concept_id == "" {
+            problems = append_problem(problems, "id could not be normalised");
+        }
+        if std::list::len(problems) == 0 {
+            out = Ok(record ExtractedConcept {
+                id: concept_id,
+                name: name,
+                domain: domain,
+                state: state,
+                penalty_weight: penalty,
+            });
+        } else {
+            out = Error(std::text::join(problems, "; "));
+        }
+    }
+    return out;
+}
+
+fn parse_decision(item: Text, index: Integer) -> Result<ExtractedDecision, Text> {
+    let out: Result<ExtractedDecision, Text> = Error("must be a JSON object");
+    if std::text::starts_with(std::text::trim(item), "{") {
+        let problems: List<Text> = [];
+        let summary = "";
+        match string_field(item, "summary", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "summary must be a non-empty string");
+                } else {
+                    summary = std::text::trim(value);
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let rationale = "";
+        match string_field(item, "rationale", true) {
+            case Ok(value): { rationale = std::text::trim(value); }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let state = "";
+        match string_field(item, "state", true) {
+            case Ok(value): {
+                if text_in_list(decision_states(), value) {
+                    state = value;
+                } else {
+                    problems = append_problem(
+                        problems,
+                        "state must be one of " + std::text::join(decision_states(), ", ")
+                    );
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let raw_id = "";
+        match string_field(item, "id", false) {
+            case Ok(value): { raw_id = value; }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let decision_id = "";
+        if std::text::trim(raw_id) != "" {
+            decision_id = slugify(raw_id);
+        } else {
+            decision_id = slugify(summary);
+        }
+        if decision_id == "" {
+            problems = append_problem(problems, "id could not be normalised");
+        }
+        if std::list::len(problems) == 0 {
+            out = Ok(record ExtractedDecision {
+                id: decision_id,
+                summary: summary,
+                rationale: rationale,
+                state: state,
+            });
+        } else {
+            out = Error(std::text::join(problems, "; "));
+        }
+    }
+    return out;
+}
+
+fn parse_relation(item: Text, index: Integer) -> Result<ExtractedRelation, Text> {
+    let out: Result<ExtractedRelation, Text> = Error("must be a JSON object");
+    if std::text::starts_with(std::text::trim(item), "{") {
+        let problems: List<Text> = [];
+        let source = "";
+        match string_field(item, "source_id", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "source_id must be a non-empty string");
+                } else {
+                    source = slugify(value);
+                    if source == "" {
+                        problems = append_problem(problems, "source_id could not be normalised");
+                    }
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let target = "";
+        match string_field(item, "target_id", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "target_id must be a non-empty string");
+                } else {
+                    target = slugify(value);
+                    if target == "" {
+                        problems = append_problem(problems, "target_id could not be normalised");
+                    }
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let relation_type = "";
+        match string_field(item, "relation_type", true) {
+            case Ok(value): {
+                if text_in_list(relation_types(), value) {
+                    relation_type = value;
+                } else {
+                    problems = append_problem(
+                        problems,
+                        "relation_type must be one of " + std::text::join(relation_types(), ", ")
+                    );
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        let weight = 0.0;
+        match std::json::get_number(item, "weight") {
+            case Ok(value): {
+                if value < 0.0 || value > 1.0 {
+                    problems = append_problem(problems, "weight must be within [0.0, 1.0]");
+                } else {
+                    weight = value;
+                }
+            }
+            case Error(_): {
+                problems = append_problem(problems, "weight must be a number");
+            }
+        }
+        let outcome = "";
+        match string_field(item, "outcome_status", false) {
+            case Ok(value): {
+                if value != "" {
+                    if text_in_list(outcome_statuses(), value) {
+                        outcome = value;
+                    } else {
+                        problems = append_problem(
+                            problems,
+                            "outcome_status must be one of " + std::text::join(outcome_statuses(), ", ")
+                        );
+                    }
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+        if std::list::len(problems) == 0 {
+            out = Ok(record ExtractedRelation {
+                source_id: source,
+                target_id: target,
+                relation_type: relation_type,
+                weight: weight,
+                outcome_status: outcome,
+            });
+        } else {
+            out = Error(std::text::join(problems, "; "));
+        }
+    }
+    return out;
+}
+
+// -- strict payload validation --------------------------------------------
+
+fn parse_and_validate(payload: Text) -> Result<ExtractionResponse, Text> {
+    let out: Result<ExtractionResponse, Text> = Error("payload is not valid JSON");
+    if std::json::is_valid(payload) && std::text::starts_with(std::text::trim(payload), "{") {
+        let problems: List<Text> = [];
+        let task_id = "";
+        match string_field(payload, "task_id", true) {
+            case Ok(value): {
+                if std::text::trim(value) == "" {
+                    problems = append_problem(problems, "'task_id' must be a non-empty string");
+                } else {
+                    task_id = value;
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+
+        let concepts: List<ExtractedConcept> = [];
+        match array_length(payload, "concepts") {
+            case Ok(count): {
+                let seen: List<Text> = [];
+                let i = 0;
+                while i < count {
+                    match element_text(payload, "concepts", i) {
+                        case Ok(item): {
+                            match parse_concept(item, i) {
+                                case Ok(concept): {
+                                    if text_in_list(seen, concept.id) {
+                                        problems = append_problem(
+                                            problems,
+                                            "concepts[" + std::text::from_int(i)
+                                                + "]: duplicate concept id '" + concept.id + "'"
+                                        );
+                                    } else {
+                                        std::list::push(seen, concept.id);
+                                        std::list::push(concepts, concept);
+                                    }
+                                }
+                                case Error(reason): {
+                                    problems = append_problem(
+                                        problems,
+                                        "concepts[" + std::text::from_int(i) + "]: " + reason
+                                    );
+                                }
+                            }
+                        }
+                        case Error(reason): {
+                            problems = append_problem(
+                                problems,
+                                "concepts[" + std::text::from_int(i) + "]: " + reason
+                            );
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+
+        let decisions: List<ExtractedDecision> = [];
+        match array_length(payload, "decisions") {
+            case Ok(count): {
+                let seen: List<Text> = [];
+                let i = 0;
+                while i < count {
+                    match element_text(payload, "decisions", i) {
+                        case Ok(item): {
+                            match parse_decision(item, i) {
+                                case Ok(decision): {
+                                    if text_in_list(seen, decision.id) {
+                                        problems = append_problem(
+                                            problems,
+                                            "decisions[" + std::text::from_int(i)
+                                                + "]: duplicate decision id '" + decision.id + "'"
+                                        );
+                                    } else {
+                                        std::list::push(seen, decision.id);
+                                        std::list::push(decisions, decision);
+                                    }
+                                }
+                                case Error(reason): {
+                                    problems = append_problem(
+                                        problems,
+                                        "decisions[" + std::text::from_int(i) + "]: " + reason
+                                    );
+                                }
+                            }
+                        }
+                        case Error(reason): {
+                            problems = append_problem(
+                                problems,
+                                "decisions[" + std::text::from_int(i) + "]: " + reason
+                            );
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+
+        let relations: List<ExtractedRelation> = [];
+        match array_length(payload, "relations") {
+            case Ok(count): {
+                let i = 0;
+                while i < count {
+                    match element_text(payload, "relations", i) {
+                        case Ok(item): {
+                            match parse_relation(item, i) {
+                                case Ok(relation): {
+                                    std::list::push(relations, relation);
+                                }
+                                case Error(reason): {
+                                    problems = append_problem(
+                                        problems,
+                                        "relations[" + std::text::from_int(i) + "]: " + reason
+                                    );
+                                }
+                            }
+                        }
+                        case Error(reason): {
+                            problems = append_problem(
+                                problems,
+                                "relations[" + std::text::from_int(i) + "]: " + reason
+                            );
+                        }
+                    }
+                    i = i + 1;
+                }
+            }
+            case Error(reason): { problems = append_problem(problems, reason); }
+        }
+
+        if std::list::len(problems) > 0 {
+            out = Error(
+                "extraction payload failed contract validation: "
+                    + std::text::join(problems, "; ")
+            );
+        } else {
+            out = Ok(record ExtractionResponse {
+                task_id: task_id,
+                concepts: concepts,
+                decisions: decisions,
+                relations: relations,
+            });
+        }
+    }
+    return out;
+}
+
+// -- deterministic prompt builder -----------------------------------------
+
+fn json_escape(text: Text) -> Text {
+    let out = std::text::replace(text, "\\", "\\\\");
+    out = std::text::replace(out, "\"", "\\\"");
+    out = std::text::replace(out, "\n", "\\n");
+    out = std::text::replace(out, "\r", "\\r");
+    out = std::text::replace(out, "\t", "\\t");
+    return out;
+}
+
+fn prompt_turn(id: Text, turn_role: Text, content: Text, timestamp: Integer) -> PromptTurn {
+    return record PromptTurn {
+        id: id,
+        turn_role: turn_role,
+        content: content,
+        timestamp: timestamp,
+    };
+}
+
+fn turns_json(turns: List<PromptTurn>) -> Text {
+    let out = "[";
+    let first = true;
+    for turn in turns {
+        if !first {
+            out = out + ",";
+        }
+        first = false;
+        out = out
+            + "{\"id\":\"" + json_escape(turn.id)
+            + "\",\"role\":\"" + json_escape(turn.turn_role)
+            + "\",\"content\":\"" + json_escape(turn.content)
+            + "\",\"timestamp\":" + std::text::from_int(turn.timestamp) + "}";
+    }
+    out = out + "]";
+    return out;
+}
+
+fn response_schema_text() -> Text {
+    return "{\"$schema\":\"https://json-schema.org/draft/2020-12/schema\","
+        + "\"title\":\"MiniMaxTripleExtractionResponse\",\"type\":\"object\","
+        + "\"required\":[\"task_id\",\"concepts\",\"decisions\",\"relations\"],"
+        + "\"properties\":{"
+        + "\"task_id\":{\"type\":\"string\"},"
+        + "\"concepts\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
+        + "\"required\":[\"id\",\"name\",\"domain\",\"state\",\"penalty_weight\"],"
+        + "\"properties\":{\"id\":{\"type\":\"string\"},\"name\":{\"type\":\"string\"},"
+        + "\"domain\":{\"type\":\"string\"},"
+        + "\"state\":{\"type\":\"string\",\"enum\":[\"ACTIVE\",\"FAILED_DEAD_END\",\"HYPOTHESIS\",\"VALIDATED\"]},"
+        + "\"penalty_weight\":{\"type\":\"number\",\"minimum\":0.0,\"maximum\":2.0}}}},"
+        + "\"decisions\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
+        + "\"required\":[\"id\",\"summary\",\"rationale\",\"state\"],"
+        + "\"properties\":{\"id\":{\"type\":\"string\"},\"summary\":{\"type\":\"string\"},"
+        + "\"rationale\":{\"type\":\"string\"},"
+        + "\"state\":{\"type\":\"string\",\"enum\":[\"COMMITTED\",\"PROPOSED\",\"REJECTED\",\"SUPERSEDED\"]}}}},"
+        + "\"relations\":{\"type\":\"array\",\"items\":{\"type\":\"object\","
+        + "\"required\":[\"source_id\",\"target_id\",\"relation_type\",\"weight\"],"
+        + "\"properties\":{\"source_id\":{\"type\":\"string\"},\"target_id\":{\"type\":\"string\"},"
+        + "\"relation_type\":{\"type\":\"string\",\"enum\":[\"ACTIVATES\",\"CORRELATES_WITH\",\"RESULTED_IN\"]},"
+        + "\"weight\":{\"type\":\"number\",\"minimum\":0.0,\"maximum\":1.0},"
+        + "\"outcome_status\":{\"type\":\"string\",\"enum\":[\"DEAD_END\",\"PARTIAL\",\"SUCCESS\"]}}}}}}";
+}
+
+fn deterministic_task_id(universe_id: Text, turns_as_json: Text) -> Text {
+    return std::crypto::sha256(universe_id + "\n" + turns_as_json);
+}
+
+fn build_extraction_prompt(
+    evicted_turns: List<PromptTurn>,
+    universe_id: Text,
+    task_id: Text
+) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("universe_id must be a non-empty string");
+    if std::text::trim(universe_id) != "" {
+        let serialized = turns_json(evicted_turns);
+        let resolved_task = task_id;
+        if std::text::trim(resolved_task) == "" {
+            resolved_task = deterministic_task_id(std::text::trim(universe_id), serialized);
+        }
+        out = Ok(
+            "You are the MiniMax relational extraction worker for Synap.\n"
+            + "Convert the evicted dialogue turns into typed graph triples.\n"
+            + "\n"
+            + "UNIVERSE_ID: " + std::text::trim(universe_id) + "\n"
+            + "TASK_ID: " + resolved_task + "\n"
+            + "\n"
+            + "OUTPUT CONTRACT (JSON object, no prose, no markdown fences):\n"
+            + response_schema_text() + "\n"
+            + "\n"
+            + "RULES:\n"
+            + "1. `id` fields are snake_case identifiers derived from the entity name.\n"
+            + "2. `state` must be one of the enumerated lifecycle states; use "
+            + "FAILED_DEAD_END with a penalty_weight > 0.0 for disproven paths.\n"
+            + "3. `penalty_weight` is 0.0 for healthy concepts and between 0.5 and "
+            + "2.0 for failure paths.\n"
+            + "4. `relations[].relation_type` is ACTIVATES (event/decision -> "
+            + "concept), CORRELATES_WITH (concept -> concept) or RESULTED_IN "
+            + "(decision -> event/decision).\n"
+            + "5. `relations[].weight` is within [0.0, 1.0]; `outcome_status` is "
+            + "SUCCESS, PARTIAL or DEAD_END and is only emitted for RESULTED_IN.\n"
+            + "6. Emit no relationship that is not evidenced by the dialogue.\n"
+            + "\n"
+            + "EVICTED TURNS:\n"
+            + serialized + "\n"
+            + "\n"
+            + "Return the JSON payload now."
+        );
+    }
+    return out;
+}
+
+// -- test helpers ----------------------------------------------------------
+
+fn response_ok(result: Result<ExtractionResponse, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = true; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn response_error_contains(result: Result<ExtractionResponse, Text>, needle: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(reason): { out = std::text::contains(reason, needle); }
+    }
+    return out;
+}
+
+fn response_value(result: Result<ExtractionResponse, Text>) -> ExtractionResponse {
+    let out = record ExtractionResponse {
+        task_id: "",
+        concepts: empty_concepts(),
+        decisions: empty_decisions(),
+        relations: empty_relations(),
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn prompt_ok(result: Result<Text, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = true; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn prompt_value(result: Result<Text, Text>) -> Text {
+    let out = "";
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn valid_payload() -> Text {
+    return "{\"task_id\":\"task-1\","
+        + "\"concepts\":[{\"id\":\"KV Cache Quantization\",\"name\":\"KV Cache Quantization\","
+        + "\"domain\":\"inference\",\"state\":\"HYPOTHESIS\",\"penalty_weight\":0.0}],"
+        + "\"decisions\":[{\"id\":\"Adopt DuckDB WAL\",\"summary\":\"Adopt DuckDB WAL\","
+        + "\"rationale\":\"embedded and append-only\",\"state\":\"COMMITTED\"}],"
+        + "\"relations\":[{\"source_id\":\"KV Cache Quantization\","
+        + "\"target_id\":\"Adopt DuckDB WAL\",\"relation_type\":\"CORRELATES_WITH\","
+        + "\"weight\":0.7}]}";
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_slugify_matches_python_rules() -> Boolean {
+    return slugify("KV Cache Quantization") == "kv_cache_quantization"
+        && slugify("  --Hello__World!!  ") == "hello_world"
+        && slugify("A/B-C") == "a_b_c"
+        && slugify("___") == ""
+        && slugify("ñandú") == "and";
+}
+
+fn test_parse_and_validate_accepts_contract_payload() -> Boolean {
+    let parsed = response_value(parse_and_validate(valid_payload()));
+    let concept = std::list::get(parsed.concepts, 0);
+    let decision = std::list::get(parsed.decisions, 0);
+    let relation = std::list::get(parsed.relations, 0);
+    return parsed.task_id == "task-1"
+        && concept.id == "kv_cache_quantization"
+        && concept.name == "KV Cache Quantization"
+        && concept.penalty_weight == 0.0
+        && decision.id == "adopt_duckdb_wal"
+        && decision.state == "COMMITTED"
+        && relation.source_id == "kv_cache_quantization"
+        && relation.target_id == "adopt_duckdb_wal"
+        && relation.relation_type == "CORRELATES_WITH"
+        && relation.weight == 0.7
+        && relation.outcome_status == "";
+}
+
+fn test_parse_and_validate_reports_every_missing_key() -> Boolean {
+    let result = parse_and_validate("{}");
+    return response_error_contains(result, "missing 'task_id'")
+        && response_error_contains(result, "'concepts'")
+        && response_error_contains(result, "'decisions'")
+        && response_error_contains(result, "'relations'");
+}
+
+fn test_parse_and_validate_rejects_invalid_json_and_non_object() -> Boolean {
+    return response_error_contains(parse_and_validate("{not json"), "not valid JSON")
+        && response_error_contains(parse_and_validate("[]"), "not valid JSON");
+}
+
+fn test_parse_and_validate_rejects_bad_concept_fields() -> Boolean {
+    let bad_state = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"c\",\"name\":\"C\",\"domain\":\"d\",\"state\":\"SUPERSEDED\",\"penalty_weight\":0.0}],\"decisions\":[],\"relations\":[]}";
+    let bad_penalty = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"c\",\"name\":\"C\",\"domain\":\"d\",\"state\":\"ACTIVE\",\"penalty_weight\":4.0}],\"decisions\":[],\"relations\":[]}";
+    let string_penalty = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"c\",\"name\":\"C\",\"domain\":\"d\",\"state\":\"ACTIVE\",\"penalty_weight\":\"0.5\"}],\"decisions\":[],\"relations\":[]}";
+    let empty_name = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"c\",\"name\":\" \",\"domain\":\"d\",\"state\":\"ACTIVE\",\"penalty_weight\":0.0}],\"decisions\":[],\"relations\":[]}";
+    return response_error_contains(parse_and_validate(bad_state), "state must be one of")
+        && response_error_contains(parse_and_validate(bad_penalty), "penalty_weight must be within")
+        && response_error_contains(parse_and_validate(string_penalty), "penalty_weight must be a number")
+        && response_error_contains(parse_and_validate(empty_name), "name must be a non-empty string");
+}
+
+fn test_parse_and_validate_rejects_bad_relation_and_decision_fields() -> Boolean {
+    let bad_type = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[],\"relations\":[{\"source_id\":\"a\",\"target_id\":\"b\",\"relation_type\":\"MENTIONS\",\"weight\":0.5}]}";
+    let bad_weight = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[],\"relations\":[{\"source_id\":\"a\",\"target_id\":\"b\",\"relation_type\":\"ACTIVATES\",\"weight\":1.5}]}";
+    let bad_outcome = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[],\"relations\":[{\"source_id\":\"a\",\"target_id\":\"b\",\"relation_type\":\"RESULTED_IN\",\"weight\":0.5,\"outcome_status\":\"MAYBE\"}]}";
+    let bad_decision = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[{\"id\":\"d\",\"summary\":\"S\",\"rationale\":\"R\",\"state\":\"MAYBE\"}],\"relations\":[]}";
+    let bad_rationale = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[{\"id\":\"d\",\"summary\":\"S\",\"state\":\"PROPOSED\"}],\"relations\":[]}";
+    return response_error_contains(parse_and_validate(bad_type), "relation_type must be one of")
+        && response_error_contains(parse_and_validate(bad_weight), "weight must be within")
+        && response_error_contains(parse_and_validate(bad_outcome), "outcome_status must be one of")
+        && response_error_contains(parse_and_validate(bad_decision), "state must be one of")
+        && response_error_contains(parse_and_validate(bad_rationale), "missing 'rationale'");
+}
+
+fn test_parse_and_validate_reports_all_problems_without_silent_drops() -> Boolean {
+    let payload = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"c\",\"name\":\"C\",\"domain\":\"d\",\"state\":\"BOGUS\",\"penalty_weight\":0.0}],\"decisions\":[],\"relations\":[{\"source_id\":\"a\",\"target_id\":\"b\",\"relation_type\":\"BOGUS\",\"weight\":0.5}]}";
+    let result = parse_and_validate(payload);
+    return response_error_contains(result, "concepts[0]")
+        && response_error_contains(result, "relations[0]")
+        && response_error_contains(result, "state must be one of")
+        && response_error_contains(result, "relation_type must be one of");
+}
+
+fn test_parse_and_validate_rejects_duplicate_ids() -> Boolean {
+    let dup_concept = "{\"task_id\":\"t\",\"concepts\":[{\"id\":\"Same Id\",\"name\":\"A\",\"domain\":\"d\",\"state\":\"ACTIVE\",\"penalty_weight\":0.0},{\"id\":\"same_id\",\"name\":\"B\",\"domain\":\"d\",\"state\":\"ACTIVE\",\"penalty_weight\":0.0}],\"decisions\":[],\"relations\":[]}";
+    let dup_decision = "{\"task_id\":\"t\",\"concepts\":[],\"decisions\":[{\"id\":\"d1\",\"summary\":\"A\",\"rationale\":\"r\",\"state\":\"PROPOSED\"},{\"id\":\"d1\",\"summary\":\"B\",\"rationale\":\"r\",\"state\":\"PROPOSED\"}],\"relations\":[]}";
+    return response_error_contains(parse_and_validate(dup_concept), "duplicate concept id")
+        && response_error_contains(parse_and_validate(dup_decision), "duplicate decision id");
+}
+
+fn test_parse_and_validate_derives_ids_and_accepts_dead_end_types() -> Boolean {
+    let payload = "{\"task_id\":\"t\",\"concepts\":[{\"name\":\"Unsafe Deserialization\",\"domain\":\"security\",\"state\":\"FAILED_DEAD_END\",\"penalty_weight\":1.8}],\"decisions\":[{\"summary\":\"Reject pickle path\",\"rationale\":\"RCE\",\"state\":\"REJECTED\"}],\"relations\":[{\"source_id\":\"Reject pickle path\",\"target_id\":\"Unsafe Deserialization\",\"relation_type\":\"RESULTED_IN\",\"weight\":0.9,\"outcome_status\":\"DEAD_END\"}]}";
+    let parsed = response_value(parse_and_validate(payload));
+    let concept = std::list::get(parsed.concepts, 0);
+    let decision = std::list::get(parsed.decisions, 0);
+    let relation = std::list::get(parsed.relations, 0);
+    return concept.id == "unsafe_deserialization"
+        && concept.state == "FAILED_DEAD_END"
+        && concept.penalty_weight == 1.8
+        && decision.id == "reject_pickle_path"
+        && relation.source_id == "reject_pickle_path"
+        && relation.target_id == "unsafe_deserialization"
+        && relation.outcome_status == "DEAD_END";
+}
+
+fn test_parse_and_validate_rejects_non_array_sections() -> Boolean {
+    let payload = "{\"task_id\":\"t\",\"concepts\":{},\"decisions\":\"x\",\"relations\":[]}";
+    return response_error_contains(parse_and_validate(payload), "'concepts' must be an array")
+        && response_error_contains(parse_and_validate(payload), "'decisions' must be an array");
+}
+
+fn test_parse_and_validate_errors_above_array_cap_not_truncate() -> Boolean {
+    let concepts = "";
+    let i = 0;
+    while i < 257 {
+        if i > 0 {
+            concepts = concepts + ",";
+        }
+        concepts = concepts + "{}";
+        i = i + 1;
+    }
+    let payload = "{\"task_id\":\"t\",\"concepts\":[" + concepts + "],\"decisions\":[],\"relations\":[]}";
+    let result = parse_and_validate(payload);
+    return response_error_contains(result, "exceeds the supported maximum");
+}
+
+fn test_build_extraction_prompt_is_deterministic_and_complete() -> Boolean {
+    let turns: List<PromptTurn> = [
+        prompt_turn("t1", "USER", "we decided to adopt duckdb", 1),
+        prompt_turn("t2", "ASSISTANT", "quote \"x\" and newline\nend", 2),
+    ];
+    let first = prompt_value(build_extraction_prompt(turns, "universe-7", ""));
+    let second = prompt_value(build_extraction_prompt(turns, "universe-7", ""));
+    let explicit = prompt_value(build_extraction_prompt(turns, "universe-7", "task-fixed"));
+    return first == second
+        && first != explicit
+        && std::text::contains(first, "MiniMaxTripleExtractionResponse")
+        && std::text::contains(first, "universe-7")
+        && std::text::contains(first, "duckdb")
+        && std::text::contains(first, "FAILED_DEAD_END")
+        && std::text::contains(first, "DEAD_END")
+        && std::text::contains(first, "\\\"x\\\"")
+        && std::text::contains(first, "\\nend")
+        && std::text::contains(explicit, "TASK_ID: task-fixed")
+        && !prompt_ok(build_extraction_prompt(turns, "", "task"));
+}
+
+fn test_build_extraction_prompt_derives_task_id_deterministically() -> Boolean {
+    let turns: List<PromptTurn> = [prompt_turn("t1", "USER", "hello", 0)];
+    let universe_a = prompt_value(build_extraction_prompt(turns, "u1", ""));
+    let universe_b = prompt_value(build_extraction_prompt(turns, "u2", ""));
+    let other_turns: List<PromptTurn> = [prompt_turn("t1", "USER", "world", 0)];
+    let other = prompt_value(build_extraction_prompt(other_turns, "u1", ""));
+    return universe_a != universe_b && universe_a != other;
+}

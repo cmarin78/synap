@@ -1,0 +1,345 @@
+// status.hl — structured cluster status model and deterministic formatters.
+//
+// Mirrors the six components of src/cli/commands/status.py: the GPU master /
+// Infernus tier, the CPU worker pool, the Synap gateway, SearXNG, Kronos /
+// cognitive storage and the Docker sandbox. The model is pure data: probes
+// live in main.hl and feed this module, so both formatters can be tested
+// without network, filesystem or process effects.
+
+struct ComponentStatus {
+    field: Text,
+    label: Text,
+    endpoint: Text,
+    state: Text,
+    online: Boolean,
+    detail: Text,
+}
+
+struct ClusterStatus {
+    gpu: ComponentStatus,
+    cpu: ComponentStatus,
+    gateway: ComponentStatus,
+    searxng: ComponentStatus,
+    storage: ComponentStatus,
+    docker: ComponentStatus,
+}
+
+fn default_gpu_url() -> Text {
+    return "http://127.0.0.1:8081";
+}
+
+fn default_cpu_url() -> Text {
+    return "http://127.0.0.1:8082";
+}
+
+fn default_gateway_url() -> Text {
+    return "http://127.0.0.1:8000";
+}
+
+fn default_searxng_url() -> Text {
+    return "http://127.0.0.1:8088";
+}
+
+fn default_db_path() -> Text {
+    return "./data/kuzu_reasoning_graph";
+}
+
+fn default_wal_path() -> Text {
+    return "./data/episodic_wal.duckdb";
+}
+
+fn bool_text(flag: Boolean) -> Text {
+    let out = "false";
+    if flag {
+        out = "true";
+    }
+    return out;
+}
+
+fn present_text(flag: Boolean) -> Text {
+    let out = "absent";
+    if flag {
+        out = "present";
+    }
+    return out;
+}
+
+fn make_stateful(field: Text, label: Text, endpoint: Text, online: Boolean, state: Text, detail: Text) -> ComponentStatus {
+    return record ComponentStatus {
+        field: field,
+        label: label,
+        endpoint: endpoint,
+        state: state,
+        online: online,
+        detail: detail,
+    };
+}
+
+fn make_component(field: Text, label: Text, endpoint: Text, online: Boolean, detail: Text) -> ComponentStatus {
+    let state = "OFFLINE";
+    if online {
+        state = "ONLINE";
+    }
+    return make_stateful(field, label, endpoint, online, state, detail);
+}
+
+fn make_storage(endpoint: Text, kuzu_present: Boolean, wal_present: Boolean) -> ComponentStatus {
+    let online = false;
+    let state = "ABSENT";
+    if kuzu_present || wal_present {
+        online = true;
+        state = "READY";
+    }
+    let detail = "KuzuDB: " + present_text(kuzu_present)
+        + " | DuckDB WAL: " + present_text(wal_present);
+    return make_stateful("storage", "Kronos Storage", endpoint, online, state, detail);
+}
+
+fn offline_status() -> ClusterStatus {
+    return record ClusterStatus {
+        gpu: make_component("gpu", "GPU Master / Infernus", default_gpu_url(), false, "-"),
+        cpu: make_component("cpu", "CPU Worker Pool", default_cpu_url(), false, "-"),
+        gateway: make_component("gateway", "Synap API Gateway", default_gateway_url(), false, "-"),
+        searxng: make_component("searxng", "SearXNG Web Search", default_searxng_url(), false, "SearXNG container not answering"),
+        storage: make_storage(default_db_path(), false, false),
+        docker: make_component("docker", "Docker Sandbox", "unix:///var/run/docker.sock", false, "unavailable"),
+    };
+}
+
+fn components(cluster: ClusterStatus) -> List<ComponentStatus> {
+    return [cluster.gpu, cluster.cpu, cluster.gateway, cluster.searxng, cluster.storage, cluster.docker];
+}
+
+fn online_count(cluster: ClusterStatus) -> Integer {
+    let count = 0;
+    for component in components(cluster) {
+        if component.online {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn pad_right(value: Text, width: Integer) -> Text {
+    let out = value;
+    let length = std::text::length(value);
+    while length < width {
+        out = out + " ";
+        length = length + 1;
+    }
+    return out;
+}
+
+fn text_row(label: Text, endpoint: Text, state: Text, detail: Text) -> Text {
+    return pad_right(label, 22) + " " + pad_right(endpoint, 26) + " " + pad_right(state, 8) + " " + detail;
+}
+
+fn format_text(cluster: ClusterStatus) -> Text {
+    let lines: List<Text> = [];
+    std::list::push(lines, "Synap Cognitive Cluster Status");
+    std::list::push(lines, text_row("Component", "Endpoint", "Status", "Loaded Model / Details"));
+    for component in components(cluster) {
+        std::list::push(lines, text_row(component.label, component.endpoint, component.state, component.detail));
+    }
+    return std::text::join(lines, "\n");
+}
+
+fn json_escape(value: Text) -> Text {
+    let out = std::text::replace(value, "\\", "\\\\");
+    out = std::text::replace(out, "\"", "\\\"");
+    out = std::text::replace(out, "\n", "\\n");
+    out = std::text::replace(out, "\r", "\\r");
+    out = std::text::replace(out, "\t", "\\t");
+    return out;
+}
+
+fn component_json(component: ComponentStatus) -> Text {
+    let out = "{\"field\":\"" + json_escape(component.field) + "\"";
+    out = out + ",\"label\":\"" + json_escape(component.label) + "\"";
+    out = out + ",\"endpoint\":\"" + json_escape(component.endpoint) + "\"";
+    out = out + ",\"state\":\"" + json_escape(component.state) + "\"";
+    out = out + ",\"online\":" + bool_text(component.online);
+    out = out + ",\"detail\":\"" + json_escape(component.detail) + "\"}";
+    return out;
+}
+
+fn format_json(cluster: ClusterStatus) -> Text {
+    let out = "{\"online_count\":" + std::text::from_int(online_count(cluster));
+    out = out + ",\"total\":6,\"components\":[";
+    let items = components(cluster);
+    let i = 0;
+    while i < std::list::len(items) {
+        if i > 0 {
+            out = out + ",";
+        }
+        out = out + component_json(std::list::get(items, i));
+        i = i + 1;
+    }
+    out = out + "]}";
+    return out;
+}
+
+fn sample_online_status() -> ClusterStatus {
+    return record ClusterStatus {
+        gpu: make_component("gpu", "GPU Master / Infernus", default_gpu_url(), true, "Qwen 2.5 14B (Q4_K_M, 2 slots, GPU Master)"),
+        cpu: make_component("cpu", "CPU Worker Pool", default_cpu_url(), true, "Qwen 2.5 3B (Q8_0, 4 slots, System RAM)"),
+        gateway: make_component("gateway", "Synap API Gateway", default_gateway_url(), true, "Dual-Memory + ReAct Loop (2 active universes)"),
+        searxng: make_component("searxng", "SearXNG Web Search", default_searxng_url(), true, "SearXNG + Cognitive Reranker (CPU Cross-Encoder)"),
+        storage: make_storage(default_db_path(), true, true),
+        docker: make_component("docker", "Docker Sandbox", "unix:///var/run/docker.sock", true, "online (python, alpine, node)"),
+    };
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_default_endpoints_match_cli_runtime() -> Boolean {
+    return default_gpu_url() == "http://127.0.0.1:8081"
+        && default_cpu_url() == "http://127.0.0.1:8082"
+        && default_gateway_url() == "http://127.0.0.1:8000"
+        && default_searxng_url() == "http://127.0.0.1:8088"
+        && default_db_path() == "./data/kuzu_reasoning_graph"
+        && default_wal_path() == "./data/episodic_wal.duckdb";
+}
+
+fn test_make_component_states() -> Boolean {
+    let online = make_component("gpu", "GPU", "http://x", true, "ready");
+    let offline = make_component("gpu", "GPU", "http://x", false, "-");
+    return online.online && online.state == "ONLINE"
+        && !offline.online && offline.state == "OFFLINE"
+        && online.label == "GPU" && offline.detail == "-";
+}
+
+fn test_make_storage_states() -> Boolean {
+    let both = make_storage("./db", true, true);
+    let kuzu = make_storage("./db", true, false);
+    let wal = make_storage("./db", false, true);
+    let none = make_storage("./db", false, false);
+    return both.state == "READY" && both.online
+        && kuzu.state == "READY" && kuzu.online
+        && wal.state == "READY" && wal.online
+        && none.state == "ABSENT" && !none.online
+        && std::text::contains(both.detail, "KuzuDB: present")
+        && std::text::contains(both.detail, "DuckDB WAL: present")
+        && std::text::contains(none.detail, "KuzuDB: absent");
+}
+
+fn test_offline_status_has_six_components_and_no_online() -> Boolean {
+    let status = offline_status();
+    let items = components(status);
+    return std::list::len(items) == 6
+        && online_count(status) == 0
+        && status.storage.state == "ABSENT"
+        && status.gpu.endpoint == default_gpu_url();
+}
+
+fn test_format_text_is_deterministic_and_ordered() -> Boolean {
+    let cluster = offline_status();
+    let a = format_text(cluster);
+    let b = format_text(cluster);
+    let gpu_at = std::text::index_of(a, "GPU Master / Infernus");
+    let cpu_at = std::text::index_of(a, "CPU Worker Pool");
+    let gateway_at = std::text::index_of(a, "Synap API Gateway");
+    let storage_at = std::text::index_of(a, "Kronos Storage");
+    let docker_at = std::text::index_of(a, "Docker Sandbox");
+    let ordered = false;
+    match gpu_at {
+        case Ok(g): {
+            match cpu_at {
+                case Ok(c): {
+                    match gateway_at {
+                        case Ok(gw): {
+                            match storage_at {
+                                case Ok(s): {
+                                    match docker_at {
+                                        case Ok(d): {
+                                            ordered = g < c && c < gw && gw < s && s < d;
+                                        }
+                                        case Error(_): {
+                                            ordered = false;
+                                        }
+                                    }
+                                }
+                                case Error(_): {
+                                    ordered = false;
+                                }
+                            }
+                        }
+                        case Error(_): {
+                            ordered = false;
+                        }
+                    }
+                }
+                case Error(_): {
+                    ordered = false;
+                }
+            }
+        }
+        case Error(_): {
+            ordered = false;
+        }
+    }
+    return a == b && ordered && std::text::contains(a, "OFFLINE");
+}
+
+fn test_format_text_shows_online_details() -> Boolean {
+    let text = format_text(sample_online_status());
+    return std::text::contains(text, "ONLINE")
+        && std::text::contains(text, "Qwen 2.5 14B")
+        && std::text::contains(text, "Dual-Memory + ReAct Loop")
+        && std::text::contains(text, "SearXNG Web Search")
+        && std::text::contains(text, "READY")
+        && std::text::contains(text, "online (python, alpine, node)");
+}
+
+fn test_format_json_is_valid_and_has_expected_fields() -> Boolean {
+    let doc = format_json(sample_online_status());
+    let valid = std::json::is_valid(doc);
+    let online = std::text::contains(doc, "\"online_count\":6");
+    let total = std::text::contains(doc, "\"total\":6");
+    let field_ok = false;
+    match std::json::get(doc, "components[0].field") {
+        case Ok(value): {
+            field_ok = value == "gpu";
+        }
+        case Error(_): {
+            field_ok = false;
+        }
+    }
+    let state_ok = false;
+    match std::json::get(doc, "components[4].state") {
+        case Ok(value): {
+            state_ok = value == "READY";
+        }
+        case Error(_): {
+            state_ok = false;
+        }
+    }
+    return valid && online && total && field_ok && state_ok;
+}
+
+fn test_json_escape_handles_quotes_and_controls() -> Boolean {
+    let raw = "a\"b\\c\nd\te";
+    let escaped = json_escape(raw);
+    let cluster = record ClusterStatus {
+        gpu: make_component("gpu", raw, "http://x", false, "-"),
+        cpu: make_component("cpu", "CPU", "http://x", false, "-"),
+        gateway: make_component("gateway", "GW", "http://x", false, "-"),
+        searxng: make_component("searxng", "SX", "http://x", false, "-"),
+        storage: make_storage("./db", false, false),
+        docker: make_component("docker", "DK", "http://x", false, "-"),
+    };
+    let doc = format_json(cluster);
+    return std::json::is_valid(doc)
+        && escaped == "a\\\"b\\\\c\\nd\\te"
+        && std::text::contains(doc, "a\\\"b\\\\c\\nd\\te");
+}
+
+fn test_labels_cover_required_surfaces() -> Boolean {
+    let text = format_text(offline_status());
+    return std::text::contains(text, "Infernus")
+        && std::text::contains(text, "CPU Worker Pool")
+        && std::text::contains(text, "Gateway")
+        && std::text::contains(text, "SearXNG")
+        && std::text::contains(text, "Kronos")
+        && std::text::contains(text, "Docker");
+}

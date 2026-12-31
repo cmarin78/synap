@@ -1,0 +1,468 @@
+// stack.hl — Reciprocal Rank Fusion and the hybrid retrieval stack.
+//
+// Combines the three deterministic sources of Synap's retrieval path:
+//   * lexical  — lexical.hl hybrid BM25/Jaccard/coverage
+//   * vector   — vector.hl cosine similarity
+//   * rerank   — reranker.hl deterministic lexical cross-encoder fallback
+//
+// RRF sums 1 / (k + rank) per source. Ranks are 1-based; ties inside a source
+// break on ascending document id, and final ties break on ascending id, so
+// every ordering is reproducible. Provenance records the source, raw score,
+// rank and RRF contribution of every fused document.
+
+import "./text.hl";
+import "./lexical.hl";
+import "./vector.hl";
+import "./reranker.hl";
+
+struct RetrievalDocument {
+    id: Text,
+    text: Text,
+    vector: List<Real>,
+}
+
+struct ScoredDocument {
+    id: Text,
+    score: Real,
+}
+
+struct SourceRanking {
+    source: Text,
+    items: List<ScoredDocument>,
+}
+
+struct SourceContribution {
+    source: Text,
+    rank: Integer,
+    score: Real,
+    rrf: Real,
+}
+
+struct HybridResult {
+    id: Text,
+    score: Real,
+    provenance: List<SourceContribution>,
+}
+
+fn cross_encoder_min_logit() -> Real {
+    return -9.5;
+}
+
+fn rerank_batch_size() -> Integer {
+    return 4;
+}
+
+fn embedding_memo_size() -> Integer {
+    return 32;
+}
+
+fn default_rrf_k() -> Real {
+    return 60.0;
+}
+
+fn rrf_contribution(rank: Integer, k: Real) -> Real {
+    let out = 0.0;
+    if rank > 0 {
+        let denominator = k + std::math::to_real(rank);
+        if denominator > 0.0 {
+            out = 1.0 / denominator;
+        }
+    }
+    return out;
+}
+
+// Sort a source copy by descending score and ascending id (deterministic).
+fn rank_source(items: List<ScoredDocument>) -> List<ScoredDocument> {
+    let out: List<ScoredDocument> = [];
+    for item in items {
+        std::list::push(out, item);
+    }
+    let count = std::list::len(out);
+    let i = 0;
+    while i < count {
+        let j = i + 1;
+        while j < count {
+            let left = std::list::get(out, i);
+            let right = std::list::get(out, j);
+            let swap = false;
+            if right.score > left.score {
+                swap = true;
+            } else if right.score == left.score && text::text_less(right.id, left.id) {
+                swap = true;
+            }
+            if swap {
+                std::list::set(out, i, right);
+                std::list::set(out, j, left);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn find_hybrid_index(rows: List<HybridResult>, id: Text) -> Integer {
+    let found = -1;
+    let i = 0;
+    while i < std::list::len(rows) {
+        if std::list::get(rows, i).id == id {
+            found = i;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn copy_provenance(provenance: List<SourceContribution>) -> List<SourceContribution> {
+    let out: List<SourceContribution> = [];
+    for entry in provenance {
+        std::list::push(out, entry);
+    }
+    return out;
+}
+
+// Reciprocal Rank Fusion over named sources. Output is sorted by descending
+// fused score, final ties by ascending id.
+fn reciprocal_rank_fusion(sources: List<SourceRanking>, k: Real) -> List<HybridResult> {
+    let rows: List<HybridResult> = [];
+    for source in sources {
+        let ordered = rank_source(source.items);
+        let rank = 1;
+        for item in ordered {
+            let contribution = rrf_contribution(rank, k);
+            let entry = record SourceContribution {
+                source: source.source,
+                rank: rank,
+                score: item.score,
+                rrf: contribution,
+            };
+            let existing = find_hybrid_index(rows, item.id);
+            if existing < 0 {
+                let provenance: List<SourceContribution> = [];
+                std::list::push(provenance, entry);
+                std::list::push(rows, record HybridResult {
+                    id: item.id,
+                    score: contribution,
+                    provenance: provenance,
+                });
+            } else {
+                let row = std::list::get(rows, existing);
+                let provenance = copy_provenance(row.provenance);
+                std::list::push(provenance, entry);
+                std::list::set(rows, existing, record HybridResult {
+                    id: row.id,
+                    score: row.score + contribution,
+                    provenance: provenance,
+                });
+            }
+            rank = rank + 1;
+        }
+    }
+    let count = std::list::len(rows);
+    let i = 0;
+    while i < count {
+        let j = i + 1;
+        while j < count {
+            let left = std::list::get(rows, i);
+            let right = std::list::get(rows, j);
+            let swap = false;
+            if right.score > left.score {
+                swap = true;
+            } else if right.score == left.score && text::text_less(right.id, left.id) {
+                swap = true;
+            }
+            if swap {
+                std::list::set(rows, i, right);
+                std::list::set(rows, j, left);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return rows;
+}
+
+fn source_contribution(result: HybridResult, source: Text) -> Result<SourceContribution, Text> {
+    let out: Result<SourceContribution, Text> = Error("source not present: " + source);
+    for entry in result.provenance {
+        if entry.source == source {
+            out = Ok(entry);
+        }
+    }
+    return out;
+}
+
+fn source_score(result: HybridResult, source: Text) -> Real {
+    let found = 0.0;
+    match source_contribution(result, source) {
+        case Ok(entry): { found = entry.score; }
+        case Error(_): { found = 0.0; }
+    }
+    return found;
+}
+
+fn source_rank(result: HybridResult, source: Text) -> Integer {
+    let found = 0;
+    match source_contribution(result, source) {
+        case Ok(entry): { found = entry.rank; }
+        case Error(_): { found = 0; }
+    }
+    return found;
+}
+
+fn has_source(result: HybridResult, source: Text) -> Boolean {
+    let found = false;
+    for entry in result.provenance {
+        if entry.source == source {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn scored_documents(documents: List<RetrievalDocument>, scores: List<Real>) -> List<ScoredDocument> {
+    let out: List<ScoredDocument> = [];
+    let i = 0;
+    while i < std::list::len(documents) {
+        let document = std::list::get(documents, i);
+        std::list::push(out, record ScoredDocument {
+            id: document.id,
+            score: std::list::get(scores, i),
+        });
+        i = i + 1;
+    }
+    return out;
+}
+
+// Vector source: strict dimension validation through vector::cosine_similarity.
+fn vector_source(query_vector: List<Real>, documents: List<RetrievalDocument>) -> Result<List<ScoredDocument>, Text> {
+    let scores: List<Real> = [];
+    let failed = false;
+    let reason_text = "";
+    let i = 0;
+    while i < std::list::len(documents) && !failed {
+        let document = std::list::get(documents, i);
+        match vector::cosine_similarity(query_vector, document.vector) {
+            case Ok(score): { std::list::push(scores, score); }
+            case Error(reason): {
+                failed = true;
+                reason_text = reason;
+            }
+        }
+        i = i + 1;
+    }
+    let empty: List<ScoredDocument> = [];
+    let out: Result<List<ScoredDocument>, Text> = Ok(empty);
+    if failed {
+        out = Error(reason_text);
+    } else {
+        out = Ok(scored_documents(documents, scores));
+    }
+    return out;
+}
+
+// stack.py lexical guard applied to the candidate set before fusion.
+fn apply_lexical_guard(query: Text, documents: List<RetrievalDocument>) -> List<RetrievalDocument> {
+    let out: List<RetrievalDocument> = [];
+    for document in documents {
+        if text::lexical_guard_overlap(query, document.text) {
+            std::list::push(out, document);
+        }
+    }
+    return out;
+}
+
+fn truncate_hybrid(rows: List<HybridResult>, top_k: Integer) -> List<HybridResult> {
+    let out: List<HybridResult> = [];
+    let count = std::list::len(rows);
+    let limit = count;
+    if top_k > 0 && top_k < count {
+        limit = top_k;
+    }
+    let i = 0;
+    while i < limit {
+        std::list::push(out, std::list::get(rows, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// Run lexical, vector and rerank sources over the same documents and fuse
+// them with RRF. A dimension mismatch in any vector fails the whole call.
+fn hybrid_retrieve(
+    query: Text,
+    documents: List<RetrievalDocument>,
+    query_vector: List<Real>,
+    top_k: Integer,
+    k: Real
+) -> Result<List<HybridResult>, Text> {
+    let texts: List<Text> = [];
+    for document in documents {
+        std::list::push(texts, document.text);
+    }
+    let lexical_items = scored_documents(documents, lexical::lexical_score(query, texts));
+    let rerank_items = scored_documents(documents, reranker::score_documents(query, texts));
+    let empty: List<HybridResult> = [];
+    let out: Result<List<HybridResult>, Text> = Ok(empty);
+    match vector_source(query_vector, documents) {
+        case Ok(vector_items): {
+            let sources: List<SourceRanking> = [
+                record SourceRanking { source: "lexical", items: lexical_items },
+                record SourceRanking { source: "vector", items: vector_items },
+                record SourceRanking { source: "rerank", items: rerank_items },
+            ];
+            out = Ok(truncate_hybrid(reciprocal_rank_fusion(sources, k), top_k));
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_rrf_contribution_shape() -> Boolean {
+    return std::math::fabs(rrf_contribution(1, 60.0) - (1.0 / 61.0)) < 1.0e-12
+        && rrf_contribution(0, 60.0) == 0.0
+        && rrf_contribution(1, -1.0) == 0.0;
+}
+
+fn test_rrf_fuses_ranks_and_provenance() -> Boolean {
+    let lexical_items: List<ScoredDocument> = [
+        record ScoredDocument { id: "a", score: 0.9 },
+        record ScoredDocument { id: "b", score: 0.5 },
+    ];
+    let vector_items: List<ScoredDocument> = [
+        record ScoredDocument { id: "b", score: 0.95 },
+        record ScoredDocument { id: "a", score: 0.2 },
+    ];
+    let rerank_items: List<ScoredDocument> = [
+        record ScoredDocument { id: "a", score: 0.8 },
+    ];
+    let sources: List<SourceRanking> = [
+        record SourceRanking { source: "lexical", items: lexical_items },
+        record SourceRanking { source: "vector", items: vector_items },
+        record SourceRanking { source: "rerank", items: rerank_items },
+    ];
+    let fused = reciprocal_rank_fusion(sources, 60.0);
+    let first = std::list::get(fused, 0);
+    let second = std::list::get(fused, 1);
+    let expected_a = 1.0 / 61.0 + 1.0 / 62.0 + 1.0 / 61.0;
+    let expected_b = 1.0 / 62.0 + 1.0 / 61.0;
+    return std::list::len(fused) == 2
+        && first.id == "a"
+        && second.id == "b"
+        && std::math::fabs(first.score - expected_a) < 1.0e-12
+        && std::math::fabs(second.score - expected_b) < 1.0e-12
+        && std::list::len(first.provenance) == 3
+        && std::list::len(second.provenance) == 2
+        && has_source(first, "lexical")
+        && has_source(first, "vector")
+        && has_source(first, "rerank")
+        && !has_source(second, "rerank")
+        && source_rank(first, "lexical") == 1
+        && source_rank(first, "vector") == 2
+        && source_rank(first, "rerank") == 1
+        && std::math::fabs(source_score(second, "vector") - 0.95) < 1.0e-12;
+}
+
+fn test_rrf_ties_break_deterministically() -> Boolean {
+    let lexical_items: List<ScoredDocument> = [
+        record ScoredDocument { id: "b", score: 0.7 },
+        record ScoredDocument { id: "a", score: 0.7 },
+    ];
+    let vector_items: List<ScoredDocument> = [
+        record ScoredDocument { id: "b", score: 0.5 },
+        record ScoredDocument { id: "a", score: 0.4 },
+    ];
+    let sources: List<SourceRanking> = [
+        record SourceRanking { source: "lexical", items: lexical_items },
+        record SourceRanking { source: "vector", items: vector_items },
+    ];
+    let fused = reciprocal_rank_fusion(sources, 60.0);
+    let first = std::list::get(fused, 0);
+    let second = std::list::get(fused, 1);
+    return std::list::len(fused) == 2
+        && first.id == "a"
+        && second.id == "b"
+        && first.score == second.score
+        && source_rank(first, "lexical") == 1
+        && source_rank(first, "vector") == 2
+        && source_rank(second, "lexical") == 2
+        && source_rank(second, "vector") == 1;
+}
+
+fn test_apply_lexical_guard_filters_candidates() -> Boolean {
+    let documents: List<RetrievalDocument> = [
+        record RetrievalDocument { id: "keep", text: "property graph structure", vector: [1.0, 0.0] },
+        record RetrievalDocument { id: "drop", text: "unrelated sourdough recipe", vector: [0.0, 1.0] },
+    ];
+    let kept = apply_lexical_guard("property graph", documents);
+    return std::list::len(kept) == 1 && std::list::get(kept, 0).id == "keep";
+}
+
+fn test_hybrid_retrieve_combines_sources_and_provenance() -> Boolean {
+    let documents: List<RetrievalDocument> = [
+        record RetrievalDocument {
+            id: "a",
+            text: "property graph structure store",
+            vector: [1.0, 0.0],
+        },
+        record RetrievalDocument {
+            id: "b",
+            text: "sourdough bread recipe",
+            vector: [0.0, 1.0],
+        },
+        record RetrievalDocument {
+            id: "c",
+            text: "property graph columnar engine",
+            vector: [0.8, 0.6],
+        },
+    ];
+    let ok = false;
+    match hybrid_retrieve("property graph structure", documents, [1.0, 0.0], 2, 60.0) {
+        case Ok(results): {
+            let first = std::list::get(results, 0);
+            let third_absent = std::list::len(results) == 2;
+            ok = std::list::len(results) == 2
+                && first.id == "a"
+                && has_source(first, "lexical")
+                && has_source(first, "vector")
+                && has_source(first, "rerank")
+                && source_rank(first, "vector") == 1
+                && third_absent;
+        }
+        case Error(_): { ok = false; }
+    }
+    return ok;
+}
+
+fn test_hybrid_retrieve_rejects_dimension_mismatch() -> Boolean {
+    let documents: List<RetrievalDocument> = [
+        record RetrievalDocument {
+            id: "a",
+            text: "property graph",
+            vector: [1.0, 0.0, 0.0],
+        },
+    ];
+    let rejected = false;
+    match hybrid_retrieve("property graph", documents, [1.0, 0.0], 3, 60.0) {
+        case Ok(_): { rejected = false; }
+        case Error(reason): { rejected = std::text::contains(reason, "dimension mismatch"); }
+    }
+    return rejected;
+}
+
+fn test_hybrid_retrieve_empty_documents() -> Boolean {
+    let empty: List<RetrievalDocument> = [];
+    let ok = false;
+    match hybrid_retrieve("query", empty, [1.0, 0.0], 3, 60.0) {
+        case Ok(results): { ok = std::list::len(results) == 0; }
+        case Error(_): { ok = false; }
+    }
+    return ok && rerank_batch_size() == 4
+        && embedding_memo_size() == 32
+        && cross_encoder_min_logit() == -9.5
+        && default_rrf_k() == 60.0;
+}

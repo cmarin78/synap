@@ -1,0 +1,307 @@
+// proxy.hl — reverse proxy, header sanitization, streaming inference
+// passthrough and served-model lookup.
+
+import json_util;
+import config;
+import probes;
+
+// -- Reverse proxy ---------------------------------------------------------
+
+fn forward_header(name: Text) -> Boolean {
+    if name == "host" || name == "content-length" || name == "connection" {
+        return false;
+    }
+    if name == "transfer-encoding" || name == "expect" || name == "keep-alive" {
+        return false;
+    }
+    if name == "accept-encoding" || name == "upgrade" || name == "te" || name == "trailer" {
+        return false;
+    }
+    if name == "proxy-authorization" || name == "proxy-connection" {
+        return false;
+    }
+    return true;
+}
+
+fn forward_response_header(name: Text) -> Boolean {
+    if name == "content-length" || name == "connection" || name == "transfer-encoding" {
+        return false;
+    }
+    if name == "keep-alive" || name == "upgrade" || name == "te" || name == "trailer" {
+        return false;
+    }
+    if name == "proxy-authenticate" || name == "proxy-authorization" || name == "proxy-connection" {
+        return false;
+    }
+    return true;
+}
+
+fn safe_header_line(line: Text) -> Boolean {
+    if std::text::contains(line, "\r") || std::text::contains(line, "\n") {
+        return false;
+    }
+    return true;
+}
+
+fn header_title(name: Text) -> Text {
+    let parts = std::text::split(name, "-");
+    let out = "";
+    let i = 0;
+    let count = std::list::len(parts);
+    while i < count {
+        let part = std::text::to_lower(std::list::get(parts, i));
+        let len = std::text::length(part);
+        let first = "";
+        if len > 0 {
+            first = std::text::to_upper(std::text::slice(part, 0, 1));
+        }
+        let rest = "";
+        if len > 1 {
+            rest = std::text::slice(part, 1, len);
+        }
+        if i > 0 {
+            out = out + "-";
+        }
+        out = out + first + rest;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn response_headers(answer: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let keys = std::map::keys(answer);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if name != "" && forward_response_header(name) {
+                let line = header_title(name) + ": " + json_util::map_text(answer, key);
+                if safe_header_line(line) {
+                    std::list::push(out, line);
+                }
+            }
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn bad_gateway_body(reason: Text) -> Text {
+    return "{\"error\":\"bad gateway\",\"detail\":" + json_util::json_quote(reason) + "}";
+}
+
+fn proxy_to(base: Text, req: Text, unreachable: Text) -> config::Reply with net {
+    let method = json_util::map_text(req, "method");
+    if method == "" {
+        method = "GET";
+    }
+    let target = json_util::map_text(req, "target");
+    if target == "" {
+        target = json_util::map_text(req, "path");
+    }
+    if target == "" {
+        target = "/";
+    }
+    if !std::text::starts_with(target, "/") {
+        target = "/" + target;
+    }
+    let body = json_util::map_text(req, "body");
+    let headers = std::map::new();
+    let keys = std::map::keys(req);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if forward_header(name) {
+                let value = json_util::map_text(req, key);
+                headers = std::map::insert_text(headers, name, value);
+            }
+        }
+        i = i + 1;
+    }
+    let url = base + target;
+    let out = config::json_reply(502, bad_gateway_body(unreachable));
+    match std::http::request(method, url, body, headers) {
+        case Ok(answer): {
+            let status = match std::text::parse_int(json_util::map_text(answer, "status")) {
+                case Ok(value): value;
+                case Error(_): 502;
+            };
+            out = record config::Reply {
+                status: status,
+                headers: response_headers(answer),
+                body: json_util::map_text(answer, "body"),
+                body_bytes: config::empty_bytes(),
+                is_binary: false,
+            };
+        }
+        case Error(reason): {
+            out = config::json_reply(502, bad_gateway_body(reason));
+        }
+    }
+    return out;
+}
+
+fn proxy_reply(cfg: config::Config, req: Text) -> config::Reply with net {
+    return proxy_to(cfg.upstream, req, "upstream unreachable");
+}
+
+// -- Streaming inference passthrough ---------------------------------------
+
+fn is_inference_route(method: Text, path: Text) -> Boolean {
+    if method == "POST" && (path == "/v1/chat/completions" || path == "/v1/completions") {
+        return true;
+    }
+    return false;
+}
+
+fn body_wants_stream(body: Text) -> Boolean {
+    let out = false;
+    match std::json::get_bool(body, "stream") {
+        case Ok(flag): {
+            out = flag;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn stream_upstream_headers(req: Text) -> Text {
+    let out = "{";
+    let emitted = 0;
+    let keys = std::map::keys(req);
+    let i = 0;
+    while i < std::list::len(keys) {
+        let key = std::list::get(keys, i);
+        if std::text::starts_with(key, "header:") {
+            let name = std::text::slice(key, 7, std::text::length(key));
+            if name != "" && forward_header(name) {
+                if emitted > 0 {
+                    out = out + ",";
+                }
+                out = out + json_util::json_quote(name) + ":" + json_util::json_quote(json_util::map_text(req, key));
+                emitted = emitted + 1;
+            }
+        }
+        i = i + 1;
+    }
+    out = out + "}";
+    return out;
+}
+
+fn sse_response_headers() -> List<Text> {
+    let headers: List<Text> = [
+        "Content-Type: text/event-stream; charset=utf-8",
+        "Cache-Control: no-cache",
+        "X-Accel-Buffering: no",
+    ];
+    return headers;
+}
+
+// Returns Ok(true) when the response was handled (stream begun or begin
+// refused and closed), Ok(false) when the request carried no id, and
+// Error(detail) when the upstream stream could not be opened so the caller
+// can emit the 502 reply.
+fn stream_inference(cfg: config::Config, server: Text, req: Text, path: Text) -> Result<Boolean, Text> with net {
+    let id = json_util::map_text(req, "id");
+    let out: Result<Boolean, Text> = Ok(false);
+    if id == "" {
+        return out;
+    }
+    let url = cfg.gpu_url + path;
+    let headers = stream_upstream_headers(req);
+    match std::http::request_stream_open("POST", url, json_util::map_text(req, "body"), headers) {
+        case Ok(upstream): {
+            let client = "";
+            let begun = true;
+            match std::http::respond_stream_begin(server, id, 200, sse_response_headers()) {
+                case Ok(handle): {
+                    client = handle;
+                }
+                case Error(reason): {
+                    print("synap-gateway: stream begin failed: " + reason);
+                    begun = false;
+                }
+            }
+            if !begun {
+                match std::http::request_stream_close(upstream) {
+                    case Ok(_): {
+                    }
+                    case Error(reason): {
+                        print("synap-gateway: upstream stream close failed: " + reason);
+                    }
+                }
+            } else {
+                let client_open = true;
+                let reading = true;
+                while reading && client_open {
+                    match std::http::request_stream_read(upstream, 4096) {
+                        case Ok(chunk): {
+                            if chunk == "" {
+                                reading = false;
+                            } else {
+                                match std::http::respond_stream_chunk(client, chunk) {
+                                    case Ok(_): {
+                                    }
+                                    case Error(reason): {
+                                        print("synap-gateway: stream chunk failed: " + reason);
+                                        client_open = false;
+                                    }
+                                }
+                            }
+                        }
+                        case Error(reason): {
+                            print("synap-gateway: stream read failed: " + reason);
+                            reading = false;
+                        }
+                    }
+                }
+                match std::http::request_stream_close(upstream) {
+                    case Ok(_): {
+                    }
+                    case Error(reason): {
+                        print("synap-gateway: upstream stream close failed: " + reason);
+                    }
+                }
+                if client_open {
+                    match std::http::respond_stream_end(client) {
+                        case Ok(_): {
+                        }
+                        case Error(reason): {
+                            print("synap-gateway: stream end failed: " + reason);
+                        }
+                    }
+                }
+            }
+            out = Ok(true);
+        }
+        case Error(reason): {
+            out = Error("gpu stream failed: " + reason);
+        }
+    }
+    return out;
+}
+
+fn models_reply(cfg: config::Config, req: Text) -> config::Reply with net {
+    let out = config::json_reply(502, bad_gateway_body("upstream unreachable"));
+    let served = false;
+    match probes::fetch_body(cfg.gpu_url + "/v1/models") {
+        case Ok(body): {
+            if std::json::is_valid(body) {
+                out = config::json_reply(200, body);
+                served = true;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    if !served {
+        out = proxy_reply(cfg, req);
+    }
+    return out;
+}

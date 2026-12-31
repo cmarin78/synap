@@ -33,7 +33,7 @@ from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from typing import Any, Final, Protocol
+from typing import Any, Final, Protocol, cast
 
 import numpy as np
 
@@ -48,7 +48,8 @@ from retrieval.reranker import lexical_score
 from retrieval.stack import CROSS_ENCODER_MIN_LOGIT, RetrievalStack
 from retrieval.text import STOPWORDS as _STOPWORDS
 from retrieval.text import TOKEN_PATTERN as _TOKEN_PATTERN
-from storage.episodic_log import EpisodicWAL
+from storage.episodic_log import EpisodicWAL, open_episodic_wal
+from storage.kronos_wal import KronosEpisodicWAL
 from storage.graph.constants import STATE_SUPERSEDED
 from storage.kuzu_graph import KuzuGraphEngine
 from storage.ports import GraphStore
@@ -529,7 +530,7 @@ class ChatSession:
             embedder_tag=embedder_tag,
             lexical_guard=isinstance(selected_embedder, LocalHashEmbedder),
         )
-        self.wal = EpisodicWAL(wal_path)
+        self.wal: EpisodicWAL | KronosEpisodicWAL = open_episodic_wal(wal_path)
         self.multiverse = MultiverseEngine(self.graph, self.retrieval.vector_index)
         self.procedural = ProceduralMemoryEngine(
             self.graph,
@@ -546,7 +547,7 @@ class ChatSession:
         # transaction timeouts under heavy concurrent ingestion bursts.
         self.pipeline = AsyncExtractionPipeline(
             self.graph,
-            self.wal,
+            cast(EpisodicWAL, self.wal),
             max_workers=1,
             extractor=TripleExtractor(worker_url=worker_url),
             reasoning_engine=self.multiverse.reasoning,

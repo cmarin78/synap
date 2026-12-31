@@ -1,0 +1,409 @@
+// filter.hl — pure workspace path filter for src/workspace/indexing.
+//
+// Mirrors the extension sets, ignored directories, transient clones and
+// runtime artifact prefixes of src/workspace/indexing/constants.py and adds
+// the traversal, hidden-component and max-size guards required by the Helios
+// port. No filesystem effects: paths and sizes are supplied by the caller.
+
+fn code_extensions() -> List<Text> {
+    return [
+        ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".c", ".cpp", ".cc",
+        ".h", ".hpp", ".java", ".rb", ".php", ".sh", ".bash", ".sql", ".cs", ".kt",
+        ".swift",
+    ];
+}
+
+fn tabular_extensions() -> List<Text> {
+    return [".csv", ".tsv", ".parquet"];
+}
+
+fn json_extensions() -> List<Text> {
+    return [".json", ".jsonl", ".ndjson"];
+}
+
+fn text_extensions() -> List<Text> {
+    return [
+        ".txt", ".md", ".rst", ".adoc", ".log", ".yaml", ".yml", ".toml", ".ini",
+        ".cfg", ".conf", ".xml",
+    ];
+}
+
+fn pdf_extensions() -> List<Text> {
+    return [".pdf"];
+}
+
+fn ignored_dirs() -> List<Text> {
+    return [
+        ".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__",
+        ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", "dist", "build",
+        ".next", ".nuxt", "target", "vendor", ".idea", ".vscode",
+    ];
+}
+
+fn transient_dirs() -> List<Text> {
+    return ["audit_targets", "lazydocker_repo"];
+}
+
+fn runtime_prefixes() -> List<Text> {
+    return [
+        "data/audit",
+        "data/benchmarks",
+        "data/telemetry",
+        "data/threads",
+        "data/uploads",
+        "data/workspaces",
+    ];
+}
+
+fn default_max_file_bytes() -> Integer {
+    return 10485760;
+}
+
+fn max_inspect_lines() -> Integer {
+    return 150;
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn classify_extension(extension: Text) -> Text {
+    let lower = std::text::to_lower(extension);
+    let modality = "";
+    if list_contains(code_extensions(), lower) {
+        modality = "code";
+    } else if list_contains(tabular_extensions(), lower) {
+        modality = "tabular";
+    } else if list_contains(json_extensions(), lower) {
+        modality = "json";
+    } else if list_contains(text_extensions(), lower) {
+        modality = "text";
+    } else if list_contains(pdf_extensions(), lower) {
+        modality = "pdf";
+    }
+    return modality;
+}
+
+fn basename(path: Text) -> Text {
+    return std::regex::replace("^.*/", path, "");
+}
+
+fn file_extension(path: Text) -> Text {
+    let base = basename(path);
+    let out = "";
+    if std::regex::is_match("\\.[^.]+$", base)
+        && !std::regex::is_match("^\\.[^.]+$", base) {
+        match std::regex::find("\\.[^.]+$", base) {
+            case Ok(found): { out = std::text::to_lower(found); }
+            case Error(_): { out = ""; }
+        }
+    }
+    return out;
+}
+
+fn modality_of_path(path: Text) -> Text {
+    return classify_extension(file_extension(path));
+}
+
+fn normalize_rel_path(path: Text) -> Result<Text, Text> {
+    let clean = std::text::trim(path);
+    if clean == "" {
+        return Error("path cannot be empty");
+    }
+    if std::text::starts_with(clean, "/") {
+        return Error("absolute path is not allowed: " + clean);
+    }
+    if std::text::contains(clean, "\\") {
+        return Error("backslash path separator is not allowed: " + clean);
+    }
+    if std::text::contains(clean, ":") {
+        return Error("drive or scheme prefix is not allowed: " + clean);
+    }
+    let bad = "";
+    let found_bad = false;
+    for segment in std::text::split(clean, "/") {
+        if !found_bad && (segment == "" || segment == "." || segment == "..") {
+            bad = segment;
+            found_bad = true;
+        }
+    }
+    if found_bad {
+        return Error("invalid path segment '" + bad + "' in: " + clean);
+    }
+    return Ok(clean);
+}
+
+fn has_hidden_component(path: Text) -> Boolean {
+    let hidden = false;
+    for segment in std::text::split(path, "/") {
+        if std::text::starts_with(segment, ".") {
+            hidden = true;
+        }
+    }
+    return hidden;
+}
+
+fn is_ignored_dir_name(name: Text) -> Boolean {
+    return name == ""
+        || std::text::starts_with(name, ".")
+        || list_contains(ignored_dirs(), name)
+        || std::text::ends_with(name, ".egg-info")
+        || list_contains(transient_dirs(), name);
+}
+
+fn has_ignored_dir_component(path: Text) -> Boolean {
+    let ignored = false;
+    for segment in std::text::split(path, "/") {
+        if is_ignored_dir_name(segment) {
+            ignored = true;
+        }
+    }
+    return ignored;
+}
+
+fn is_runtime_path(rel_path: Text) -> Boolean {
+    let runtime = false;
+    for prefix in runtime_prefixes() {
+        if rel_path == prefix || std::text::starts_with(rel_path, prefix + "/") {
+            runtime = true;
+        }
+    }
+    return runtime;
+}
+
+fn is_test_path(rel_path: Text) -> Boolean {
+    let segments = std::text::split(rel_path, "/");
+    let count = std::list::len(segments);
+    let is_test = false;
+    if count > 0 {
+        let i = 0;
+        while i < count - 1 {
+            let part = std::text::to_lower(std::list::get(segments, i));
+            if list_contains(["tests", "test", "__tests__", "spec", "specs"], part) {
+                is_test = true;
+            }
+            i = i + 1;
+        }
+        let name = std::text::to_lower(std::list::get(segments, count - 1));
+        if std::text::starts_with(name, "test_")
+            || std::text::ends_with(name, "_test.py")
+            || std::text::ends_with(name, "_test.go")
+            || std::text::ends_with(name, ".test.ts")
+            || std::text::ends_with(name, ".spec.ts")
+            || std::text::ends_with(name, ".test.js")
+            || std::text::ends_with(name, ".spec.js") {
+            is_test = true;
+        }
+    }
+    return is_test;
+}
+
+fn is_ignored_file_name(name: Text) -> Boolean {
+    return name == "" || std::text::starts_with(name, ".");
+}
+
+fn validate_workspace_path(rel_path: Text, size_bytes: Integer, max_bytes: Integer) -> Result<Text, Text> {
+    let normalized = match normalize_rel_path(rel_path) {
+        case Ok(clean): clean;
+        case Error(reason): return Error(reason);
+    };
+    if has_hidden_component(normalized) {
+        return Error("hidden path is excluded: " + normalized);
+    }
+    if is_runtime_path(normalized) {
+        return Error("runtime artifact path is excluded: " + normalized);
+    }
+    if has_ignored_dir_component(normalized) {
+        return Error("ignored directory in path: " + normalized);
+    }
+    let modality = modality_of_path(normalized);
+    if modality == "" {
+        return Error("unsupported file extension: " + normalized);
+    }
+    if size_bytes < 0 {
+        return Error("file size cannot be negative: " + std::text::from_int(size_bytes));
+    }
+    if max_bytes > 0 && size_bytes > max_bytes {
+        return Error(
+            "file size " + std::text::from_int(size_bytes)
+                + " exceeds maximum " + std::text::from_int(max_bytes)
+        );
+    }
+    return Ok(normalized);
+}
+
+fn is_indexable_path(rel_path: Text, size_bytes: Integer) -> Boolean {
+    let ok = false;
+    match validate_workspace_path(rel_path, size_bytes, default_max_file_bytes()) {
+        case Ok(_): { ok = true; }
+        case Error(_): { ok = false; }
+    }
+    return ok;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_extension_sets_and_classification() -> Boolean {
+    let code = code_extensions();
+    let text = text_extensions();
+    return std::list::len(code) == 21
+        && std::list::len(text) == 12
+        && classify_extension(".py") == "code"
+        && classify_extension(".PY") == "code"
+        && classify_extension(".csv") == "tabular"
+        && classify_extension(".jsonl") == "json"
+        && classify_extension(".md") == "text"
+        && classify_extension(".pdf") == "pdf"
+        && classify_extension(".bin") == ""
+        && modality_of_path("src/App.TSX") == "code"
+        && modality_of_path("README.md") == "text"
+        && modality_of_path("Makefile") == ""
+        && file_extension("a/b/File.PY") == ".py"
+        && file_extension(".gitignore") == ""
+        && file_extension("a.b/c") == ""
+        && file_extension("README") == "";
+}
+
+fn test_ignored_dirs_and_hidden_paths() -> Boolean {
+    return is_ignored_dir_name("node_modules")
+        && is_ignored_dir_name(".git")
+        && is_ignored_dir_name(".github")
+        && is_ignored_dir_name("__pycache__")
+        && is_ignored_dir_name("pkg.egg-info")
+        && is_ignored_dir_name("dist")
+        && is_ignored_dir_name("target")
+        && is_ignored_dir_name("audit_targets")
+        && is_ignored_dir_name("lazydocker_repo")
+        && !is_ignored_dir_name("src")
+        && !is_ignored_dir_name("data")
+        && is_ignored_file_name(".env")
+        && !is_ignored_file_name("main.py")
+        && has_hidden_component("src/.github/workflows/ci.yml")
+        && !has_hidden_component("src/main.py");
+}
+
+fn test_runtime_prefixes() -> Boolean {
+    return is_runtime_path("data/threads/1.json")
+        && is_runtime_path("data/threads")
+        && is_runtime_path("data/uploads/a.txt")
+        && !is_runtime_path("data/threads2/1.json")
+        && !is_runtime_path("data/datasets/a.csv")
+        && !is_runtime_path("src/data/audit/x.json");
+}
+
+fn test_normalize_rel_path_guards() -> Boolean {
+    let good = match normalize_rel_path("  src/main.py  ") {
+        case Ok(clean): clean == "src/main.py";
+        case Error(_): false;
+    };
+    let rejected = true;
+    for path in [
+        "",
+        "   ",
+        "../etc/passwd",
+        "a/../../b",
+        "/etc/passwd",
+        "a\\b",
+        "./a.py",
+        "a/./b.py",
+        "a//b.py",
+        "a/b/",
+        "C:/x.py",
+        "a/..",
+    ] {
+        match normalize_rel_path(path) {
+            case Ok(_): { rejected = false; }
+            case Error(_): { }
+        }
+    }
+    return good && rejected;
+}
+
+fn test_validate_workspace_path() -> Boolean {
+    let good = match validate_workspace_path("src/main.py", 100, 1000) {
+        case Ok(clean): clean == "src/main.py";
+        case Error(_): false;
+    };
+    let boundary = match validate_workspace_path("src/main.py", 1000, 1000) {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let hidden = match validate_workspace_path(".github/workflows/ci.yml", 10, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let ignored = match validate_workspace_path("node_modules/x.js", 10, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let runtime = match validate_workspace_path("data/uploads/a.txt", 10, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let unsupported = match validate_workspace_path("foo.bin", 10, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let traversal = match validate_workspace_path("../x.py", 10, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let too_big = match validate_workspace_path("src/main.py", 1001, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let negative = match validate_workspace_path("src/main.py", -1, 1000) {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let unlimited = match validate_workspace_path("src/main.py", 999999, 0) {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return good
+        && boundary
+        && std::text::contains(hidden, "hidden path is excluded")
+        && std::text::contains(ignored, "ignored directory in path")
+        && std::text::contains(runtime, "runtime artifact path is excluded")
+        && std::text::contains(unsupported, "unsupported file extension")
+        && std::text::contains(traversal, "invalid path segment '..'")
+        && std::text::contains(too_big, "exceeds maximum 1000")
+        && std::text::contains(negative, "cannot be negative")
+        && unlimited;
+}
+
+fn test_default_max_size_and_indexable() -> Boolean {
+    let size = default_max_file_bytes();
+    let at_limit = match validate_workspace_path("src/main.py", size, size) {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let over_limit = match validate_workspace_path("src/main.py", size + 1, size) {
+        case Ok(_): false;
+        case Error(_): true;
+    };
+    return size == 10485760
+        && at_limit
+        && over_limit
+        && is_indexable_path("docs/guide.md", 2048)
+        && !is_indexable_path("node_modules/x.js", 10)
+        && !is_indexable_path("src/main.py", size + 1)
+        && max_inspect_lines() == 150;
+}
+
+fn test_is_test_path() -> Boolean {
+    return is_test_path("tests/test_a.py")
+        && is_test_path("test_foo.py")
+        && is_test_path("src/foo_test.go")
+        && is_test_path("src/app.spec.ts")
+        && is_test_path("__tests__/unit.js")
+        && !is_test_path("src/main.py")
+        && !is_test_path("testing/x.py")
+        && !is_test_path("contest.py");
+}

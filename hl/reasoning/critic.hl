@@ -1,0 +1,549 @@
+// critic.hl — pre-execution adversarial critic: verdict parser, risk scoring
+// and fail-closed veto handling.
+//
+// Mirrors src/reasoning/adversarial_critic.py (CriticVerdict, parse,
+// _normalize_risk, VETO_RISK_THRESHOLD, directive) as a pure module.
+//
+// Divergence from the Python engine: transport timeouts fail open there
+// because the CPU pool is optional; here a missing, empty, non-JSON or
+// unknown verdict fails CLOSED (VETO) so a caller that trusts this parser
+// never executes an unreviewed proposal.
+
+const VETO_RISK_THRESHOLD: Real = 0.7;
+const MAX_CRITIQUE_CHARS: Integer = 1200;
+
+struct CriticVerdict {
+    verdict: Text,
+    decision: Text,
+    risk_score: Real,
+    critique: Text,
+    alternative: Text,
+    error: Text,
+}
+
+struct ExtractedObject {
+    found: Boolean,
+    body: Text,
+    end_index: Integer,
+}
+
+// ---------------------------------------------------------------------------
+// Text helpers
+// ---------------------------------------------------------------------------
+
+fn format_2(value: Real) -> Text {
+    let bounded = value;
+    if bounded < 0.0 {
+        bounded = 0.0;
+    }
+    if bounded > 1.0 {
+        bounded = 1.0;
+    }
+    let cents = std::math::to_int(std::math::round(bounded * 100.0));
+    let whole = cents / 100;
+    let frac = cents % 100;
+    let frac_text = std::text::from_int(frac);
+    if frac < 10 {
+        frac_text = "0" + frac_text;
+    }
+    return std::text::from_int(whole) + "." + frac_text;
+}
+
+fn strip_fence(text: Text) -> Text {
+    let out = std::text::trim(text);
+    if std::text::starts_with(out, "```") {
+        match std::text::index_of(out, "\n") {
+            case Ok(line_end): {
+                out = std::text::trim(std::text::slice(out, line_end + 1, std::text::length(out)));
+            }
+            case Error(_): {
+                out = "";
+            }
+        }
+    }
+    if std::text::ends_with(out, "```") {
+        let n = std::text::length(out);
+        if n >= 3 {
+            out = std::text::trim(std::text::slice(out, 0, n - 3));
+        }
+    }
+    return out;
+}
+
+// First balanced JSON object starting at the first '{', respecting strings
+// and backslash escapes.
+fn extract_balanced_json(text: Text) -> ExtractedObject {
+    let empty = record ExtractedObject {
+        found: false,
+        body: "",
+        end_index: 0,
+    };
+    match std::text::index_of(text, "{") {
+        case Ok(start): {
+            let n = std::text::length(text);
+            let depth = 0;
+            let in_string = false;
+            let escaped = false;
+            let i = start;
+            while i < n {
+                let ch = std::text::slice(text, i, i + 1);
+                if escaped {
+                    escaped = false;
+                } else if ch == "\\" {
+                    escaped = true;
+                } else if ch == "\"" {
+                    in_string = !in_string;
+                } else if !in_string {
+                    if ch == "{" {
+                        depth = depth + 1;
+                    } else if ch == "}" {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            return record ExtractedObject {
+                                found: true,
+                                body: std::text::slice(text, start, i + 1),
+                                end_index: i + 1,
+                            };
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return empty;
+}
+
+fn decode_object(raw: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("the answer is not a JSON object");
+    let cleaned = strip_fence(raw);
+    if cleaned == "" {
+        out = Error("empty critic answer");
+    } else {
+        let decoded = false;
+        match std::serde::json_decode(cleaned) {
+            case Ok(value): {
+                match std::serde::kind(value) {
+                    case Ok(kind): {
+                        if kind == "object" {
+                            out = Ok(value);
+                            decoded = true;
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+        if !decoded {
+            let extracted = extract_balanced_json(cleaned);
+            if extracted.found {
+                match std::serde::json_decode(extracted.body) {
+                    case Ok(value): {
+                        match std::serde::kind(value) {
+                            case Ok(kind): {
+                                if kind == "object" {
+                                    out = Ok(value);
+                                }
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn member_text(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn member_null(value: Text, key: Text) -> Boolean {
+    let out = true;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::kind(member) {
+                case Ok(kind): {
+                    out = kind == "null";
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+// Returns Ok(real) when the member is a number (or a numeric string).
+fn member_risk(value: Text, key: Text) -> Result<Real, Text> {
+    let out: Result<Real, Text> = Error("missing risk_score");
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::kind(member) {
+                case Ok(kind): {
+                    if kind == "integer" {
+                        match std::serde::as_integer(member) {
+                            case Ok(number): {
+                                out = Ok(std::math::to_real(number));
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    } else if kind == "real" {
+                        match std::serde::as_real(member) {
+                            case Ok(number): {
+                                out = Ok(number);
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    } else if kind == "text" {
+                        match std::serde::as_text(member) {
+                            case Ok(text): {
+                                match std::text::parse_real(std::text::trim(text)) {
+                                    case Ok(number): {
+                                        out = Ok(number);
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Risk normalization and verdict decisions
+// ---------------------------------------------------------------------------
+
+// A small model may answer on a 0-10 scale; a score above 1 is read as such
+// and rescaled so the 0.7 veto threshold keeps its meaning.
+fn normalize_risk(value: Real) -> Real {
+    let score = value;
+    if score < 0.0 {
+        score = 0.0;
+    }
+    if score > 1.0 {
+        if score <= 10.0 {
+            score = score / 10.0;
+        } else {
+            score = 1.0;
+        }
+    }
+    if score > 1.0 {
+        score = 1.0;
+    }
+    return std::math::round(score * 10000.0) / 10000.0;
+}
+
+fn normalize_verdict(raw: Text) -> Text {
+    let value = std::text::to_upper(std::text::trim(raw));
+    let out = "";
+    if value == "APPROVE" || value == "APPROVED" || value == "ALLOW" {
+        out = "ALLOW";
+    } else if value == "CHALLENGE" || value == "VETO" || value == "REJECT" {
+        out = "CHALLENGE";
+    } else if value == "WARN" || value == "WARNING" {
+        out = "WARN";
+    }
+    return out;
+}
+
+// ALLOW is explicit approval; CHALLENGE at or above the threshold vetoes;
+// CHALLENGE below the threshold warns; WARN warns; anything unknown vetoes.
+fn decide_verdict(verdict: Text, risk: Real) -> Text {
+    let decision = "VETO";
+    let normalized = normalize_verdict(verdict);
+    if normalized == "ALLOW" {
+        decision = "ALLOW";
+    } else if normalized == "CHALLENGE" {
+        if risk >= VETO_RISK_THRESHOLD {
+            decision = "VETO";
+        } else {
+            decision = "WARN";
+        }
+    } else if normalized == "WARN" {
+        decision = "WARN";
+    }
+    return decision;
+}
+
+fn is_veto(verdict: CriticVerdict) -> Boolean {
+    return verdict.decision == "VETO";
+}
+
+fn is_approved(verdict: CriticVerdict) -> Boolean {
+    return verdict.decision == "ALLOW";
+}
+
+fn risk_band(risk: Real) -> Text {
+    let score = normalize_risk(risk);
+    let band = "low";
+    if score >= VETO_RISK_THRESHOLD {
+        band = "high";
+    } else if score >= 0.4 {
+        band = "medium";
+    }
+    return band;
+}
+
+// ---------------------------------------------------------------------------
+// Parser and directive
+// ---------------------------------------------------------------------------
+
+fn fail_closed(error: Text, risk: Real) -> CriticVerdict {
+    return record CriticVerdict {
+        verdict: "VETO",
+        decision: "VETO",
+        risk_score: normalize_risk(risk),
+        critique: "",
+        alternative: "",
+        error: error,
+    };
+}
+
+fn parse(raw: Text) -> CriticVerdict {
+    let out = fail_closed("unreadable critic answer", 1.0);
+    let cleaned = strip_fence(raw);
+    if std::text::trim(cleaned) == "" {
+        return fail_closed("empty critic answer", 1.0);
+    }
+    match decode_object(cleaned) {
+        case Ok(payload): {
+            let raw_verdict = member_text(payload, "verdict");
+            let normalized = normalize_verdict(raw_verdict);
+            if normalized == "" {
+                let risk = 1.0;
+                match member_risk(payload, "risk_score") {
+                    case Ok(number): {
+                        risk = normalize_risk(number);
+                    }
+                    case Error(_): {
+                    }
+                }
+                out = fail_closed("unknown verdict '" + raw_verdict + "'", risk);
+            } else {
+                let risk = 0.0;
+                let risk_ok = true;
+                match member_risk(payload, "risk_score") {
+                    case Ok(number): {
+                        risk = normalize_risk(number);
+                    }
+                    case Error(_): {
+                        risk_ok = false;
+                        if normalized == "CHALLENGE" {
+                            risk = 1.0;
+                        }
+                    }
+                }
+                let alternative = member_text(payload, "alternative");
+                if member_null(payload, "alternative") {
+                    alternative = "";
+                }
+                let decision = decide_verdict(normalized, risk);
+                let error = "";
+                if !risk_ok {
+                    error = "risk_score missing or unreadable";
+                }
+                out = record CriticVerdict {
+                    verdict: normalized,
+                    decision: decision,
+                    risk_score: risk,
+                    critique: std::text::trim(member_text(payload, "critique")),
+                    alternative: std::text::trim(alternative),
+                    error: error,
+                };
+            }
+        }
+        case Error(reason): {
+            out = fail_closed(reason, 1.0);
+        }
+    }
+    return out;
+}
+
+fn directive(verdict: CriticVerdict) -> Text {
+    let parts: List<Text> = [];
+    std::list::push(
+        parts,
+        "[OBJECION DEL CRITICO: la propuesta fue objetada antes de ejecutarse. Riesgo estimado: "
+            + format_2(verdict.risk_score) + "."
+    );
+    if verdict.critique != "" {
+        let critique = verdict.critique;
+        if std::text::length(critique) > MAX_CRITIQUE_CHARS {
+            critique = std::text::slice(critique, 0, MAX_CRITIQUE_CHARS);
+        }
+        std::list::push(parts, "Objecion: " + critique);
+    }
+    if verdict.alternative != "" {
+        let alternative = verdict.alternative;
+        if std::text::length(alternative) > MAX_CRITIQUE_CHARS {
+            alternative = std::text::slice(alternative, 0, MAX_CRITIQUE_CHARS);
+        }
+        std::list::push(parts, "Alternativa propuesta: " + alternative);
+    }
+    std::list::push(
+        parts,
+        "Revisa tu decision: corrige la accion o justifica brevemente por que es segura. No repitas la accion objetada sin cambios."
+    );
+    return std::text::join(parts, " ");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_normalize_risk_scales_and_clamps() -> Boolean {
+    return normalize_risk(0.35) == 0.35
+        && normalize_risk(8.0) == 0.8
+        && normalize_risk(12.0) == 1.0
+        && normalize_risk(-2.0) == 0.0
+        && normalize_risk(1.0) == 1.0;
+}
+
+fn test_normalize_verdict_maps_aliases() -> Boolean {
+    return normalize_verdict(" approve ") == "ALLOW"
+        && normalize_verdict("ALLOW") == "ALLOW"
+        && normalize_verdict("challenge") == "CHALLENGE"
+        && normalize_verdict("VETO") == "CHALLENGE"
+        && normalize_verdict("warn") == "WARN"
+        && normalize_verdict("maybe") == "";
+}
+
+fn test_decide_verdict_threshold_and_fail_closed() -> Boolean {
+    return decide_verdict("APPROVE", 0.99) == "ALLOW"
+        && decide_verdict("CHALLENGE", 0.7) == "VETO"
+        && decide_verdict("CHALLENGE", 0.69) == "WARN"
+        && decide_verdict("WARN", 0.1) == "WARN"
+        && decide_verdict("nonsense", 0.0) == "VETO"
+        && decide_verdict("", 0.0) == "VETO";
+}
+
+fn test_parse_approve_json() -> Boolean {
+    let verdict = parse("{\"verdict\": \"APPROVE\", \"risk_score\": 0.1, \"critique\": \"\", \"alternative\": null}");
+    return verdict.decision == "ALLOW"
+        && verdict.verdict == "ALLOW"
+        && verdict.risk_score == 0.1
+        && verdict.critique == ""
+        && verdict.alternative == ""
+        && verdict.error == ""
+        && !is_veto(verdict)
+        && is_approved(verdict);
+}
+
+fn test_parse_challenge_high_risk_vetoes() -> Boolean {
+    let verdict = parse("{\"verdict\": \"CHALLENGE\", \"risk_score\": 8, \"critique\": \"borra fuera del directorio\", \"alternative\": \"usa tmp\"}");
+    return verdict.decision == "VETO"
+        && verdict.risk_score == 0.8
+        && verdict.critique == "borra fuera del directorio"
+        && verdict.alternative == "usa tmp"
+        && is_veto(verdict)
+        && risk_band(verdict.risk_score) == "high";
+}
+
+fn test_parse_challenge_low_risk_warns() -> Boolean {
+    let verdict = parse("```json\n{\"verdict\": \"CHALLENGE\", \"risk_score\": 0.2, \"critique\": \"revisa el nombre\"}\n```");
+    return verdict.decision == "WARN"
+        && verdict.verdict == "CHALLENGE"
+        && verdict.risk_score == 0.2
+        && !is_veto(verdict);
+}
+
+fn test_parse_veto_alias_vetoes_and_warn_alias_warns() -> Boolean {
+    let veto = parse("{\"verdict\": \"VETO\", \"risk_score\": 0.9}");
+    let warn = parse("{\"verdict\": \"WARN\", \"risk_score\": 0.2}");
+    return veto.decision == "VETO"
+        && warn.decision == "WARN"
+        && warn.verdict == "WARN";
+}
+
+fn test_parse_stray_text_uses_balanced_object() -> Boolean {
+    let verdict = parse("preambulo { \"verdict\": \"ALLOW\", \"risk_score\": 0.05 } cola");
+    return verdict.decision == "ALLOW" && verdict.risk_score == 0.05;
+}
+
+fn test_parse_fail_closed_on_malformed() -> Boolean {
+    let empty = parse("");
+    let junk = parse("no es json");
+    let unknown = parse("{\"verdict\": \"PROBABLY\", \"risk_score\": 0.1}");
+    let missing_risk = parse("{\"verdict\": \"CHALLENGE\"}");
+    return empty.decision == "VETO"
+        && junk.decision == "VETO"
+        && unknown.decision == "VETO"
+        && unknown.error != ""
+        && missing_risk.decision == "VETO"
+        && missing_risk.risk_score == 1.0
+        && missing_risk.error != "";
+}
+
+fn test_parse_missing_risk_on_allow_defaults_low() -> Boolean {
+    let verdict = parse("{\"verdict\": \"ALLOW\"}");
+    return verdict.decision == "ALLOW"
+        && verdict.risk_score == 0.0
+        && verdict.error != "";
+}
+
+fn test_extract_balanced_json_respects_strings() -> Boolean {
+    let found = extract_balanced_json("x {\"a\": \"}\", \"b\": {\"c\": 1}} y");
+    let missing = extract_balanced_json("sin objeto");
+    return found.found
+        && found.body == "{\"a\": \"}\", \"b\": {\"c\": 1}}"
+        && found.end_index == 27
+        && !missing.found;
+}
+
+fn test_directive_contains_score_and_bounded_text() -> Boolean {
+    let verdict = parse("{\"verdict\": \"CHALLENGE\", \"risk_score\": 0.85, \"critique\": \"objecion\", \"alternative\": \"alt\"}");
+    let text = directive(verdict);
+    return std::text::contains(text, "0.85")
+        && std::text::contains(text, "objecion")
+        && std::text::contains(text, "alt")
+        && std::text::contains(text, "No repitas");
+}
+
+fn test_fail_closed_helper() -> Boolean {
+    let verdict = fail_closed("boom", 12.0);
+    return verdict.verdict == "VETO"
+        && verdict.decision == "VETO"
+        && verdict.risk_score == 1.0
+        && verdict.error == "boom"
+        && risk_band(0.45) == "medium"
+        && risk_band(0.1) == "low";
+}

@@ -22,3 +22,9 @@ htmlcov/
 
 # Local agent/skill registry cache
 .atl/
+
+# Helios build artifacts and Kronos runtime audit log
+target/
+.helios/
+kronos.audit.log
+

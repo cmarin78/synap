@@ -14,11 +14,14 @@ import re
 import threading
 import time
 import unicodedata
-from typing import Any, Final, Sequence
+from typing import TYPE_CHECKING, Any, Final, Sequence
 
 import duckdb
 
-__all__ = ["EpisodicWAL", "EVENTS_SCHEMA", "fold_text"]
+if TYPE_CHECKING:
+    from .kronos_wal import KronosEpisodicWAL
+
+__all__ = ["EpisodicWAL", "EVENTS_SCHEMA", "fold_text", "open_episodic_wal"]
 
 #: Schema for the append-only event log.
 EVENTS_SCHEMA: Final[str] = """
@@ -459,3 +462,32 @@ class EpisodicWAL:
 
     def __exit__(self, *_exc_info: object) -> None:
         self.close()
+
+
+def open_episodic_wal(
+    db_path: str = "./data/episodic_wal.duckdb",
+) -> "EpisodicWAL | KronosEpisodicWAL":
+    """Open the episodic log selected by ``SYNAP_STORAGE_BACKEND``.
+
+    ``duckdb`` (the default) keeps the embedded :class:`EpisodicWAL`;
+    ``kronos`` opens :class:`KronosEpisodicWAL` against ``SYNAP_KRONOS_DSN``.
+    Unknown backends and any Kronos configuration/connection failure raise
+    immediately: there is no silent fallback to DuckDB.
+    """
+    backend = os.environ.get("SYNAP_STORAGE_BACKEND", "duckdb").strip().lower()
+    if not backend:
+        backend = "duckdb"
+    if backend == "duckdb":
+        return EpisodicWAL(db_path)
+    if backend == "kronos":
+        dsn = os.environ.get("SYNAP_KRONOS_DSN", "").strip()
+        if not dsn:
+            raise ValueError(
+                "SYNAP_KRONOS_DSN must be set when SYNAP_STORAGE_BACKEND=kronos"
+            )
+        from .kronos_wal import KronosEpisodicWAL
+
+        return KronosEpisodicWAL(dsn)
+    raise ValueError(
+        f"unknown SYNAP_STORAGE_BACKEND {backend!r}: expected 'duckdb' or 'kronos'"
+    )

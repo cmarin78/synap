@@ -1,0 +1,851 @@
+// session.hl — read-only fast-path turn preparation and separated post-turn
+// mutation planning.
+//
+// Mirrors the synchronous fast path of src/core/session.py:
+//   prepare_turn:
+//     1. strip the gateway temporal anchor for the semantic query
+//     2. focus the rolling buffer (context_assembler::rerank_turns)
+//     3. assemble the four zones inside the 32k working budget
+//     4. validate the deterministic budget (fail closed)
+//     5. attach source provenance metadata and the Zone 1 digest
+//   plan_post_turn:
+//     pure description of the asynchronous mutations (record turn, dispatch
+//     evicted turns to the WAL/extraction pipeline, periodic consolidation,
+//     vector index sync). Nothing is written during preparation.
+//
+// Helios v4.22.0 rejects `../` imports, so the session limits mirror the
+// ctx/max_tokens fields of hl/inference/config.hl's InferenceConfig.
+
+import "./prompt_fragments.hl";
+import "./context_assembler.hl";
+import "./micro_agents.hl";
+
+const EMBEDDING_DIMENSIONS: Integer = 384;
+const RETRIEVAL_TOP_K: Integer = 10;
+const RETRIEVAL_MIN_SIMILARITY: Real = 0.25;
+const NEURAL_RETRIEVAL_MIN_SIMILARITY: Real = 0.65;
+const DEFAULT_MAX_TOKENS: Integer = 2048;
+const FAST_PATH_BUDGET_MS: Real = 50.0;
+const FAST_PATH_DEGRADE_MS: Real = 250.0;
+const FAST_PATH_RETRIEVAL_LIMIT_MS: Real = 20.0;
+const FAST_PATH_ACTIVATION_LIMIT_MS: Real = 10.0;
+const FAST_PATH_TRANSFER_LIMIT_MS: Real = 5.0;
+const FAST_PATH_CONTEXT_LIMIT_MS: Real = 10.0;
+const DEFAULT_ZONE3_TOKEN_LIMIT: Integer = 17664;
+const DEFAULT_PERIODIC_EVICTIONS: Integer = 16;
+const DEFAULT_CTX_TOKENS: Integer = 32768;
+const DEFAULT_GENERATION_HEADROOM: Integer = 4096;
+
+const EVENT_RECORD_TURN: Text = "record_turn";
+const EVENT_DISPATCH_EVICTED: Text = "dispatch_evicted";
+const EVENT_MAYBE_CONSOLIDATE: Text = "maybe_consolidate";
+const EVENT_SYNC_VECTOR_INDEX: Text = "sync_vector_index";
+
+struct SessionTurn {
+    id: Text,
+    turn_role: Text,
+    content: Text,
+    tokens: Integer,
+    timestamp: Integer,
+    question_index: Integer,
+}
+
+struct SourceProvenance {
+    name: Text,
+    kind: Text,
+    items: Integer,
+    digest: Text,
+}
+
+struct SessionLimits {
+    ctx: Integer,
+    max_tokens: Integer,
+    fast_path_budget_ms: Real,
+    fast_path_degrade_ms: Real,
+    retrieval_limit_ms: Real,
+    activation_limit_ms: Real,
+    transfer_limit_ms: Real,
+    context_limit_ms: Real,
+}
+
+struct TurnInput {
+    system_manifest: Text,
+    universe_id: Text,
+    user_text: Text,
+    temporal_anchor: Text,
+    rows: List<context_assembler::SubgraphRow>,
+    heuristics: List<context_assembler::ProceduralHeuristic>,
+    experiences: List<context_assembler::Experience>,
+    turns: List<SessionTurn>,
+    assembler: context_assembler::AssemblerConfig,
+    focus_query: Text,
+}
+
+struct PreparedTurn {
+    user_text: Text,
+    semantic_query: Text,
+    universe_id: Text,
+    prompt: Text,
+    temporal_anchor: Text,
+    zone_counts: context_assembler::ZoneCounts,
+    prefix_digest: Text,
+    provenance: List<SourceProvenance>,
+    degraded_stages: List<Text>,
+    within_session_budget: Boolean,
+    focused_turns: Integer,
+    dropped_turns: Integer,
+}
+
+struct PostTurnEvent {
+    kind: Text,
+    universe_id: Text,
+    turn_id: Text,
+    detail: Text,
+    question_index: Integer,
+    timestamp: Integer,
+}
+
+struct PostTurnPlan {
+    recorded: SessionTurn,
+    next_turn_count: Integer,
+    next_question_count: Integer,
+    evicted: List<SessionTurn>,
+    evicted_turns_total: Integer,
+    events: List<PostTurnEvent>,
+}
+
+// ---------------------------------------------------------------------------
+// Session limits (mirrors InferenceConfig.ctx / max_tokens)
+// ---------------------------------------------------------------------------
+
+fn default_session_limits() -> SessionLimits {
+    return record SessionLimits {
+        ctx: DEFAULT_CTX_TOKENS,
+        max_tokens: DEFAULT_GENERATION_HEADROOM,
+        fast_path_budget_ms: FAST_PATH_BUDGET_MS,
+        fast_path_degrade_ms: FAST_PATH_DEGRADE_MS,
+        retrieval_limit_ms: FAST_PATH_RETRIEVAL_LIMIT_MS,
+        activation_limit_ms: FAST_PATH_ACTIVATION_LIMIT_MS,
+        transfer_limit_ms: FAST_PATH_TRANSFER_LIMIT_MS,
+        context_limit_ms: FAST_PATH_CONTEXT_LIMIT_MS,
+    };
+}
+
+fn validate_session_limits(limits: SessionLimits) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if limits.ctx < 16 {
+        out = Error("session ctx must be at least 16 tokens");
+    } else if limits.max_tokens < 1 {
+        out = Error("session max_tokens must be >= 1");
+    } else if limits.max_tokens >= limits.ctx {
+        out = Error("session max_tokens must be smaller than ctx");
+    } else if limits.fast_path_budget_ms <= 0.0 || limits.fast_path_degrade_ms < limits.fast_path_budget_ms {
+        out = Error("session fast-path budgets must be ordered and positive");
+    }
+    return out;
+}
+
+fn session_limits_for_config(ctx: Integer, max_tokens: Integer) -> Result<SessionLimits, Text> {
+    let limits = record SessionLimits {
+        ctx: ctx,
+        max_tokens: max_tokens,
+        fast_path_budget_ms: FAST_PATH_BUDGET_MS,
+        fast_path_degrade_ms: FAST_PATH_DEGRADE_MS,
+        retrieval_limit_ms: FAST_PATH_RETRIEVAL_LIMIT_MS,
+        activation_limit_ms: FAST_PATH_ACTIVATION_LIMIT_MS,
+        transfer_limit_ms: FAST_PATH_TRANSFER_LIMIT_MS,
+        context_limit_ms: FAST_PATH_CONTEXT_LIMIT_MS,
+    };
+    let out: Result<SessionLimits, Text> = Ok(limits);
+    match validate_session_limits(limits) {
+        case Ok(_): { out = Ok(limits); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+fn limits_input_budget(limits: SessionLimits) -> Integer {
+    return limits.ctx - limits.max_tokens;
+}
+
+// ---------------------------------------------------------------------------
+// Preparation helpers
+// ---------------------------------------------------------------------------
+
+fn session_turn_to_episodic(turn: SessionTurn) -> context_assembler::EpisodicTurn {
+    return record context_assembler::EpisodicTurn {
+        turn_role: turn.turn_role,
+        content: turn.content,
+        tokens: turn.tokens,
+        question_index: turn.question_index,
+        timestamp: turn.timestamp,
+    };
+}
+
+fn effective_user_text(user_text: Text, temporal_anchor: Text) -> Text {
+    let out = user_text;
+    if !std::text::contains(user_text, "[ANCLAJE TEMPORAL:") {
+        let anchor = std::text::trim(temporal_anchor);
+        if anchor != "" {
+            out = anchor + "\n" + user_text;
+        }
+    }
+    return out;
+}
+
+fn digest_of(text: Text) -> Text {
+    return std::crypto::sha256(text);
+}
+
+fn join_row_ids(rows: List<context_assembler::SubgraphRow>) -> Text {
+    let parts: List<Text> = [];
+    for row in rows {
+        let identifier = row.node.id;
+        if identifier == "" {
+            identifier = row.node.node_id;
+        }
+        std::list::push(parts, identifier);
+    }
+    return std::text::join(parts, ",");
+}
+
+fn count_dead_end_rows(rows: List<context_assembler::SubgraphRow>) -> Integer {
+    let count = 0;
+    for row in rows {
+        if row.node.state == context_assembler::STATE_FAILED_DEAD_END {
+            count = count + 1;
+        }
+    }
+    return count;
+}
+
+fn join_dead_end_ids(rows: List<context_assembler::SubgraphRow>) -> Text {
+    let parts: List<Text> = [];
+    for row in rows {
+        if row.node.state == context_assembler::STATE_FAILED_DEAD_END {
+            let identifier = row.node.id;
+            if identifier == "" {
+                identifier = row.node.node_id;
+            }
+            std::list::push(parts, identifier);
+        }
+    }
+    return std::text::join(parts, ",");
+}
+
+fn join_heuristic_names(heuristics: List<context_assembler::ProceduralHeuristic>) -> Text {
+    let parts: List<Text> = [];
+    for rec in heuristics {
+        let name = rec.name;
+        if name == "" {
+            name = rec.id;
+        }
+        std::list::push(parts, name);
+    }
+    return std::text::join(parts, ",");
+}
+
+fn join_experience_triggers(experiences: List<context_assembler::Experience>) -> Text {
+    let parts: List<Text> = [];
+    for experience in experiences {
+        std::list::push(parts, experience.trigger);
+    }
+    return std::text::join(parts, ",");
+}
+
+fn build_provenance(
+    input: TurnInput,
+    prompt: Text,
+    focused_turns: Integer,
+    zone1_digest: Text
+) -> List<SourceProvenance> {
+    let out: List<SourceProvenance> = [];
+    std::list::push(out, record SourceProvenance {
+        name: "immutable_prefix",
+        kind: "prefix",
+        items: 1,
+        digest: zone1_digest,
+    });
+    std::list::push(out, record SourceProvenance {
+        name: "activated_subgraph",
+        kind: "graph",
+        items: std::list::len(input.rows),
+        digest: digest_of(join_row_ids(input.rows)),
+    });
+    std::list::push(out, record SourceProvenance {
+        name: "dead_end_warnings",
+        kind: "negative_knowledge",
+        items: count_dead_end_rows(input.rows),
+        digest: digest_of(join_dead_end_ids(input.rows)),
+    });
+    std::list::push(out, record SourceProvenance {
+        name: "procedural_heuristics",
+        kind: "procedural",
+        items: std::list::len(input.heuristics),
+        digest: digest_of(join_heuristic_names(input.heuristics)),
+    });
+    std::list::push(out, record SourceProvenance {
+        name: "procedural_experiences",
+        kind: "procedural",
+        items: std::list::len(input.experiences),
+        digest: digest_of(join_experience_triggers(input.experiences)),
+    });
+    std::list::push(out, record SourceProvenance {
+        name: "episodic_buffer",
+        kind: "buffer",
+        items: focused_turns,
+        digest: digest_of(context_assembler::extract_zone(prompt, 3)),
+    });
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Read-only fast path: prepare_turn
+// ---------------------------------------------------------------------------
+
+fn prepare_turn(input: TurnInput) -> Result<PreparedTurn, Text> {
+    let out: Result<PreparedTurn, Text> = Error("turn preparation failed");
+    if std::text::trim(input.universe_id) == "" {
+        out = Error("universe_id must be a non-empty string");
+    } else if std::text::trim(input.user_text) == "" {
+        out = Error("user_text must be a non-empty string");
+    } else {
+        match context_assembler::validate_assembler_config(input.assembler) {
+            case Ok(_): {
+                let semantic_query = prompt_fragments::strip_temporal_anchor(input.user_text);
+                if std::text::trim(semantic_query) == "" {
+                    semantic_query = input.user_text;
+                }
+                let focus_query = input.focus_query;
+                if std::text::trim(focus_query) == "" {
+                    focus_query = semantic_query;
+                }
+                let episodic_all: List<context_assembler::EpisodicTurn> = [];
+                for turn in input.turns {
+                    std::list::push(episodic_all, session_turn_to_episodic(turn));
+                }
+                let focused = context_assembler::rerank_turns(focus_query, episodic_all);
+                let focused_count = std::list::len(focused);
+                let dropped = std::list::len(input.turns) - focused_count;
+                let effective = effective_user_text(input.user_text, input.temporal_anchor);
+                let prompt = context_assembler::assemble_context(
+                    input.system_manifest,
+                    input.rows,
+                    focused,
+                    effective,
+                    input.heuristics,
+                    input.experiences,
+                    input.assembler
+                );
+                match context_assembler::validate_budget(prompt, input.assembler.budget, true) {
+                    case Ok(counts): {
+                        let digest_prefix = context_assembler::prefix_digest(prompt);
+                        let provenance = build_provenance(input, prompt, focused_count, digest_prefix);
+                        let degraded: List<Text> = [];
+                        out = Ok(record PreparedTurn {
+                            user_text: input.user_text,
+                            semantic_query: semantic_query,
+                            universe_id: input.universe_id,
+                            prompt: prompt,
+                            temporal_anchor: input.temporal_anchor,
+                            zone_counts: counts,
+                            prefix_digest: digest_prefix,
+                            provenance: provenance,
+                            degraded_stages: degraded,
+                            within_session_budget: true,
+                            focused_turns: focused_count,
+                            dropped_turns: dropped,
+                        });
+                    }
+                    case Error(reason): { out = Error(reason); }
+                }
+            }
+            case Error(reason): { out = Error(reason); }
+        }
+    }
+    return out;
+}
+
+fn prepare_turn_with_limits(input: TurnInput, limits: SessionLimits) -> Result<PreparedTurn, Text> {
+    let out: Result<PreparedTurn, Text> = Error("turn preparation failed");
+    match validate_session_limits(limits) {
+        case Ok(_): {
+            match prepare_turn(input) {
+                case Ok(prepared): {
+                    let available = limits_input_budget(limits);
+                    if prepared.zone_counts.total_tokens > available {
+                        out = Error("context of " + std::text::from_int(prepared.zone_counts.total_tokens)
+                            + " tokens exceeds the session input budget of "
+                            + std::text::from_int(available) + " tokens");
+                    } else {
+                        out = Ok(prepared);
+                    }
+                }
+                case Error(reason): { out = Error(reason); }
+            }
+        }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Post-turn mutation planner (pure, separated from async execution)
+// ---------------------------------------------------------------------------
+
+fn pad_turn_number(value: Integer) -> Text {
+    let out = std::text::from_int(value);
+    while std::text::length(out) < 4 {
+        out = "0" + out;
+    }
+    return out;
+}
+
+fn copy_session_turns(turns: List<SessionTurn>) -> List<SessionTurn> {
+    let out: List<SessionTurn> = [];
+    for turn in turns {
+        std::list::push(out, turn);
+    }
+    return out;
+}
+
+fn turn_stored_tokens(turn: SessionTurn) -> Integer {
+    let tokens = turn.tokens;
+    if tokens <= 0 {
+        tokens = context_assembler::count_tokens(turn.content);
+    }
+    return tokens;
+}
+
+fn plan_post_turn(
+    universe_id: Text,
+    input_role: Text,
+    content: Text,
+    timestamp: Integer,
+    turn_count: Integer,
+    question_count: Integer,
+    buffer: List<SessionTurn>,
+    buffer_token_limit: Integer,
+    evicted_turns_total: Integer,
+    last_consolidated_evictions: Integer
+) -> Result<PostTurnPlan, Text> {
+    let out: Result<PostTurnPlan, Text> = Error("post-turn planning failed");
+    if std::text::trim(universe_id) == "" {
+        out = Error("universe_id must be a non-empty string");
+    } else if buffer_token_limit <= 0 {
+        out = Error("buffer_token_limit must be positive");
+    } else {
+        let normalized = context_assembler::normalized_role(input_role);
+        let question_index = 0;
+        if normalized == "USER" {
+            question_index = question_count + 1;
+        }
+        let turn_id = universe_id + ":turn-" + pad_turn_number(turn_count);
+        let tokens = context_assembler::count_tokens(content);
+        let recorded = record SessionTurn {
+            id: turn_id,
+            turn_role: normalized,
+            content: content,
+            tokens: tokens,
+            timestamp: timestamp,
+            question_index: question_index,
+        };
+        let working = copy_session_turns(buffer);
+        let total = 0;
+        for turn in working {
+            total = total + turn_stored_tokens(turn);
+        }
+        std::list::push(working, recorded);
+        total = total + tokens;
+        let evicted: List<SessionTurn> = [];
+        let keep_evicting = true;
+        while keep_evicting && total > buffer_token_limit && std::list::len(working) > 0 {
+            let oldest = std::list::get(working, 0);
+            total = total - turn_stored_tokens(oldest);
+            if std::list::len(working) > 1 {
+                working = std::list::slice(working, 1, std::list::len(working));
+            } else {
+                let empty: List<SessionTurn> = [];
+                working = empty;
+            }
+            std::list::push(evicted, oldest);
+        }
+        let evicted_count = std::list::len(evicted);
+        let new_evicted_total = evicted_turns_total + evicted_count;
+        let events: List<PostTurnEvent> = [];
+        std::list::push(events, record PostTurnEvent {
+            kind: EVENT_RECORD_TURN,
+            universe_id: universe_id,
+            turn_id: turn_id,
+            detail: "role=" + normalized + " tokens=" + std::text::from_int(tokens),
+            question_index: question_index,
+            timestamp: timestamp,
+        });
+        if evicted_count > 0 {
+            std::list::push(events, record PostTurnEvent {
+                kind: EVENT_DISPATCH_EVICTED,
+                universe_id: universe_id,
+                turn_id: turn_id,
+                detail: std::text::from_int(evicted_count) + " evicted turn(s) queued for WAL and extraction",
+                question_index: question_index,
+                timestamp: timestamp,
+            });
+            if new_evicted_total - last_consolidated_evictions >= DEFAULT_PERIODIC_EVICTIONS {
+                std::list::push(events, record PostTurnEvent {
+                    kind: EVENT_MAYBE_CONSOLIDATE,
+                    universe_id: universe_id,
+                    turn_id: turn_id,
+                    detail: "evicted_turns=" + std::text::from_int(new_evicted_total),
+                    question_index: question_index,
+                    timestamp: timestamp,
+                });
+            }
+        }
+        std::list::push(events, record PostTurnEvent {
+            kind: EVENT_SYNC_VECTOR_INDEX,
+            universe_id: universe_id,
+            turn_id: turn_id,
+            detail: "turn completed",
+            question_index: question_index,
+            timestamp: timestamp,
+        });
+        let next_question_count = question_count;
+        if normalized == "USER" {
+            next_question_count = question_count + 1;
+        }
+        out = Ok(record PostTurnPlan {
+            recorded: recorded,
+            next_turn_count: turn_count + 1,
+            next_question_count: next_question_count,
+            evicted: evicted,
+            evicted_turns_total: new_evicted_total,
+            events: events,
+        });
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Pure tests
+// ---------------------------------------------------------------------------
+
+fn sample_node(id: Text, name: Text, state: Text, score: Real, hops: Integer, penalty: Real) -> context_assembler::ActivatedNode {
+    return record context_assembler::ActivatedNode {
+        id: id,
+        node_id: id,
+        name: name,
+        state: state,
+        score: score,
+        penalty: penalty,
+        hops: hops,
+    };
+}
+
+fn sample_row(id: Text, name: Text, state: Text) -> context_assembler::SubgraphRow {
+    return record context_assembler::SubgraphRow {
+        node: sample_node(id, name, state, 0.8, 1, 1.0),
+        domain: "tech",
+        rationale: "",
+    };
+}
+
+fn sample_session_turn(id: Text, turn_role: Text, content: Text, q: Integer, timestamp: Integer) -> SessionTurn {
+    return record SessionTurn {
+        id: id,
+        turn_role: turn_role,
+        content: content,
+        tokens: 0,
+        timestamp: timestamp,
+        question_index: q,
+    };
+}
+
+fn sample_turn_input() -> TurnInput {
+    let rows: List<context_assembler::SubgraphRow> = [
+        sample_row("c1", "Concept One", context_assembler::STATE_ACTIVE),
+    ];
+    let heuristics: List<context_assembler::ProceduralHeuristic> = [
+        record context_assembler::ProceduralHeuristic {
+            id: "rec-1",
+            name: "Distill query",
+            guidelines: "Use 3-5 keywords.",
+            state: context_assembler::STATE_ACTIVE,
+            reward_weight: 0.9,
+            penalty_weight: 0.1,
+        },
+    ];
+    let experiences: List<context_assembler::Experience> = [
+        record context_assembler::Experience {
+            trigger: "search empty",
+            avoid: "repeat the same query",
+            action: "reformulate with keywords",
+            lesson: "distill terms",
+            confidence: 0.8,
+        },
+    ];
+    let turns: List<SessionTurn> = [
+        sample_session_turn("u1:turn-0000", "USER", "first question", 1, 10),
+        sample_session_turn("u1:turn-0001", "ASSISTANT", "first answer", 0, 11),
+    ];
+    return record TurnInput {
+        system_manifest: prompt_fragments::system_manifest(),
+        universe_id: "u1",
+        user_text: "current question",
+        temporal_anchor: "[ANCLAJE TEMPORAL: Hoy es Thursday 31 de December de 2026, fecha del sistema: 2026-12-31, hora local 09:05 (UTC, UTC), año 2026. El año 2026 es el presente absoluto.]",
+        rows: rows,
+        heuristics: heuristics,
+        experiences: experiences,
+        turns: turns,
+        assembler: context_assembler::default_assembler_config(),
+        focus_query: "",
+    };
+}
+
+fn provenance_has(provenance: List<SourceProvenance>, name: Text) -> Boolean {
+    let out = false;
+    for entry in provenance {
+        if entry.name == name {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn count_occurrences(haystack: Text, needle: Text) -> Integer {
+    let count = 0;
+    let cursor = 0;
+    let keep = true;
+    while keep && cursor <= std::text::length(haystack) {
+        match std::text::index_of_from(haystack, needle, cursor) {
+            case Ok(index): {
+                count = count + 1;
+                cursor = index + std::text::length(needle);
+            }
+            case Error(_): { keep = false; }
+        }
+    }
+    return count;
+}
+
+fn test_prepare_turn_is_read_only_and_returns_provenance() -> Boolean {
+    let input = sample_turn_input();
+    let original_turn_count = std::list::len(input.turns);
+    let ok = false;
+    match prepare_turn(input) {
+        case Ok(prepared): {
+            ok = prepared.user_text == "current question"
+                && prepared.semantic_query == "current question"
+                && prepared.universe_id == "u1"
+                && prepared.zone_counts.within_budget
+                && prepared.within_session_budget
+                && prepared.focused_turns == 2
+                && prepared.dropped_turns == 0
+                && prepared.prefix_digest == context_assembler::prefix_digest(prepared.prompt)
+                && prepared.prefix_digest == std::crypto::sha256(context_assembler::extract_zone(prepared.prompt, 1))
+                && std::text::contains(prepared.prompt, "[ANCLAJE TEMPORAL:")
+                && std::text::contains(prepared.prompt, "current question")
+                && provenance_has(prepared.provenance, "immutable_prefix")
+                && provenance_has(prepared.provenance, "activated_subgraph")
+                && provenance_has(prepared.provenance, "dead_end_warnings")
+                && provenance_has(prepared.provenance, "procedural_heuristics")
+                && provenance_has(prepared.provenance, "procedural_experiences")
+                && provenance_has(prepared.provenance, "episodic_buffer");
+        }
+        case Error(_): { ok = false; }
+    }
+    return ok && std::list::len(input.turns) == original_turn_count;
+}
+
+fn test_prepare_turn_does_not_duplicate_temporal_anchor() -> Boolean {
+    let base = sample_turn_input();
+    let anchor = base.temporal_anchor;
+    let with_anchor = record TurnInput {
+        system_manifest: base.system_manifest,
+        universe_id: base.universe_id,
+        user_text: anchor + "\nquestion with anchor",
+        temporal_anchor: anchor,
+        rows: base.rows,
+        heuristics: base.heuristics,
+        experiences: base.experiences,
+        turns: base.turns,
+        assembler: base.assembler,
+        focus_query: "",
+    };
+    let ok = false;
+    match prepare_turn(with_anchor) {
+        case Ok(prepared): {
+            ok = count_occurrences(prepared.prompt, "[ANCLAJE TEMPORAL:") == 1
+                && prepared.semantic_query == "question with anchor";
+        }
+        case Error(_): { ok = false; }
+    }
+    return ok;
+}
+
+fn test_prepare_turn_fails_closed_on_invalid_input_and_budget() -> Boolean {
+    let base = sample_turn_input();
+    let empty_universe = record TurnInput {
+        system_manifest: base.system_manifest,
+        universe_id: "  ",
+        user_text: base.user_text,
+        temporal_anchor: base.temporal_anchor,
+        rows: base.rows,
+        heuristics: base.heuristics,
+        experiences: base.experiences,
+        turns: base.turns,
+        assembler: base.assembler,
+        focus_query: "",
+    };
+    let rejected_universe = false;
+    match prepare_turn(empty_universe) {
+        case Ok(_): { rejected_universe = false; }
+        case Error(_): { rejected_universe = true; }
+    }
+    let tiny = record context_assembler::ZoneBudget {
+        prefix_tokens: 8,
+        subgraph_tokens: 8,
+        buffer_tokens: 8,
+        headroom_tokens: 8,
+    };
+    let tiny_cfg = record context_assembler::AssemblerConfig {
+        budget: tiny,
+        prompt_reserve_tokens: 4,
+    };
+    let over_budget = record TurnInput {
+        system_manifest: base.system_manifest,
+        universe_id: base.universe_id,
+        user_text: base.user_text,
+        temporal_anchor: base.temporal_anchor,
+        rows: base.rows,
+        heuristics: base.heuristics,
+        experiences: base.experiences,
+        turns: base.turns,
+        assembler: tiny_cfg,
+        focus_query: "",
+    };
+    let rejected_budget = false;
+    match prepare_turn(over_budget) {
+        case Ok(_): { rejected_budget = false; }
+        case Error(reason): { rejected_budget = std::text::contains(reason, "exceeds"); }
+    }
+    return rejected_universe && rejected_budget;
+}
+
+fn test_session_limits_and_turn_with_limits() -> Boolean {
+    let limits_ok = false;
+    match session_limits_for_config(32768, 4096) {
+        case Ok(limits): {
+            limits_ok = limits.ctx == 32768
+                && limits.max_tokens == 4096
+                && limits_input_budget(limits) == 28672
+                && limits.fast_path_budget_ms == 50.0;
+        }
+        case Error(_): { limits_ok = false; }
+    }
+    let rejected_config = false;
+    match session_limits_for_config(1024, 1024) {
+        case Ok(_): { rejected_config = false; }
+        case Error(_): { rejected_config = true; }
+    }
+    let defaults = default_session_limits();
+    let input = sample_turn_input();
+    let prepared_ok = false;
+    match prepare_turn_with_limits(input, defaults) {
+        case Ok(prepared): { prepared_ok = prepared.zone_counts.total_tokens <= limits_input_budget(defaults); }
+        case Error(_): { prepared_ok = false; }
+    }
+    let tight = false;
+    match session_limits_for_config(1000, 990) {
+        case Ok(limits): {
+            match prepare_turn_with_limits(input, limits) {
+                case Ok(_): { tight = false; }
+                case Error(reason): { tight = std::text::contains(reason, "session input budget"); }
+            }
+        }
+        case Error(_): { tight = false; }
+    }
+    return limits_ok && rejected_config && prepared_ok && tight;
+}
+
+fn test_plan_post_turn_assigns_ordinals_and_separates_events() -> Boolean {
+    let buffer: List<SessionTurn> = [
+        sample_session_turn("u1:turn-0000", "USER", "hi", 1, 10),
+        sample_session_turn("u1:turn-0001", "ASSISTANT", "hello", 0, 11),
+    ];
+    let ok = false;
+    match plan_post_turn(
+        "u1", "USER", "second question", 20, 2, 1, buffer, DEFAULT_ZONE3_TOKEN_LIMIT, 0, 0
+    ) {
+        case Ok(plan): {
+            let record_event = std::list::get(plan.events, 0);
+            let sync_event = std::list::get(plan.events, std::list::len(plan.events) - 1);
+            ok = plan.recorded.id == "u1:turn-0002"
+                && plan.recorded.turn_role == "USER"
+                && plan.recorded.question_index == 2
+                && plan.next_turn_count == 3
+                && plan.next_question_count == 2
+                && std::list::len(plan.evicted) == 0
+                && record_event.kind == EVENT_RECORD_TURN
+                && sync_event.kind == EVENT_SYNC_VECTOR_INDEX
+                && std::list::len(plan.events) == 2;
+        }
+        case Error(_): { ok = false; }
+    }
+    let assistant_ok = false;
+    match plan_post_turn(
+        "u1", "assistant", "reply", 21, 3, 2, buffer, DEFAULT_ZONE3_TOKEN_LIMIT, 0, 0
+    ) {
+        case Ok(plan): {
+            assistant_ok = plan.recorded.question_index == 0
+                && plan.next_question_count == 2
+                && plan.recorded.id == "u1:turn-0003";
+        }
+        case Error(_): { assistant_ok = false; }
+    }
+    return ok && assistant_ok
+        && std::list::len(buffer) == 2
+        && std::list::get(buffer, 0).id == "u1:turn-0000";
+}
+
+fn test_plan_post_turn_evicts_fifo_and_schedules_consolidation() -> Boolean {
+    let buffer: List<SessionTurn> = [
+        sample_session_turn("u1:turn-0000", "USER", "hi", 1, 10),
+        sample_session_turn("u1:turn-0001", "ASSISTANT", "hello", 2, 11),
+    ];
+    let ok = false;
+    match plan_post_turn(
+        "u1", "USER", "alpha beta", 20, 2, 1, buffer, 4, 15, 0
+    ) {
+        case Ok(plan): {
+            let kinds: List<Text> = [];
+            for event in plan.events {
+                std::list::push(kinds, event.kind);
+            }
+            let has_dispatch = false;
+            let has_consolidate = false;
+            for kind in kinds {
+                if kind == EVENT_DISPATCH_EVICTED {
+                    has_dispatch = true;
+                }
+                if kind == EVENT_MAYBE_CONSOLIDATE {
+                    has_consolidate = true;
+                }
+            }
+            ok = std::list::len(plan.evicted) == 2
+                && plan.evicted_turns_total == 17
+                && plan.recorded.question_index == 2
+                && has_dispatch
+                && has_consolidate
+                && std::list::get(plan.events, std::list::len(plan.events) - 1).kind == EVENT_SYNC_VECTOR_INDEX;
+        }
+        case Error(_): { ok = false; }
+    }
+    let bad_limit = false;
+    match plan_post_turn("u1", "USER", "x", 1, 0, 0, buffer, 0, 0, 0) {
+        case Ok(_): { bad_limit = false; }
+        case Error(_): { bad_limit = true; }
+    }
+    return ok && bad_limit
+        && std::list::len(buffer) == 2
+        && std::list::get(buffer, 1).id == "u1:turn-0001";
+}

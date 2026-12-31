@@ -1,0 +1,727 @@
+// sensory/registry.hl — unified sensory capability descriptors and HTTP
+// status mapping mirroring src/gateway/routes/sensory.py.
+//
+// Covers every sensory route registered by register_sensory_routes:
+//   POST /api/audio/transcribe, POST /api/audio/synthesize, GET /api/audio/voices,
+//   POST /api/vision/identify, POST /api/vision/register, GET /api/vision/status,
+//   GET /api/vision/users, POST /api/vision/scene and
+//   GET|POST /api/presence/briefing.
+//
+// Status mapping:
+//   200 accepted / readiness available
+//   400 empty payload, missing field, invalid JSON, missing name/image,
+//       resolution too small
+//   413 payload too large, WAV duration exceeded, resolution too large
+//   415 unsupported media type, magic/extension mismatch
+//   503 backend weights missing (AudioUnavailableError in Python)
+//   500 genuine inference failure (not exposed by these pure contracts)
+//
+// Divergence from src (documented in README.md): the Python vision routes
+// currently propagate every engine exception as 500 and /api/vision/status
+// always answers 200 with *_model_exists flags. The Helios vision readiness
+// probe returns 503 when SCRFD or ArcFace weights are missing, matching the
+// audio honest-unavailable contract.
+
+import "./audio.hl";
+import "./vision.hl";
+
+const STATUS_OK: Integer = 200;
+const STATUS_BAD_REQUEST: Integer = 400;
+const STATUS_INTERNAL_ERROR: Integer = 500;
+const STATUS_PAYLOAD_TOO_LARGE: Integer = 413;
+const STATUS_UNSUPPORTED_MEDIA: Integer = 415;
+const STATUS_UNAVAILABLE: Integer = 503;
+
+const ERROR_VALIDATION: Text = "validation";
+const ERROR_PAYLOAD_TOO_LARGE: Text = "payload_too_large";
+const ERROR_UNSUPPORTED_MEDIA: Text = "unsupported_media";
+const ERROR_UNAVAILABLE: Text = "unavailable";
+const ERROR_INFERENCE: Text = "inference";
+
+const REASON_MISSING_FIELD: Text = "missing_field";
+const REASON_INVALID_PAYLOAD: Text = "invalid_payload";
+const REASON_MISSING_NAME: Text = "missing_name";
+const REASON_MISSING_IMAGE: Text = "missing_image";
+
+struct EndpointSpec {
+    methods: List<Text>,
+    path: Text,
+    operation: Text,
+    capability: Text,
+    request_kinds: List<Text>,
+    success_status: Integer,
+    unavailable_status: Integer,
+    note: Text,
+}
+
+struct CapabilityDescriptor {
+    name: Text,
+    kind: Text,
+    backend: Text,
+    endpoints: List<Text>,
+    required_weights: List<Text>,
+    unavailable_hint: Text,
+    unavailable_status: Integer,
+}
+
+struct HttpOutcome {
+    accepted: Boolean,
+    http_status: Integer,
+    code: Text,
+    detail: Text,
+}
+
+// ---------------------------------------------------------------------------
+// Route table (mirrors register_sensory_routes in src/gateway/routes/sensory.py)
+// ---------------------------------------------------------------------------
+
+fn no_request_kinds() -> List<Text> {
+    let out: List<Text> = [];
+    return out;
+}
+
+fn sensory_routes() -> List<EndpointSpec> {
+    let out: List<EndpointSpec> = [];
+    std::list::push(out, record EndpointSpec {
+        methods: ["POST"],
+        path: "/api/audio/transcribe",
+        operation: "transcribe_audio",
+        capability: "audio.transcribe",
+        request_kinds: ["multipart", "raw"],
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "Faster-Whisper tiny (int8, CPU); language hint optional: missing/empty/auto auto-detects; AudioUnavailableError -> 503",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["POST"],
+        path: "/api/audio/synthesize",
+        operation: "synthesize_audio",
+        capability: "audio.synthesize",
+        request_kinds: ["json"],
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "Kokoro ONNX WAV; empty text -> 400; missing weights -> 503; unsupported lang falls back to es",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["GET"],
+        path: "/api/audio/voices",
+        operation: "list_audio_voices",
+        capability: "audio.synthesize",
+        request_kinds: no_request_kinds(),
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "installed Kokoro voices and default voice; missing weights -> 503",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["POST"],
+        path: "/api/vision/identify",
+        operation: "identify_face",
+        capability: "vision.faces",
+        request_kinds: ["multipart", "json", "raw"],
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "SCRFD detect + ArcFace embed + USearch match; threshold defaults to 0.40",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["POST"],
+        path: "/api/vision/register",
+        operation: "register_face",
+        capability: "vision.faces",
+        request_kinds: ["multipart", "json"],
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "requires name and image; links the embedding to a KuzuDB UserIdentity",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["GET"],
+        path: "/api/vision/status",
+        operation: "vision_status",
+        capability: "vision.status",
+        request_kinds: no_request_kinds(),
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "registered user count plus scrfd/arcface/usearch existence flags; Python always returns 200, Helios readiness is 503 without weights",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["GET"],
+        path: "/api/vision/users",
+        operation: "list_vision_users",
+        capability: "vision.faces",
+        request_kinds: no_request_kinds(),
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "registered users sorted by last_seen descending",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["POST"],
+        path: "/api/vision/scene",
+        operation: "analyze_scene",
+        capability: "vision.faces",
+        request_kinds: ["multipart", "json", "raw"],
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "faces + OCR text + lighting; reports resolution [w, h] and brightness 0..255",
+    });
+    std::list::push(out, record EndpointSpec {
+        methods: ["GET", "POST"],
+        path: "/api/presence/briefing",
+        operation: "presence_briefing",
+        capability: "presence.briefing",
+        request_kinds: no_request_kinds(),
+        success_status: STATUS_OK,
+        unavailable_status: STATUS_UNAVAILABLE,
+        note: "audio=true synthesizes the briefing with Kokoro; missing weights -> 503",
+    });
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Capability descriptors
+// ---------------------------------------------------------------------------
+
+fn sensory_capabilities() -> List<CapabilityDescriptor> {
+    let out: List<CapabilityDescriptor> = [];
+    std::list::push(out, record CapabilityDescriptor {
+        name: "audio.transcribe",
+        kind: "audio",
+        backend: "faster_whisper",
+        endpoints: ["/api/audio/transcribe"],
+        required_weights: ["faster-whisper tiny model (DEFAULT_WHISPER_MODEL; cached by the runtime)"],
+        unavailable_hint: audio::VOICE_EXTRAS_HINT,
+        unavailable_status: STATUS_UNAVAILABLE,
+    });
+    std::list::push(out, record CapabilityDescriptor {
+        name: "audio.synthesize",
+        kind: "audio",
+        backend: "kokoro-onnx",
+        endpoints: ["/api/audio/synthesize", "/api/audio/voices"],
+        required_weights: [audio::DEFAULT_KOKORO_MODEL, audio::DEFAULT_KOKORO_VOICES],
+        unavailable_hint: audio::VOICE_EXTRAS_HINT,
+        unavailable_status: STATUS_UNAVAILABLE,
+    });
+    std::list::push(out, record CapabilityDescriptor {
+        name: "vision.faces",
+        kind: "vision",
+        backend: "scrfd+arcface-onnx",
+        endpoints: ["/api/vision/identify", "/api/vision/register", "/api/vision/users", "/api/vision/scene"],
+        required_weights: [vision::DEFAULT_SCRFD_MODEL, vision::DEFAULT_ARCFACE_MODEL],
+        unavailable_hint: "vision ONNX weights missing: install SCRFD and ArcFace R100 checkpoints under ./data/models/vision/",
+        unavailable_status: STATUS_UNAVAILABLE,
+    });
+    std::list::push(out, record CapabilityDescriptor {
+        name: "vision.status",
+        kind: "vision",
+        backend: "scrfd+arcface-onnx",
+        endpoints: ["/api/vision/status"],
+        required_weights: [vision::DEFAULT_SCRFD_MODEL, vision::DEFAULT_ARCFACE_MODEL],
+        unavailable_hint: "status reports model existence; Helios readiness is 503 until both ONNX weights exist",
+        unavailable_status: STATUS_UNAVAILABLE,
+    });
+    std::list::push(out, record CapabilityDescriptor {
+        name: "presence.briefing",
+        kind: "presence",
+        backend: "kokoro-onnx",
+        endpoints: ["/api/presence/briefing"],
+        required_weights: [audio::DEFAULT_KOKORO_MODEL, audio::DEFAULT_KOKORO_VOICES],
+        unavailable_hint: audio::VOICE_EXTRAS_HINT,
+        unavailable_status: STATUS_UNAVAILABLE,
+    });
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Reason -> error kind -> HTTP status
+// ---------------------------------------------------------------------------
+
+fn status_for_reason(reason: Text) -> Integer {
+    let out = STATUS_INTERNAL_ERROR;
+    if reason == "" {
+        out = STATUS_OK;
+    } else if reason == audio::REASON_EMPTY
+        || reason == REASON_MISSING_FIELD
+        || reason == REASON_INVALID_PAYLOAD
+        || reason == REASON_MISSING_NAME
+        || reason == REASON_MISSING_IMAGE
+        || reason == vision::REASON_RESOLUTION_TOO_SMALL {
+        out = STATUS_BAD_REQUEST;
+    } else if reason == audio::REASON_TOO_LARGE
+        || reason == audio::REASON_TOO_LONG
+        || reason == vision::REASON_RESOLUTION_TOO_LARGE {
+        out = STATUS_PAYLOAD_TOO_LARGE;
+    } else if reason == audio::REASON_UNSUPPORTED_FORMAT
+        || reason == audio::REASON_EXTENSION_MISMATCH
+        || reason == audio::REASON_INVALID_MAGIC {
+        out = STATUS_UNSUPPORTED_MEDIA;
+    } else if reason == audio::REASON_BACKEND_UNAVAILABLE {
+        out = STATUS_UNAVAILABLE;
+    }
+    return out;
+}
+
+fn error_kind_for_reason(reason: Text) -> Text {
+    let out = ERROR_INFERENCE;
+    if reason == "" {
+        out = "";
+    } else if reason == audio::REASON_EMPTY
+        || reason == REASON_MISSING_FIELD
+        || reason == REASON_INVALID_PAYLOAD
+        || reason == REASON_MISSING_NAME
+        || reason == REASON_MISSING_IMAGE
+        || reason == vision::REASON_RESOLUTION_TOO_SMALL {
+        out = ERROR_VALIDATION;
+    } else if reason == audio::REASON_TOO_LARGE
+        || reason == audio::REASON_TOO_LONG
+        || reason == vision::REASON_RESOLUTION_TOO_LARGE {
+        out = ERROR_PAYLOAD_TOO_LARGE;
+    } else if reason == audio::REASON_UNSUPPORTED_FORMAT
+        || reason == audio::REASON_EXTENSION_MISMATCH
+        || reason == audio::REASON_INVALID_MAGIC {
+        out = ERROR_UNSUPPORTED_MEDIA;
+    } else if reason == audio::REASON_BACKEND_UNAVAILABLE {
+        out = ERROR_UNAVAILABLE;
+    }
+    return out;
+}
+
+fn status_for_error_kind(kind: Text) -> Integer {
+    let out = STATUS_INTERNAL_ERROR;
+    if kind == ERROR_VALIDATION {
+        out = STATUS_BAD_REQUEST;
+    } else if kind == ERROR_PAYLOAD_TOO_LARGE {
+        out = STATUS_PAYLOAD_TOO_LARGE;
+    } else if kind == ERROR_UNSUPPORTED_MEDIA {
+        out = STATUS_UNSUPPORTED_MEDIA;
+    } else if kind == ERROR_UNAVAILABLE {
+        out = STATUS_UNAVAILABLE;
+    }
+    return out;
+}
+
+fn outcome_from_reason(reason: Text, detail: Text) -> HttpOutcome {
+    let code = reason;
+    let accepted = false;
+    if reason == "" {
+        accepted = true;
+    }
+    return record HttpOutcome {
+        accepted: accepted,
+        http_status: status_for_reason(reason),
+        code: code,
+        detail: detail,
+    };
+}
+
+fn audio_http_outcome(validation: audio::AudioValidation) -> HttpOutcome {
+    let out = outcome_from_reason(validation.reason, validation.detail);
+    if validation.accepted {
+        out = record HttpOutcome {
+            accepted: true,
+            http_status: STATUS_OK,
+            code: "",
+            detail: validation.detail,
+        };
+    }
+    return out;
+}
+
+fn vision_http_outcome(validation: vision::VisionValidation) -> HttpOutcome {
+    let out = outcome_from_reason(validation.reason, validation.detail);
+    if validation.accepted {
+        out = record HttpOutcome {
+            accepted: true,
+            http_status: STATUS_OK,
+            code: "",
+            detail: validation.detail,
+        };
+    }
+    return out;
+}
+
+fn readiness_http_status(available: Boolean) -> Integer {
+    let out = STATUS_UNAVAILABLE;
+    if available {
+        out = STATUS_OK;
+    }
+    return out;
+}
+
+fn readiness_outcome(backend: Text, available: Boolean, detail: Text) -> HttpOutcome {
+    let code = audio::REASON_BACKEND_UNAVAILABLE;
+    if available {
+        code = "";
+    }
+    let message = detail;
+    if !available {
+        message = backend + " unavailable: " + detail;
+    }
+    return record HttpOutcome {
+        accepted: available,
+        http_status: readiness_http_status(available),
+        code: code,
+        detail: message,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Route lookup helpers
+// ---------------------------------------------------------------------------
+
+fn methods_contain(methods: List<Text>, method: Text) -> Boolean {
+    let found = false;
+    for candidate in methods {
+        if candidate == method {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn find_route(method: Text, path: Text) -> Result<EndpointSpec, Text> {
+    let normalized = std::text::to_upper(std::text::trim(method));
+    let out: Result<EndpointSpec, Text> = Error("unknown sensory route: " + path);
+    let found_path = false;
+    let found_method = false;
+    for route in sensory_routes() {
+        if route.path == path {
+            found_path = true;
+            if methods_contain(route.methods, normalized) {
+                out = Ok(route);
+                found_method = true;
+            }
+        }
+    }
+    if found_path && !found_method {
+        out = Error("method " + normalized + " not allowed for sensory route " + path);
+    }
+    return out;
+}
+
+fn is_sensory_path(path: Text) -> Boolean {
+    let found = false;
+    for route in sensory_routes() {
+        if route.path == path {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn routes_for_capability(capability: Text) -> List<EndpointSpec> {
+    let out: List<EndpointSpec> = [];
+    for route in sensory_routes() {
+        if route.capability == capability {
+            std::list::push(out, route);
+        }
+    }
+    return out;
+}
+
+fn capability_descriptor(name: Text) -> Result<CapabilityDescriptor, Text> {
+    let out: Result<CapabilityDescriptor, Text> = Error("unknown sensory capability: " + name);
+    for descriptor in sensory_capabilities() {
+        if descriptor.name == name {
+            out = Ok(descriptor);
+        }
+    }
+    return out;
+}
+
+fn descriptor_covers_path(descriptor: CapabilityDescriptor, path: Text) -> Boolean {
+    let found = false;
+    for endpoint in descriptor.endpoints {
+        if endpoint == path {
+            found = true;
+        }
+    }
+    return found;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_status_for_reason_maps_gateway_statuses() -> Boolean {
+    return status_for_reason("") == 200
+        && status_for_reason(audio::REASON_EMPTY) == 400
+        && status_for_reason(REASON_MISSING_FIELD) == 400
+        && status_for_reason(REASON_INVALID_PAYLOAD) == 400
+        && status_for_reason(REASON_MISSING_NAME) == 400
+        && status_for_reason(REASON_MISSING_IMAGE) == 400
+        && status_for_reason(vision::REASON_RESOLUTION_TOO_SMALL) == 400
+        && status_for_reason(audio::REASON_TOO_LARGE) == 413
+        && status_for_reason(audio::REASON_TOO_LONG) == 413
+        && status_for_reason(vision::REASON_RESOLUTION_TOO_LARGE) == 413
+        && status_for_reason(audio::REASON_UNSUPPORTED_FORMAT) == 415
+        && status_for_reason(audio::REASON_EXTENSION_MISMATCH) == 415
+        && status_for_reason(audio::REASON_INVALID_MAGIC) == 415
+        && status_for_reason(audio::REASON_BACKEND_UNAVAILABLE) == 503
+        && status_for_reason("something_else") == 500;
+}
+
+fn test_error_kind_mapping_is_consistent() -> Boolean {
+    let reasons = [
+        "", audio::REASON_EMPTY, audio::REASON_TOO_LARGE, audio::REASON_TOO_LONG,
+        audio::REASON_UNSUPPORTED_FORMAT, audio::REASON_EXTENSION_MISMATCH,
+        audio::REASON_INVALID_MAGIC, audio::REASON_BACKEND_UNAVAILABLE,
+        vision::REASON_RESOLUTION_TOO_SMALL, vision::REASON_RESOLUTION_TOO_LARGE,
+    ];
+    let consistent = true;
+    for reason in reasons {
+        let kind = error_kind_for_reason(reason);
+        let expected = status_for_reason(reason);
+        let actual = status_for_error_kind(kind);
+        if reason == "" {
+            if kind != "" {
+                consistent = false;
+            }
+        } else if actual != expected {
+            consistent = false;
+        }
+    }
+    return consistent
+        && error_kind_for_reason(audio::REASON_EMPTY) == ERROR_VALIDATION
+        && error_kind_for_reason(audio::REASON_TOO_LARGE) == ERROR_PAYLOAD_TOO_LARGE
+        && error_kind_for_reason(audio::REASON_UNSUPPORTED_FORMAT) == ERROR_UNSUPPORTED_MEDIA
+        && error_kind_for_reason(audio::REASON_BACKEND_UNAVAILABLE) == ERROR_UNAVAILABLE
+        && error_kind_for_reason("weird") == ERROR_INFERENCE
+        && status_for_error_kind(ERROR_INFERENCE) == 500
+        && status_for_error_kind("weird") == 500;
+}
+
+fn test_sensory_routes_cover_every_endpoint() -> Boolean {
+    let routes = sensory_routes();
+    let paths: List<Text> = [];
+    let unique = true;
+    let statuses_ok = true;
+    for route in routes {
+        if std::list::len(route.methods) == 0 {
+            statuses_ok = false;
+        }
+        if route.success_status != 200 || route.unavailable_status != 503 {
+            statuses_ok = false;
+        }
+        if std::text::length(route.capability) == 0 || std::text::length(route.operation) == 0 {
+            statuses_ok = false;
+        }
+        for existing in paths {
+            if existing == route.path {
+                unique = false;
+            }
+        }
+        std::list::push(paths, route.path);
+    }
+    return std::list::len(routes) == 9
+        && unique
+        && statuses_ok
+        && is_sensory_path("/api/audio/transcribe")
+        && is_sensory_path("/api/vision/scene")
+        && is_sensory_path("/api/presence/briefing")
+        && !is_sensory_path("/v1/chat/completions")
+        && !is_sensory_path("/api/vision/nope");
+}
+
+fn test_find_route_method_and_unknown_paths() -> Boolean {
+    let transcribe = match find_route("post", "/api/audio/transcribe") {
+        case Ok(route): route.operation + ":" + route.capability;
+        case Error(_): "err";
+    };
+    let voices = match find_route("GET", "/api/audio/voices") {
+        case Ok(route): route.operation;
+        case Error(_): "err";
+    };
+    let wrong_method = match find_route("GET", "/api/audio/transcribe") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let unknown = match find_route("POST", "/api/vision/nope") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let missing_route = match find_route("POST", "/api/audio/transcribe") {
+        case Ok(route): route.path;
+        case Error(_): "err";
+    };
+    return transcribe == "transcribe_audio:audio.transcribe"
+        && voices == "list_audio_voices"
+        && std::text::contains(wrong_method, "not allowed")
+        && std::text::contains(wrong_method, "GET")
+        && std::text::contains(unknown, "unknown sensory route")
+        && missing_route == "/api/audio/transcribe";
+}
+
+fn test_briefing_route_accepts_get_and_post() -> Boolean {
+    let get_ok = match find_route("GET", "/api/presence/briefing") {
+        case Ok(route): route.operation == "presence_briefing";
+        case Error(_): false;
+    };
+    let post_ok = match find_route("POST", "/api/presence/briefing") {
+        case Ok(route): route.capability == "presence.briefing";
+        case Error(_): false;
+    };
+    let put_ok = match find_route("PUT", "/api/presence/briefing") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return get_ok && post_ok && !put_ok;
+}
+
+fn test_capability_descriptors_match_routes() -> Boolean {
+    let capabilities = sensory_capabilities();
+    let covered = true;
+    for route in sensory_routes() {
+        let found = false;
+        for descriptor in capabilities {
+            if descriptor_covers_path(descriptor, route.path) && descriptor.name == route.capability {
+                found = true;
+            }
+        }
+        if !found {
+            covered = false;
+        }
+    }
+    let tags_ok = true;
+    for descriptor in capabilities {
+        if descriptor.unavailable_status != 503
+            || std::text::length(descriptor.backend) == 0
+            || std::text::length(descriptor.unavailable_hint) == 0
+            || std::list::len(descriptor.required_weights) == 0 {
+            tags_ok = false;
+        }
+    }
+    let audio_desc = match capability_descriptor("audio.transcribe") {
+        case Ok(descriptor): descriptor.backend;
+        case Error(_): "err";
+    };
+    let missing = match capability_descriptor("nope") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    return std::list::len(capabilities) == 5
+        && covered
+        && tags_ok
+        && audio_desc == "faster_whisper"
+        && std::text::contains(missing, "unknown sensory capability");
+}
+
+fn test_routes_for_capability() -> Boolean {
+    let audio = routes_for_capability("audio.transcribe");
+    let synthesize = routes_for_capability("audio.synthesize");
+    let vision = routes_for_capability("vision.faces");
+    let none = routes_for_capability("nope");
+    return std::list::len(audio) == 1
+        && std::list::len(synthesize) == 2
+        && std::list::len(vision) == 4
+        && std::list::len(none) == 0;
+}
+
+fn test_audio_http_outcome_mirrors_validation() -> Boolean {
+    let id3: List<Integer> = [73, 68, 51, 4];
+    let junk: List<Integer> = [1, 2, 3, 4];
+    let empty: List<Integer> = [];
+    let accepted = audio::validate_audio_upload(id3, "voice.mp3", 128);
+    let empty_v = audio::validate_audio_upload(empty, "", 0);
+    let large_v = audio::validate_audio_upload(id3, "voice.mp3", audio::MAX_AUDIO_BYTES + 1);
+    let unsupported_v = audio::validate_audio_upload(junk, "voice.txt", 10);
+    let invalid_v = audio::validate_audio_upload(junk, "voice.mp3", 10);
+    let mismatch_v = audio::validate_audio_upload(id3, "voice.wav", 10);
+    let too_long_v = record audio::AudioValidation {
+        accepted: false,
+        reason: audio::REASON_TOO_LONG,
+        format: "wav",
+        mime: "audio/wav",
+        byte_size: 44,
+        duration_seconds: 601.0,
+        detail: "WAV duration exceeds 600 seconds",
+    };
+    let ok_out = audio_http_outcome(accepted);
+    let empty_out = audio_http_outcome(empty_v);
+    let large_out = audio_http_outcome(large_v);
+    let unsupported_out = audio_http_outcome(unsupported_v);
+    let invalid_out = audio_http_outcome(invalid_v);
+    let mismatch_out = audio_http_outcome(mismatch_v);
+    let long_out = audio_http_outcome(too_long_v);
+    return ok_out.accepted
+        && ok_out.http_status == 200
+        && ok_out.code == ""
+        && !empty_out.accepted
+        && empty_out.http_status == 400
+        && empty_out.code == audio::REASON_EMPTY
+        && large_out.http_status == 413
+        && unsupported_out.http_status == 415
+        && invalid_out.http_status == 415
+        && mismatch_out.http_status == 415
+        && long_out.http_status == 413
+        && long_out.code == audio::REASON_TOO_LONG;
+}
+
+fn test_vision_http_outcome_mirrors_validation() -> Boolean {
+    let png: List<Integer> = [137, 80, 78, 71, 13, 10, 26, 10];
+    let junk: List<Integer> = [1, 2, 3, 4];
+    let empty: List<Integer> = [];
+    let accepted = vision::validate_image_upload(png, "frame.png", 1024, 640, 480);
+    let empty_v = vision::validate_image_upload(empty, "", 0, 0, 0);
+    let large_v = vision::validate_image_upload(png, "frame.png", vision::MAX_IMAGE_BYTES + 1, 640, 480);
+    let unsupported_v = vision::validate_image_upload(junk, "frame.gif", 10, 640, 480);
+    let invalid_v = vision::validate_image_upload(junk, "frame.png", 10, 640, 480);
+    let mismatch_v = vision::validate_image_upload(png, "frame.jpg", 1024, 640, 480);
+    let small_v = vision::validate_image_upload(png, "frame.png", 1024, 16, 16);
+    let huge_v = vision::validate_image_upload(png, "frame.png", 1024, 9000, 100);
+    let ok_out = vision_http_outcome(accepted);
+    let empty_out = vision_http_outcome(empty_v);
+    let large_out = vision_http_outcome(large_v);
+    let unsupported_out = vision_http_outcome(unsupported_v);
+    let invalid_out = vision_http_outcome(invalid_v);
+    let mismatch_out = vision_http_outcome(mismatch_v);
+    let small_out = vision_http_outcome(small_v);
+    let huge_out = vision_http_outcome(huge_v);
+    return ok_out.accepted
+        && ok_out.http_status == 200
+        && ok_out.code == ""
+        && empty_out.http_status == 400
+        && large_out.http_status == 413
+        && unsupported_out.http_status == 415
+        && invalid_out.http_status == 415
+        && mismatch_out.http_status == 415
+        && small_out.http_status == 400
+        && huge_out.http_status == 413;
+}
+
+fn test_readiness_outcomes_for_audio_and_vision() -> Boolean {
+    let tinyasr = match audio::resolve_stt_backend("tinyasr") {
+        case Ok(spec): spec;
+        case Error(_): record audio::SttBackendSpec {
+            name: "tinyasr",
+            model_ref: "TelegramMessenger/TinyASR",
+            variant: "INT4 Zipformer",
+            runtime: "tinyasr",
+            device: "cpu",
+            quantization: "int4",
+            per_language_pack: true,
+            min_pack_mib: 30.0,
+            max_pack_mib: 38.0,
+            is_default: false,
+            detail: "",
+        };
+    };
+    let stt_missing = audio::stt_readiness(tinyasr, false);
+    let stt_ready = audio::stt_readiness(tinyasr, true);
+    let vision_missing = vision::vision_readiness(false, true, false);
+    let vision_ready = vision::vision_readiness(true, true, false);
+    let missing_out = readiness_outcome(stt_missing.backend, stt_missing.available, stt_missing.detail);
+    let ready_out = readiness_outcome(stt_ready.backend, stt_ready.available, stt_ready.detail);
+    return readiness_http_status(false) == 503
+        && readiness_http_status(true) == 200
+        && !missing_out.accepted
+        && missing_out.http_status == 503
+        && missing_out.code == audio::REASON_BACKEND_UNAVAILABLE
+        && std::text::contains(missing_out.detail, "tinyasr unavailable")
+        && ready_out.accepted
+        && ready_out.http_status == 200
+        && ready_out.code == ""
+        && !vision_missing.available
+        && vision_missing.status_code == 503
+        && vision_ready.available
+        && vision_ready.status_code == 200
+        && readiness_http_status(stt_missing.available) == 503
+        && readiness_http_status(stt_ready.available) == 200;
+}

@@ -1,0 +1,536 @@
+// probes.hl — HTTP probes and cluster status bodies shared by the gateway
+// and the standalone synap-probes CLI.
+
+import json_util;
+import config;
+
+// -- HTTP probes -----------------------------------------------------------
+
+fn fetch_body(url: Text) -> Result<Text, Text> with net {
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    let out: Result<Text, Text> = Error("unreachable");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let status = json_util::map_text(answer, "status");
+            let code = match std::text::parse_int(status) {
+                case Ok(value): value;
+                case Error(_): -1;
+            };
+            if code == 200 {
+                match std::map::get_text(answer, "body") {
+                    case Ok(body): {
+                        out = Ok(body);
+                    }
+                    case Error(reason): {
+                        out = Error(reason);
+                    }
+                }
+            } else {
+                out = Error("the server did not answer 200");
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn probe_health(base: Text) -> Boolean with net {
+    let out = false;
+    match fetch_body(base + "/health") {
+        case Ok(_): {
+            out = true;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn probe_model(base: Text) -> Text with net {
+    let out = "";
+    let found = false;
+    match fetch_body(base + "/props") {
+        case Ok(body): {
+            match std::json::get(body, "model_alias") {
+                case Ok(alias): {
+                    if alias != "" && alias != "null" {
+                        out = alias;
+                        found = true;
+                    }
+                }
+                case Error(_): {
+                }
+            }
+            if !found {
+                match std::json::get(body, "model_path") {
+                    case Ok(path): {
+                        if path != "" && path != "null" {
+                            out = path;
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_slots(base: Text) -> Text with net {
+    let out = "[]";
+    match fetch_body(base + "/slots") {
+        case Ok(body): {
+            match std::serde::json_decode(body) {
+                case Ok(root): {
+                    if json_util::is_kind(root, "list") {
+                        let count = match std::serde::len(root) {
+                            case Ok(number): number;
+                            case Error(_): -1;
+                        };
+                        if count >= 0 {
+                            out = "[";
+                            let emitted = 0;
+                            let index = 0;
+                            while index < count {
+                                match std::serde::at(root, index) {
+                                    case Ok(slot): {
+                                        if json_util::is_kind(slot, "object") {
+                                            if emitted > 0 {
+                                                out = out + ", ";
+                                            }
+                                            let id = json_util::member_json(slot, "id");
+                                            let flag = json_util::bool_text(json_util::member_truthy(slot, "is_processing"));
+                                            let n_ctx = json_util::member_json(slot, "n_ctx");
+                                            out = out + "{\"id\": " + id + ", \"is_processing\": " + flag + ", \"n_ctx\": " + n_ctx + "}";
+                                            emitted = emitted + 1;
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                                index = index + 1;
+                            }
+                            out = out + "]";
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn probe_prefix_cache(gpu_url: Text, cpu_url: Text) -> Real with net {
+    let cached = 0.0;
+    let processed = 0.0;
+    let urls = [gpu_url + "/metrics", cpu_url + "/metrics"];
+    let i = 0;
+    while i < std::list::len(urls) {
+        let url = std::list::get(urls, i);
+        match fetch_body(url) {
+            case Ok(body): {
+                let lines = std::text::split(body, "\n");
+                let j = 0;
+                while j < std::list::len(lines) {
+                    let line = std::text::trim(std::list::get(lines, j));
+                    if std::text::starts_with(line, "llamacpp:prompt_tokens_cached_total ") {
+                        cached = cached + json_util::metric_value(line);
+                    } else if std::text::starts_with(line, "llamacpp:prompt_tokens_total ") {
+                        processed = processed + json_util::metric_value(line);
+                    }
+                    j = j + 1;
+                }
+            }
+            case Error(_): {
+            }
+        }
+        i = i + 1;
+    }
+    let denominator = cached + processed;
+    let out = 0.0;
+    if denominator > 0.0 {
+        out = json_util::round4(cached / denominator);
+    }
+    return out;
+}
+
+// -- Route bodies ----------------------------------------------------------
+
+fn json_text(body: Text, key: Text) -> Text {
+    let out = "";
+    match std::json::get(body, key) {
+        case Ok(value): {
+            if value != "" && value != "null" {
+                out = value;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn json_int(body: Text, key: Text, fallback: Integer) -> Integer {
+    let out = fallback;
+    match std::json::get(body, key) {
+        case Ok(value): {
+            match std::text::parse_int(std::text::trim(value)) {
+                case Ok(number): {
+                    out = number;
+                }
+                case Error(_): {
+                    out = fallback;
+                }
+            }
+        }
+        case Error(_): {
+            out = fallback;
+        }
+    }
+    return out;
+}
+
+fn probe_llama_detail(
+    base: Text,
+    fallback_model: Text,
+    fallback_ftype: Text,
+    fallback_slots: Integer,
+    hardware: Text
+) -> Text with net {
+    let online = false;
+    let body = "";
+    match fetch_body(base + "/props") {
+        case Ok(text): {
+            online = true;
+            body = text;
+        }
+        case Error(_): {
+            if probe_health(base) {
+                online = true;
+            }
+        }
+    }
+    let detail = "-";
+    if online {
+        let model = fallback_model;
+        let ftype = fallback_ftype;
+        let slots = fallback_slots;
+        if body != "" {
+            let alias = json_text(body, "model_alias");
+            if alias != "" {
+                model = alias;
+            } else {
+                let path = json_text(body, "model_path");
+                if path != "" {
+                    model = path;
+                }
+            }
+            let parsed_ftype = json_text(body, "model_ftype");
+            if parsed_ftype != "" {
+                ftype = parsed_ftype;
+            }
+            slots = json_int(body, "total_slots", fallback_slots);
+        }
+        detail = model + " (" + ftype + ", " + std::text::from_int(slots) + " slots, " + hardware + ")";
+    }
+    return detail;
+}
+
+fn http_status_code(url: Text) -> Integer with net {
+    let out = -1;
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    match std::http::request("GET", url, "", headers) {
+        case Ok(answer): {
+            let raw_code = std::text::trim(json_util::map_text(answer, "status"));
+            match std::text::parse_int(raw_code) {
+                case Ok(code): {
+                    out = code;
+                }
+                case Error(_): {
+                    out = -1;
+                }
+            }
+        }
+        case Error(_): {
+            out = -1;
+        }
+    }
+    return out;
+}
+
+fn probe_searxng(url: Text) -> Boolean with net {
+    let healthz_code = http_status_code(url + "/healthz");
+    let online = healthz_code == 200 || healthz_code == 302;
+    if !online {
+        let root_code = http_status_code(url);
+        online = root_code == 200 || root_code == 302;
+    }
+    return online;
+}
+
+fn state_text(online: Boolean) -> Text {
+    let out = "OFFLINE";
+    if online {
+        out = "ONLINE";
+    }
+    return out;
+}
+
+fn component_json(
+    field: Text,
+    label: Text,
+    endpoint: Text,
+    online: Boolean,
+    state: Text,
+    detail: Text
+) -> Text {
+    let out = "{\"field\":" + json_util::json_quote(field);
+    out = out + ",\"label\":" + json_util::json_quote(label);
+    out = out + ",\"endpoint\":" + json_util::json_quote(endpoint);
+    out = out + ",\"state\":" + json_util::json_quote(state);
+    out = out + ",\"online\":" + json_util::bool_text(online);
+    out = out + ",\"detail\":" + json_util::json_quote(detail) + "}";
+    return out;
+}
+
+fn health_body(cfg: config::Config) -> Text {
+    let out = "{\"status\":\"ok\"";
+    out = out + ",\"engine\":\"synap-gateway-hl\"";
+    out = out + ",\"service\":\"synap-gateway\"";
+    out = out + ",\"target_server\":" + json_util::json_quote(cfg.upstream);
+    out = out + ",\"model\":" + json_util::json_quote(cfg.main_model);
+    out = out + ",\"inference_backend\":" + json_util::json_quote(cfg.backend);
+    out = out + ",\"active_universes\":0";
+    out = out + ",\"gpu_master\":" + json_util::json_quote(cfg.gpu_url);
+    out = out + ",\"cpu_pool\":" + json_util::json_quote(cfg.cpu_url);
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + "}";
+    return out;
+}
+
+// -- Sensory readiness -----------------------------------------------------
+//
+// The pure-Helios gateway cannot run STT/TTS/vision inference: the ONNX and
+// Whisper weights belong to the Python sensory engines and are not shipped.
+// Every sensory route fails closed with an honest 503 instead of proxying to a
+// disabled upstream or fabricating a transcript, voice or face identity.
+
+fn is_sensory_route(method: Text, path: Text) -> Boolean {
+    let out = false;
+    if path == "/api/sensory" || std::text::starts_with(path, "/api/sensory/") {
+        out = true;
+    } else if method == "POST" && (
+        path == "/api/audio/transcribe"
+        || path == "/api/audio/synthesize"
+        || path == "/api/vision/identify"
+        || path == "/api/vision/register"
+        || path == "/api/vision/scene"
+    ) {
+        out = true;
+    } else if method == "GET" && (
+        path == "/api/audio/voices"
+        || path == "/api/vision/status"
+        || path == "/api/vision/users"
+    ) {
+        out = true;
+    } else if (method == "GET" || method == "POST") && path == "/api/presence/briefing" {
+        out = true;
+    }
+    return out;
+}
+
+fn sensory_unavailable_detail(path: Text) -> Text {
+    let out = "sensory inference is unavailable in the pure-Helios gateway: only readiness contracts are wired and no model weights are shipped";
+    if std::text::starts_with(path, "/api/audio") || path == "/api/presence/briefing" {
+        out = "audio sensory backend is unavailable: faster-whisper and Kokoro model weights are not installed in the pure-Helios gateway";
+    } else if std::text::starts_with(path, "/api/vision") {
+        out = "vision sensory backend is unavailable: SCRFD and ArcFace ONNX weights are not installed in the pure-Helios gateway";
+    }
+    return out;
+}
+
+fn sensory_unavailable_body(method: Text, path: Text) -> Text {
+    let out = "{\"status\":\"unavailable\"";
+    out = out + ",\"error\":\"service unavailable\"";
+    out = out + ",\"code\":\"unavailable\"";
+    out = out + ",\"readiness\":false";
+    out = out + ",\"http_status\":503";
+    out = out + ",\"method\":" + json_util::json_quote(method);
+    out = out + ",\"path\":" + json_util::json_quote(path);
+    out = out + ",\"detail\":" + json_util::json_quote(sensory_unavailable_detail(path));
+    out = out + "}";
+    return out;
+}
+
+fn sensory_reply(method: Text, path: Text) -> config::Reply {
+    return config::json_reply(503, sensory_unavailable_body(method, path));
+}
+
+fn cluster_status_body(cfg: config::Config) -> Text with net, fs {
+    let gpu_ok = probe_health(cfg.gpu_url);
+    let cpu_slots = probe_slots(cfg.cpu_url);
+    let cpu_ok = probe_health(cfg.cpu_url);
+    let gpu_model = "";
+    if gpu_ok {
+        gpu_model = probe_model(cfg.gpu_url);
+    }
+    let cpu_model = "";
+    if cpu_ok {
+        cpu_model = probe_model(cfg.cpu_url);
+    }
+    let gpu_shown = cfg.main_model;
+    let gpu_source = "configured";
+    if gpu_model != "" {
+        gpu_shown = gpu_model;
+        gpu_source = "measured";
+    }
+    let cpu_shown = cfg.worker_model;
+    let cpu_source = "configured";
+    if cpu_model != "" {
+        cpu_shown = cpu_model;
+        cpu_source = "measured";
+    }
+    let hit_rate = probe_prefix_cache(cfg.gpu_url, cfg.cpu_url);
+    let gpu_share = json_util::round4(38.0 / 78.0);
+    let cpu_share = json_util::round4(40.0 / 78.0);
+    let gpu_detail = probe_llama_detail(cfg.gpu_url, "Qwen 2.5 14B", "", 2, cfg.gpu_label);
+    let cpu_detail = probe_llama_detail(cfg.cpu_url, "Qwen 2.5 3B", "Q8_0", 4, cfg.ram_label);
+    let searxng_ok = probe_searxng(cfg.searxng_url);
+    let searxng_detail = "SearXNG container not answering";
+    if searxng_ok {
+        searxng_detail = "SearXNG + Cognitive Reranker (CPU Cross-Encoder)";
+    }
+    let kuzu_present = std::filesystem::exists(cfg.db_path);
+    let wal_present = std::filesystem::exists(cfg.wal_path);
+    let storage_online = kuzu_present || wal_present;
+    let storage_state = "ABSENT";
+    if storage_online {
+        storage_state = "READY";
+    }
+    let kuzu_text = "absent";
+    if kuzu_present {
+        kuzu_text = "present";
+    }
+    let wal_text = "absent";
+    if wal_present {
+        wal_text = "present";
+    }
+    let storage_detail = "KuzuDB: " + kuzu_text + " | DuckDB WAL: " + wal_text;
+    let docker_online = std::filesystem::exists("/var/run/docker.sock");
+    let docker_detail = "unavailable";
+    if docker_online {
+        docker_detail = "online (python, alpine, node)";
+    }
+    let gateway_detail = "Dual-Memory + ReAct Loop (0 active universes)";
+    let online_count = 0;
+    if gpu_ok {
+        online_count = online_count + 1;
+    }
+    if cpu_ok {
+        online_count = online_count + 1;
+    }
+    online_count = online_count + 1;
+    if searxng_ok {
+        online_count = online_count + 1;
+    }
+    if storage_online {
+        online_count = online_count + 1;
+    }
+    if docker_online {
+        online_count = online_count + 1;
+    }
+    let components: List<Text> = [];
+    std::list::push(components, component_json(
+        "gpu", "GPU Master / Infernus", cfg.gpu_url, gpu_ok,
+        state_text(gpu_ok), gpu_detail
+    ));
+    std::list::push(components, component_json(
+        "cpu", "CPU Worker Pool", cfg.cpu_url, cpu_ok,
+        state_text(cpu_ok), cpu_detail
+    ));
+    std::list::push(components, component_json(
+        "gateway", "Synap API Gateway", cfg.gateway_url, true,
+        "ONLINE", gateway_detail
+    ));
+    std::list::push(components, component_json(
+        "searxng", "SearXNG Web Search", cfg.searxng_url, searxng_ok,
+        state_text(searxng_ok), searxng_detail
+    ));
+    std::list::push(components, component_json(
+        "storage", "Kronos Storage", cfg.db_path, storage_online,
+        storage_state, storage_detail
+    ));
+    std::list::push(components, component_json(
+        "docker", "Docker Sandbox", "unix:///var/run/docker.sock", docker_online,
+        state_text(docker_online), docker_detail
+    ));
+    let components_json = "[" + std::text::join(components, ",") + "]";
+    let out = "{";
+    out = out + "\"gpu_master\":{";
+    out = out + "\"endpoint\":" + json_util::json_quote(cfg.gpu_url);
+    out = out + ",\"online\":" + json_util::bool_text(gpu_ok);
+    out = out + ",\"model\":" + json_util::json_quote(gpu_shown);
+    out = out + ",\"model_source\":" + json_util::json_quote(gpu_source);
+    out = out + ",\"device\":" + json_util::json_quote(cfg.gpu_label);
+    out = out + ",\"device_source\":\"configured\"}";
+    out = out + ",\"cpu_pool\":{";
+    out = out + "\"endpoint\":" + json_util::json_quote(cfg.cpu_url);
+    out = out + ",\"online\":" + json_util::bool_text(cpu_ok);
+    out = out + ",\"model\":" + json_util::json_quote(cpu_shown);
+    out = out + ",\"model_source\":" + json_util::json_quote(cpu_source);
+    out = out + ",\"device\":" + json_util::json_quote(cfg.cpu_label);
+    out = out + ",\"device_source\":\"configured\"";
+    out = out + ",\"slots\":" + cpu_slots + "}";
+    out = out + ",\"routing\":{";
+    out = out + "\"policy\":\"weighted-fair-queueing\"";
+    out = out + ",\"gpu_master\":{\"endpoint\":" + json_util::json_quote(cfg.gpu_url) + ",\"weight\":38.0,\"share\":" + std::text::from_real(gpu_share) + "}";
+    out = out + ",\"cpu_pool\":{\"endpoint\":" + json_util::json_quote(cfg.cpu_url) + ",\"slots\":4,\"weight\":10.0,\"share\":" + std::text::from_real(cpu_share) + "}";
+    out = out + ",\"prefix_cache_hit_rate\":" + std::text::from_real(hit_rate);
+    out = out + ",\"recent_decisions\":[]}";
+    out = out + ",\"search\":" + cfg.search_json;
+    out = out + ",\"components\":" + components_json;
+    out = out + ",\"online_count\":" + std::text::from_int(online_count);
+    out = out + ",\"total\":6}";
+    return out;
+}
+
+// -- probe helper tests ----------------------------------------------------
+
+fn test_component_json_shape() -> Boolean {
+    let json = component_json("gpu", "GPU Master / Infernus", "http://127.0.0.1:8081", true, "ONLINE", "ready");
+    return std::json::is_valid(json)
+        && std::text::contains(json, "\"field\":\"gpu\"")
+        && std::text::contains(json, "\"online\":true")
+        && std::text::contains(json, "\"state\":\"ONLINE\"");
+}
+
+fn test_sensory_routes_are_honest_503() -> Boolean {
+    let vision = sensory_reply("GET", "/api/vision/status");
+    let audio = sensory_reply("POST", "/api/audio/transcribe");
+    let generic = sensory_reply("GET", "/api/sensory/readiness");
+    let matched = is_sensory_route("GET", "/api/vision/status")
+        && is_sensory_route("POST", "/api/audio/transcribe")
+        && is_sensory_route("GET", "/api/presence/briefing")
+        && is_sensory_route("GET", "/api/sensory/readiness")
+        && !is_sensory_route("GET", "/health")
+        && !is_sensory_route("GET", "/api/cluster/status");
+    return matched
+        && vision.status == 503 && audio.status == 503 && generic.status == 503
+        && std::json::is_valid(vision.body)
+        && std::json::is_valid(audio.body)
+        && std::json::is_valid(generic.body)
+        && std::text::contains(vision.body, "\"readiness\":false")
+        && std::text::contains(vision.body, "SCRFD")
+        && std::text::contains(audio.body, "Kokoro")
+        && std::text::contains(generic.body, "no model weights are shipped");
+}

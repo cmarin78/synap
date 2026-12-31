@@ -1,0 +1,1274 @@
+// graph.hl — pure-Helios spreading activation, Hebbian decay and dead-end
+// penalty contracts.
+//
+// Mirrors:
+//   src/storage/graph/activation.py (2-hop spreading activation, frontier,
+//                                    sqrt(deg) normalisation, dead-end gate)
+//   src/storage/graph/penalty.py    (clamp, reinforced_penalty, suppression)
+//   src/storage/graph/dead_ends.py  (class, staleness, decay, revalidation)
+//   src/storage/graph/constants.py  (states, gamma, thresholds, policies)
+//   src/pipeline/hebbian_decay.py   (updated_weight)
+//
+// Graph topology uses std::graph (directed named graph): create, add_node,
+// add_edge, neighbors, edge_weight, out_degree. Activation state uses
+// std::map (Text -> Real) keyed by node id, so the walk survives 2M-node
+// frontiers without linear scans; node metadata is indexed by id -> list slot.
+
+import "./types.hl";
+import "./text_fold.hl";
+
+const DEFAULT_DAMPING: Real = 0.65;
+const DEFAULT_MAX_HOPS: Integer = 2;
+const DEFAULT_THRESHOLD: Real = 0.42;
+const FRONTIER_MIN_ACTIVATION: Real = 0.1;
+const SUPERSEDED_GAMMA: Real = 0.5;
+const DEAD_END_GAMMA: Real = 1.5;
+const PENALTY_FLOOR: Real = 1.0;
+const PENALTY_CEILING: Real = 3.0;
+const STALE_PENALTY_FACTOR: Real = 0.5;
+const EVIDENCE_DECAY_HALF_LIFE_MS: Integer = 2592000000;
+const EVIDENCE_DECAY_FLOOR: Real = 0.25;
+const ENVIRONMENTAL_REVALIDATION_TTL_MS: Integer = 604800000;
+const MS_PER_HOUR: Real = 3600000.0;
+const MIN_EDGE_WEIGHT: Real = 0.01;
+const MAX_EDGE_WEIGHT: Real = 1.0;
+
+const NEGATIVE_POLICY_BASELINE: Text = "baseline";
+const NEGATIVE_POLICY_STALE_AWARE: Text = "stale_aware";
+const NEGATIVE_POLICY_EVIDENCE_DECAY: Text = "evidence_decay";
+const NEGATIVE_POLICY_CLASS_TTL: Text = "class_ttl";
+const DEFAULT_NEGATIVE_POLICY: Text = "baseline";
+
+const DEAD_END_SURFACE_ACTIVATION: Text = "activation";
+const DEAD_END_SURFACE_WARNING: Text = "warning";
+
+struct SeedScore {
+    id: Text,
+    score: Real,
+}
+
+struct ActivationConfig {
+    damping: Real,
+    max_hops: Integer,
+    threshold: Real,
+    frontier_min_activation: Real,
+    max_frontier: Integer,
+    negative_policy: Text,
+    dead_end_gamma: Real,
+    superseded_gamma: Real,
+}
+
+struct HebbianConfig {
+    default_lambda: Real,
+    alpha: Real,
+    prune_threshold: Real,
+    min_weight: Real,
+    max_weight: Real,
+}
+
+struct EdgeDecay {
+    source_id: Text,
+    target_id: Text,
+    weight: Real,
+    raw_weight: Real,
+    last_co_activation: Integer,
+    prune: Boolean,
+}
+
+struct NodeMeta {
+    name: Text,
+    state: Text,
+    penalty: Real,
+    kind: Text,
+    env_fingerprint: Text,
+    recorded_at: Integer,
+    revalidated_at: Integer,
+}
+
+struct BenchReport {
+    nodes: Integer,
+    edges: Integer,
+    activated: Integer,
+    build_ns: Integer,
+    elapsed_ns: Integer,
+    elapsed_ms: Real,
+}
+
+fn default_activation_config() -> ActivationConfig {
+    return record ActivationConfig {
+        damping: DEFAULT_DAMPING,
+        max_hops: DEFAULT_MAX_HOPS,
+        threshold: DEFAULT_THRESHOLD,
+        frontier_min_activation: FRONTIER_MIN_ACTIVATION,
+        max_frontier: 0,
+        negative_policy: DEFAULT_NEGATIVE_POLICY,
+        dead_end_gamma: DEAD_END_GAMMA,
+        superseded_gamma: SUPERSEDED_GAMMA,
+    };
+}
+
+fn default_hebbian_config() -> HebbianConfig {
+    return record HebbianConfig {
+        default_lambda: 0.015,
+        alpha: 0.12,
+        prune_threshold: 0.01,
+        min_weight: MIN_EDGE_WEIGHT,
+        max_weight: MAX_EDGE_WEIGHT,
+    };
+}
+
+// -- policy / penalty helpers ---------------------------------------------
+
+fn negative_knowledge_policies() -> List<Text> {
+    return [
+        NEGATIVE_POLICY_BASELINE,
+        NEGATIVE_POLICY_STALE_AWARE,
+        NEGATIVE_POLICY_EVIDENCE_DECAY,
+        NEGATIVE_POLICY_CLASS_TTL,
+    ];
+}
+
+fn dead_end_surfaces() -> List<Text> {
+    return [DEAD_END_SURFACE_ACTIVATION, DEAD_END_SURFACE_WARNING];
+}
+
+fn durable_rationale_hints() -> List<Text> {
+    return [
+        "unsafe", "insecure", "insegur", "vulnerab", "security", "seguridad",
+        "injection", "inyecc", "deserializ", "remote code", "rce",
+        "privilege escalation", "escalada de privilegios", "data loss",
+        "corrupt", "credential", "secret leak", "peligro",
+    ];
+}
+
+fn normalize_negative_knowledge_policy(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error(
+        "unknown negative-knowledge policy '" + raw + "'; expected one of: "
+            + std::text::join(negative_knowledge_policies(), ", ")
+    );
+    if value == "" {
+        out = Ok(DEFAULT_NEGATIVE_POLICY);
+    } else if types::text_in_list(negative_knowledge_policies(), value) {
+        out = Ok(value);
+    }
+    return out;
+}
+
+fn normalize_dead_end_surface(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error(
+        "unknown dead-end surface '" + raw + "'; expected one of: "
+            + std::text::join(dead_end_surfaces(), ", ")
+    );
+    if value == "" {
+        out = Ok(DEAD_END_SURFACE_WARNING);
+    } else if types::text_in_list(dead_end_surfaces(), value) {
+        out = Ok(value);
+    }
+    return out;
+}
+
+fn classify_dead_end(rationale: Text, concept_name: Text, explicit: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("invalid explicit dead-end class");
+    match validate_explicit_class(explicit) {
+        case Ok(override): {
+            if override != "" {
+                out = Ok(override);
+            } else {
+                let text = text_fold::fold_text(concept_name + " " + rationale);
+                let hints = durable_rationale_hints();
+                let matched = false;
+                let i = 0;
+                let count = std::list::len(hints);
+                while i < count && !matched {
+                    if std::text::contains(text, std::list::get(hints, i)) {
+                        matched = true;
+                    }
+                    i = i + 1;
+                }
+                if matched {
+                    out = Ok(types::DEAD_END_CLASS_DURABLE);
+                } else {
+                    out = Ok(types::DEAD_END_CLASS_ENVIRONMENTAL);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn validate_explicit_class(raw: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("invalid dead-end class");
+    match types::normalize_dead_end_kind(raw) {
+        case Ok(value): { out = Ok(value); }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+fn clamp_penalty(value: Real, low: Real, high: Real) -> Real {
+    let out = value;
+    if out < low {
+        out = low;
+    }
+    if out > high {
+        out = high;
+    }
+    return out;
+}
+
+fn reinforced_penalty(existing: Real, requested: Real) -> Real {
+    let raw = existing;
+    if requested > existing {
+        raw = requested;
+    }
+    return clamp_penalty(raw, PENALTY_FLOOR, PENALTY_CEILING);
+}
+
+fn suppression(penalty: Real) -> Real {
+    let positive = penalty;
+    if positive < 0.0 {
+        positive = 0.0;
+    }
+    return DEAD_END_GAMMA * positive;
+}
+
+fn evidence_decay_factor(age_ms: Integer) -> Real {
+    let out = 1.0;
+    if age_ms > 0 {
+        let halvings = std::math::to_real(age_ms) / std::math::to_real(EVIDENCE_DECAY_HALF_LIFE_MS);
+        out = std::math::pow(0.5, halvings);
+        if out < EVIDENCE_DECAY_FLOOR {
+            out = EVIDENCE_DECAY_FLOOR;
+        }
+    }
+    return out;
+}
+
+fn effective_dead_end_penalty(penalty: Real, kind: Text, stale: Boolean, policy: Text, surface: Text, age_ms: Integer) -> Result<Real, Text> {
+    let out: Result<Real, Text> = Error("effective_dead_end_penalty failed");
+    match normalize_negative_knowledge_policy(policy) {
+        case Ok(resolved_policy): {
+            match normalize_dead_end_surface(surface) {
+                case Ok(resolved_surface): {
+                    let raw = penalty;
+                    if kind != types::DEAD_END_CLASS_ENVIRONMENTAL {
+                        out = Ok(raw);
+                    } else if resolved_policy == NEGATIVE_POLICY_BASELINE {
+                        if resolved_surface == DEAD_END_SURFACE_ACTIVATION {
+                            out = Ok(raw);
+                        } else if stale {
+                            out = Ok(raw * STALE_PENALTY_FACTOR);
+                        } else {
+                            out = Ok(raw);
+                        }
+                    } else if resolved_policy == NEGATIVE_POLICY_STALE_AWARE
+                        || resolved_policy == NEGATIVE_POLICY_CLASS_TTL {
+                        if stale {
+                            out = Ok(raw * STALE_PENALTY_FACTOR);
+                        } else {
+                            out = Ok(raw);
+                        }
+                    } else {
+                        let factor = evidence_decay_factor(age_ms);
+                        if stale {
+                            factor = factor * STALE_PENALTY_FACTOR;
+                        }
+                        if factor < EVIDENCE_DECAY_FLOOR {
+                            factor = EVIDENCE_DECAY_FLOOR;
+                        }
+                        out = Ok(raw * factor);
+                    }
+                }
+                case Error(reason): {
+                    out = Error(reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn dead_end_needs_revalidation(kind: Text, recorded_fingerprint: Text, current_fingerprint: Text, policy: Text, recorded_at: Integer, revalidated_at: Integer, now_ms: Integer) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Error("revalidation check failed");
+    match normalize_negative_knowledge_policy(policy) {
+        case Ok(resolved_policy): {
+            let needed = false;
+            if kind == types::DEAD_END_CLASS_ENVIRONMENTAL {
+                if types::is_stale_dead_end(kind, recorded_fingerprint, current_fingerprint) {
+                    needed = true;
+                } else if resolved_policy == NEGATIVE_POLICY_CLASS_TTL {
+                    let confirmed = types::dead_end_confirmed_at(recorded_at, revalidated_at);
+                    if now_ms - confirmed >= ENVIRONMENTAL_REVALIDATION_TTL_MS {
+                        needed = true;
+                    }
+                }
+            }
+            out = Ok(needed);
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+// -- Hebbian synaptic decay ------------------------------------------------
+
+fn updated_weight(weight: Real, decay_lambda: Real, co_occurrences: Integer, delta_hours: Real, alpha: Real, reinforced: Boolean) -> Real {
+    let elapsed = delta_hours;
+    if elapsed < 0.0 {
+        elapsed = 0.0;
+    }
+    let decayed = weight * std::math::exp(-decay_lambda * elapsed);
+    let out = decayed;
+    if reinforced {
+        let occurrences = co_occurrences;
+        if occurrences < 0 {
+            occurrences = 0;
+        }
+        out = decayed + alpha * std::math::log(1.0 + std::math::to_real(occurrences));
+    }
+    return out;
+}
+
+fn clamp_edge_weight(value: Real, cfg: HebbianConfig) -> Real {
+    let out = value;
+    if out < cfg.min_weight {
+        out = cfg.min_weight;
+    }
+    if out > cfg.max_weight {
+        out = cfg.max_weight;
+    }
+    return out;
+}
+
+fn decay_edge(edge: types::CorrelationEdge, current_time: Integer, reinforced: Boolean, cfg: HebbianConfig) -> EdgeDecay {
+    let lambda = edge.decay_lambda;
+    if lambda <= 0.0 {
+        lambda = cfg.default_lambda;
+    }
+    let delta_hours = 0.0;
+    if edge.last_co_activation > 0 {
+        let delta_ms = current_time - edge.last_co_activation;
+        if delta_ms > 0 {
+            delta_hours = std::math::to_real(delta_ms) / MS_PER_HOUR;
+        }
+    }
+    let raw = updated_weight(
+        edge.weight,
+        lambda,
+        edge.co_occurrences,
+        delta_hours,
+        cfg.alpha,
+        reinforced,
+    );
+    let prune = raw < cfg.prune_threshold;
+    let bounded = clamp_edge_weight(raw, cfg);
+    return record EdgeDecay {
+        source_id: edge.source_id,
+        target_id: edge.target_id,
+        weight: bounded,
+        raw_weight: raw,
+        last_co_activation: current_time,
+        prune: prune,
+    };
+}
+
+// -- map / list helpers ----------------------------------------------------
+
+fn map_get_real(map: Text, key: Text, fallback: Real) -> Real {
+    let out = fallback;
+    match std::map::get(map, key) {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn map_index_of(map: Text, key: Text) -> Integer {
+    let out = -1;
+    match std::map::get(map, key) {
+        case Ok(value): { out = std::math::to_int(value); }
+        case Error(_): { out = -1; }
+    }
+    return out;
+}
+
+fn graph_edge_weight(graph: Text, source: Text, target: Text) -> Real {
+    let out = 0.0;
+    match std::graph::edge_weight(graph, source, target) {
+        case Ok(weight): { out = weight; }
+        case Error(_): { out = 0.0; }
+    }
+    return out;
+}
+
+fn node_meta(concepts: List<types::ConceptNode>, concept_index: Text, dead_ends: List<types::DeadEndRecord>, dead_index: Text, id: Text) -> NodeMeta {
+    let name = id;
+    let state = "";
+    let penalty = 0.0;
+    let kind = types::DEFAULT_DEAD_END_CLASS;
+    let env_fingerprint = "";
+    let recorded_at = 0;
+    let revalidated_at = 0;
+    let concept_slot = map_index_of(concept_index, id);
+    if concept_slot >= 0 && concept_slot < std::list::len(concepts) {
+        let concept = std::list::get(concepts, concept_slot);
+        name = concept.name;
+        state = concept.state;
+        penalty = concept.penalty_weight;
+        if concept.dead_end_class != "" {
+            kind = concept.dead_end_class;
+        }
+        env_fingerprint = concept.environment_fingerprint;
+        recorded_at = concept.recorded_at;
+        revalidated_at = concept.revalidated_at;
+    }
+    let dead_slot = map_index_of(dead_index, id);
+    if dead_slot >= 0 && dead_slot < std::list::len(dead_ends) {
+        let dead = std::list::get(dead_ends, dead_slot);
+        if concept_slot < 0 && dead.concept_name != "" {
+            name = dead.concept_name;
+        }
+        penalty = dead.penalty_weight;
+        kind = dead.kind;
+        env_fingerprint = dead.env_fingerprint;
+        recorded_at = dead.recorded_at;
+        revalidated_at = dead.revalidated_at;
+    }
+    return record NodeMeta {
+        name: name,
+        state: state,
+        penalty: penalty,
+        kind: kind,
+        env_fingerprint: env_fingerprint,
+        recorded_at: recorded_at,
+        revalidated_at: revalidated_at,
+    };
+}
+
+fn text_precedes(left: Text, right: Text) -> Boolean {
+    let out = false;
+    if left != right {
+        let pair: List<Text> = [left, right];
+        let ordered = std::list::sort(pair);
+        out = std::list::get(ordered, 0) == left;
+    }
+    return out;
+}
+
+fn frontier_precedes(left: Text, right: Text, activation: Text) -> Boolean {
+    let left_score = map_get_real(activation, left, 0.0);
+    let right_score = map_get_real(activation, right, 0.0);
+    let out = false;
+    if left_score > right_score {
+        out = true;
+    } else if left_score == right_score && text_precedes(left, right) {
+        out = true;
+    }
+    return out;
+}
+
+fn merge_frontier(left: List<Text>, right: List<Text>, activation: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let i = 0;
+    let j = 0;
+    let left_count = std::list::len(left);
+    let right_count = std::list::len(right);
+    while i < left_count && j < right_count {
+        let a = std::list::get(left, i);
+        let b = std::list::get(right, j);
+        if frontier_precedes(a, b, activation) {
+            std::list::push(out, a);
+            i = i + 1;
+        } else {
+            std::list::push(out, b);
+            j = j + 1;
+        }
+    }
+    while i < left_count {
+        std::list::push(out, std::list::get(left, i));
+        i = i + 1;
+    }
+    while j < right_count {
+        std::list::push(out, std::list::get(right, j));
+        j = j + 1;
+    }
+    return out;
+}
+
+fn sort_frontier_by_score(items: List<Text>, activation: Text) -> List<Text> {
+    let out = items;
+    let count = std::list::len(items);
+    if count > 1 {
+        let mid = count / 2;
+        let left = sort_frontier_by_score(std::list::slice(items, 0, mid), activation);
+        let right = sort_frontier_by_score(std::list::slice(items, mid, count), activation);
+        out = merge_frontier(left, right, activation);
+    }
+    return out;
+}
+
+fn cap_frontier(items: List<Text>, limit: Integer, activation: Text) -> List<Text> {
+    let out = sort_frontier_by_score(items, activation);
+    if limit > 0 && std::list::len(out) > limit {
+        out = std::list::slice(out, 0, limit);
+    }
+    return out;
+}
+
+fn activated_precedes(left: types::ActivatedNode, right: types::ActivatedNode) -> Boolean {
+    let out = false;
+    if left.score > right.score {
+        out = true;
+    } else if left.score == right.score && text_precedes(left.node_id, right.node_id) {
+        out = true;
+    }
+    return out;
+}
+
+fn merge_activated(left: List<types::ActivatedNode>, right: List<types::ActivatedNode>) -> List<types::ActivatedNode> {
+    let out: List<types::ActivatedNode> = [];
+    let i = 0;
+    let j = 0;
+    let left_count = std::list::len(left);
+    let right_count = std::list::len(right);
+    while i < left_count && j < right_count {
+        let a = std::list::get(left, i);
+        let b = std::list::get(right, j);
+        if activated_precedes(a, b) {
+            std::list::push(out, a);
+            i = i + 1;
+        } else {
+            std::list::push(out, b);
+            j = j + 1;
+        }
+    }
+    while i < left_count {
+        std::list::push(out, std::list::get(left, i));
+        i = i + 1;
+    }
+    while j < right_count {
+        std::list::push(out, std::list::get(right, j));
+        j = j + 1;
+    }
+    return out;
+}
+
+fn sort_activated(items: List<types::ActivatedNode>) -> List<types::ActivatedNode> {
+    let out = items;
+    let count = std::list::len(items);
+    if count > 1 {
+        let mid = count / 2;
+        let left = sort_activated(std::list::slice(items, 0, mid));
+        let right = sort_activated(std::list::slice(items, mid, count));
+        out = merge_activated(left, right);
+    }
+    return out;
+}
+
+// -- spreading activation --------------------------------------------------
+
+fn activation_penalty_energy(meta: NodeMeta, current_fingerprint: Text, now_ms: Integer, policy: Text, cfg: ActivationConfig) -> Real {
+    let stale = types::is_stale_dead_end(meta.kind, meta.env_fingerprint, current_fingerprint);
+    let confirmed = types::dead_end_confirmed_at(meta.recorded_at, meta.revalidated_at);
+    let age_ms = now_ms - confirmed;
+    if age_ms < 0 {
+        age_ms = 0;
+    }
+    let effective = meta.penalty;
+    match effective_dead_end_penalty(
+        meta.penalty,
+        meta.kind,
+        stale,
+        policy,
+        DEAD_END_SURFACE_ACTIVATION,
+        age_ms
+    ) {
+        case Ok(value): { effective = value; }
+        case Error(_): { effective = meta.penalty; }
+    }
+    return suppression(effective) * (cfg.dead_end_gamma / DEAD_END_GAMMA);
+}
+
+fn build_spreading_graph(concepts: List<types::ConceptNode>, edges: List<types::CorrelationEdge>) -> Text {
+    let graph = std::graph::create(true);
+    let i = 0;
+    let concept_count = std::list::len(concepts);
+    while i < concept_count {
+        let concept = std::list::get(concepts, i);
+        graph = std::graph::add_node(graph, concept.id);
+        i = i + 1;
+    }
+    let edge_count = std::list::len(edges);
+    i = 0;
+    while i < edge_count {
+        let edge = std::list::get(edges, i);
+        graph = std::graph::add_edge(graph, edge.source_id, edge.target_id, edge.weight);
+        i = i + 1;
+    }
+    return graph;
+}
+
+fn activate(seeds: List<SeedScore>, concepts: List<types::ConceptNode>, edges: List<types::CorrelationEdge>, dead_ends: List<types::DeadEndRecord>, current_fingerprint: Text, now_ms: Integer, cfg: ActivationConfig) -> Result<List<types::ActivatedNode>, Text> {
+    let out: Result<List<types::ActivatedNode>, Text> = Error("activation failed");
+    if cfg.max_hops < 0 {
+        out = Error("max_hops must be non-negative");
+    } else {
+        let graph = build_spreading_graph(concepts, edges);
+        match activate_prepared(graph, seeds, concepts, dead_ends, current_fingerprint, now_ms, cfg) {
+            case Ok(items): { out = Ok(items); }
+            case Error(reason): { out = Error(reason); }
+        }
+    }
+    return out;
+}
+
+fn activate_prepared(graph: Text, seeds: List<SeedScore>, concepts: List<types::ConceptNode>, dead_ends: List<types::DeadEndRecord>, current_fingerprint: Text, now_ms: Integer, cfg: ActivationConfig) -> Result<List<types::ActivatedNode>, Text> {
+    let out: Result<List<types::ActivatedNode>, Text> = Error("activation failed");
+    let failure = "";
+    let resolved_policy = cfg.negative_policy;
+    match normalize_negative_knowledge_policy(cfg.negative_policy) {
+        case Ok(value): { resolved_policy = value; }
+        case Error(reason): { failure = reason; }
+    }
+    if failure == "" && cfg.max_hops < 0 {
+        failure = "max_hops must be non-negative";
+    }
+    if failure != "" {
+        out = Error(failure);
+    } else {
+        let concept_index = std::map::new();
+        let i = 0;
+        let concept_count = std::list::len(concepts);
+        while i < concept_count {
+            let concept = std::list::get(concepts, i);
+            concept_index = std::map::insert(concept_index, concept.id, std::math::to_real(i));
+            i = i + 1;
+        }
+        let dead_index = std::map::new();
+        let dead_count = std::list::len(dead_ends);
+        i = 0;
+        while i < dead_count {
+            let dead = std::list::get(dead_ends, i);
+            dead_index = std::map::insert(dead_index, dead.concept_id, std::math::to_real(i));
+            i = i + 1;
+        }
+
+        let activation = std::map::new();
+        let hop_of = std::map::new();
+        let dead_set = std::map::new();
+        let frontier: List<Text> = [];
+        let seed_count = std::list::len(seeds);
+        i = 0;
+        while i < seed_count {
+            let seed = std::list::get(seeds, i);
+            activation = std::map::insert(activation, seed.id, seed.score);
+            i = i + 1;
+        }
+        i = 0;
+        while i < seed_count {
+            let seed = std::list::get(seeds, i);
+            if !std::map::has(hop_of, seed.id) {
+                hop_of = std::map::insert(hop_of, seed.id, 0.0);
+            } else {
+                // Duplicate seed ids keep their latest score (dict semantics).
+            }
+            let meta = node_meta(concepts, concept_index, dead_ends, dead_index, seed.id);
+            if meta.state == types::STATE_FAILED_DEAD_END {
+                dead_set = std::map::insert(dead_set, seed.id, 1.0);
+            }
+            i = i + 1;
+        }
+        // Build the initial frontier from the deduplicated activation keys.
+        let seed_ids = std::list::sort(std::map::keys(activation));
+        i = 0;
+        while i < std::list::len(seed_ids) {
+            let id = std::list::get(seed_ids, i);
+            if !std::map::has(dead_set, id) && map_get_real(activation, id, 0.0) > cfg.frontier_min_activation {
+                std::list::push(frontier, id);
+            }
+            i = i + 1;
+        }
+        let mut_frontier = cap_frontier(frontier, cfg.max_frontier, activation);
+
+        let hop = 1;
+        let hop_limit = cfg.max_hops;
+        let running = true;
+        while hop <= hop_limit && running && std::list::len(mut_frontier) > 0 {
+            let incoming = std::map::new();
+            let frontier_count = std::list::len(mut_frontier);
+            let fi = 0;
+            while fi < frontier_count {
+                let source = std::list::get(mut_frontier, fi);
+                if !std::map::has(dead_set, source) {
+                    let source_energy = map_get_real(activation, source, 0.0);
+                    if source_energy > 0.0 {
+                        let degree = std::graph::out_degree(graph, source);
+                        if degree < 1 {
+                            degree = 1;
+                        }
+                        let norm = std::math::sqrt(std::math::to_real(degree));
+                        let neighbours = std::list::sort(std::graph::neighbors(graph, source));
+                        let ni = 0;
+                        let neighbour_count = std::list::len(neighbours);
+                        while ni < neighbour_count {
+                            let target = std::list::get(neighbours, ni);
+                            let weight = graph_edge_weight(graph, source, target);
+                            let transfer = (source_energy * weight / norm) * cfg.damping;
+                            if transfer > 0.0 {
+                                let prior_energy = map_get_real(incoming, target, 0.0);
+                                incoming = std::map::insert(incoming, target, prior_energy + transfer);
+                            }
+                            ni = ni + 1;
+                        }
+                    }
+                }
+                fi = fi + 1;
+            }
+            if std::map::len(incoming) == 0 {
+                running = false;
+            } else {
+                let next_frontier: List<Text> = [];
+                let target_ids = std::list::sort(std::map::keys(incoming));
+                let ti = 0;
+                while ti < std::list::len(target_ids) {
+                    let target = std::list::get(target_ids, ti);
+                    let meta = node_meta(concepts, concept_index, dead_ends, dead_index, target);
+                    let energy = map_get_real(incoming, target, 0.0);
+                    let penalty_energy = 0.0;
+                    if meta.state == types::STATE_FAILED_DEAD_END {
+                        penalty_energy = activation_penalty_energy(meta, current_fingerprint, now_ms, resolved_policy, cfg);
+                    } else if meta.state == types::STATE_SUPERSEDED {
+                        penalty_energy = cfg.superseded_gamma * meta.penalty;
+                    }
+                    let prior = map_get_real(activation, target, 0.0);
+                    let value = prior + energy - penalty_energy;
+                    let score = 1.0 / (1.0 + std::math::exp(-value));
+                    activation = std::map::insert(activation, target, score);
+                    if meta.state == types::STATE_FAILED_DEAD_END {
+                        dead_set = std::map::insert(dead_set, target, 1.0);
+                    } else {
+                        if !std::map::has(hop_of, target) {
+                            hop_of = std::map::insert(hop_of, target, std::math::to_real(hop));
+                        }
+                        if score > cfg.frontier_min_activation {
+                            std::list::push(next_frontier, target);
+                        }
+                    }
+                    ti = ti + 1;
+                }
+                mut_frontier = cap_frontier(next_frontier, cfg.max_frontier, activation);
+            }
+            hop = hop + 1;
+        }
+
+        let results: List<types::ActivatedNode> = [];
+        let activated_ids = std::map::keys(activation);
+        i = 0;
+        while i < std::list::len(activated_ids) {
+            let id = std::list::get(activated_ids, i);
+            let score = map_get_real(activation, id, 0.0);
+            if !std::map::has(dead_set, id) && score >= cfg.threshold {
+                let meta = node_meta(concepts, concept_index, dead_ends, dead_index, id);
+                let hops = map_index_of(hop_of, id);
+                if hops < 0 {
+                    hops = 0;
+                }
+                std::list::push(results, record types::ActivatedNode {
+                    id: id,
+                    node_id: id,
+                    name: meta.name,
+                    state: meta.state,
+                    score: score,
+                    penalty: meta.penalty,
+                    hops: hops,
+                });
+            }
+            i = i + 1;
+        }
+        out = Ok(sort_activated(results));
+    }
+    return out;
+}
+
+// -- synthetic benchmark ---------------------------------------------------
+
+fn bench_2hop_synthetic(nodes: Integer, edges: Integer) -> Result<BenchReport, Text> with time {
+    let out: Result<BenchReport, Text> = Error("benchmark failed");
+    let max_edges = nodes * (nodes - 1);
+    if nodes < 2 {
+        out = Error("benchmark requires nodes >= 2");
+    } else if edges < 0 {
+        out = Error("benchmark requires edges >= 0");
+    } else if edges > max_edges {
+        out = Error("benchmark edges exceed the unique directed-pair limit");
+    } else {
+        let concepts: List<types::ConceptNode> = [];
+        let i = 0;
+        while i < nodes {
+            let id = "n" + std::text::from_int(i);
+            std::list::push(concepts, record types::ConceptNode {
+                id: id,
+                name: id,
+                domain: "synthetic",
+                state: types::STATE_ACTIVE,
+                embedding_id: "",
+                created_at: 0,
+                last_activated: 0,
+                activation_score: 0.5,
+                penalty_weight: 0.0,
+                valid_from: 0,
+                valid_until: 0,
+                recorded_at: 0,
+                dead_end_class: "",
+                environment_fingerprint: "",
+                revalidated_at: 0,
+            });
+            i = i + 1;
+        }
+        let correlations: List<types::CorrelationEdge> = [];
+        i = 0;
+        while i < edges {
+            let layer = i / nodes;
+            let source_index = i - layer * nodes;
+            let step = layer + 1;
+            let target_raw = source_index + step;
+            let target_index = target_raw - (target_raw / nodes) * nodes;
+            let weight = 0.5 + std::math::to_real(i - (i / 5) * 5) * 0.1;
+            let source_id = "n" + std::text::from_int(source_index);
+            let target_id = "n" + std::text::from_int(target_index);
+            std::list::push(correlations, record types::CorrelationEdge {
+                source_id: source_id,
+                target_id: target_id,
+                weight: weight,
+                decay_lambda: 0.015,
+                last_co_activation: 0,
+                co_occurrences: 1,
+            });
+            i = i + 1;
+        }
+        let seeds: List<SeedScore> = [record SeedScore { id: "n0", score: 1.0 }];
+        let dead_ends: List<types::DeadEndRecord> = [];
+        let cfg = default_activation_config();
+        let build_start = std::datetime::monotonic_ns();
+        let graph = build_spreading_graph(concepts, correlations);
+        let build_end = std::datetime::monotonic_ns();
+        let build_ns = build_end - build_start;
+        let start_ns = std::datetime::monotonic_ns();
+        match activate_prepared(graph, seeds, concepts, dead_ends, "", 0, cfg) {
+            case Ok(items): {
+                let end_ns = std::datetime::monotonic_ns();
+                let elapsed = end_ns - start_ns;
+                if elapsed < 0 {
+                    elapsed = 0;
+                }
+                out = Ok(record BenchReport {
+                    nodes: nodes,
+                    edges: edges,
+                    activated: std::list::len(items),
+                    build_ns: build_ns,
+                    elapsed_ns: elapsed,
+                    elapsed_ms: std::math::to_real(elapsed) / 1000000.0,
+                });
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn sample_concept(id: Text, name: Text, state: Text, penalty: Real) -> types::ConceptNode {
+    return record types::ConceptNode {
+        id: id,
+        name: name,
+        domain: "test",
+        state: state,
+        embedding_id: "",
+        created_at: 0,
+        last_activated: 0,
+        activation_score: 0.5,
+        penalty_weight: penalty,
+        valid_from: 0,
+        valid_until: 0,
+        recorded_at: 100,
+        dead_end_class: "",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+}
+
+fn sample_edge(source: Text, target: Text, weight: Real) -> types::CorrelationEdge {
+    return record types::CorrelationEdge {
+        source_id: source,
+        target_id: target,
+        weight: weight,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+}
+
+fn real_result_is(result: Result<Real, Text>, wanted: Real) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = std::math::fabs(value - wanted) < 0.0000001; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn text_result_is(result: Result<Text, Text>, wanted: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn bool_result_is(result: Result<Boolean, Text>, wanted: Boolean) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = !wanted; }
+    }
+    return out;
+}
+
+fn contains_node(items: List<types::ActivatedNode>, node_id: Text) -> Boolean {
+    let out = false;
+    let i = 0;
+    while i < std::list::len(items) && !out {
+        if std::list::get(items, i).node_id == node_id {
+            out = true;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn test_penalty_clamp_and_reinforcement() -> Boolean {
+    return clamp_penalty(0.5, 1.0, 3.0) == 1.0
+        && clamp_penalty(4.0, 1.0, 3.0) == 3.0
+        && clamp_penalty(2.0, 1.0, 3.0) == 2.0
+        && reinforced_penalty(1.2, 2.4) == 2.4
+        && reinforced_penalty(2.4, 1.2) == 2.4
+        && reinforced_penalty(9.0, 0.0) == 3.0
+        && reinforced_penalty(0.0, 0.0) == 1.0
+        && suppression(2.0) == 3.0
+        && suppression(-1.0) == 0.0;
+}
+
+fn test_effective_penalty_durable_is_never_scaled() -> Boolean {
+    return real_result_is(effective_dead_end_penalty(2.0, "durable", true, "baseline", "warning", 0), 2.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "durable", true, "stale_aware", "activation", 0), 2.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "durable", true, "evidence_decay", "warning", 999999999), 2.0)
+        && real_result_is(effective_dead_end_penalty(3.0, "durable", true, "baseline", "activation", 0), 3.0);
+}
+
+fn test_effective_penalty_stale_environmental_is_half() -> Boolean {
+    return real_result_is(effective_dead_end_penalty(2.0, "environmental", true, "baseline", "warning", 0), 1.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "environmental", true, "stale_aware", "activation", 0), 1.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "environmental", true, "class_ttl", "activation", 0), 1.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "environmental", false, "stale_aware", "activation", 0), 2.0)
+        && real_result_is(effective_dead_end_penalty(2.0, "environmental", true, "baseline", "activation", 0), 2.0);
+}
+
+fn test_evidence_decay_is_floored() -> Boolean {
+    return evidence_decay_factor(0) == 1.0
+        && evidence_decay_factor(-5) == 1.0
+        && std::math::fabs(evidence_decay_factor(EVIDENCE_DECAY_HALF_LIFE_MS) - 0.5) < 0.0000001
+        && evidence_decay_factor(EVIDENCE_DECAY_HALF_LIFE_MS * 1000) == EVIDENCE_DECAY_FLOOR
+        && real_result_is(
+            effective_dead_end_penalty(2.0, "environmental", true, "evidence_decay", "activation", EVIDENCE_DECAY_HALF_LIFE_MS),
+            0.5
+        );
+}
+
+fn test_normalize_policy_and_surface_fail_closed() -> Boolean {
+    let bad_policy = false;
+    match normalize_negative_knowledge_policy("wishful_thinking") {
+        case Ok(_): { bad_policy = false; }
+        case Error(_): { bad_policy = true; }
+    }
+    let bad_surface = false;
+    match normalize_dead_end_surface("ranking") {
+        case Ok(_): { bad_surface = false; }
+        case Error(_): { bad_surface = true; }
+    }
+    return text_result_is(normalize_negative_knowledge_policy(""), "baseline")
+        && text_result_is(normalize_negative_knowledge_policy(" Stale_Aware "), "stale_aware")
+        && text_result_is(normalize_dead_end_surface(""), "warning")
+        && text_result_is(normalize_dead_end_surface("activation"), "activation")
+        && bad_policy
+        && bad_surface;
+}
+
+fn test_classify_dead_end() -> Boolean {
+    return text_result_is(classify_dead_end("Unsafe deserialization of untrusted input", "pickle", ""), "durable")
+        && text_result_is(classify_dead_end("Inyección SQL en consulta", "query", ""), "durable")
+        && text_result_is(classify_dead_end("tool crashed on this model version", "tool", ""), "environmental")
+        && text_result_is(classify_dead_end("unsafe hazard", "pickle", "environmental"), "environmental")
+        && text_result_is(classify_dead_end("tool crashed", "tool", "durable"), "durable");
+}
+
+fn test_dead_end_revalidation_rules() -> Boolean {
+    let now = 1800000000000;
+    let old = now - ENVIRONMENTAL_REVALIDATION_TTL_MS - 1;
+    return bool_result_is(dead_end_needs_revalidation("environmental", "a", "b", "baseline", 0, 0, now), true)
+        && bool_result_is(dead_end_needs_revalidation("durable", "a", "b", "class_ttl", old, 0, now), false)
+        && bool_result_is(dead_end_needs_revalidation("environmental", "same", "same", "class_ttl", old, 0, now), true)
+        && bool_result_is(dead_end_needs_revalidation("environmental", "same", "same", "baseline", old, 0, now), false)
+        && bool_result_is(dead_end_needs_revalidation("environmental", "same", "same", "class_ttl", old, now, now), false);
+}
+
+fn test_hebbian_updated_weight() -> Boolean {
+    let alpha = 0.12;
+    let base = updated_weight(1.0, 0.0, 1, 0.0, alpha, false);
+    let boosted = updated_weight(1.0, 0.0, 1, 0.0, alpha, true);
+    let decayed = updated_weight(1.0, 0.5, 0, 2.0, alpha, false);
+    return std::math::fabs(base - 1.0) < 0.0000001
+        && std::math::fabs(boosted - (1.0 + alpha * std::math::log(2.0))) < 0.0000001
+        && std::math::fabs(decayed - std::math::exp(-1.0)) < 0.0000001
+        && std::math::fabs(updated_weight(1.0, 0.5, 3, -2.0, alpha, false) - 1.0) < 0.0000001;
+}
+
+fn test_hebbian_decay_edge_prunes_and_clamps() -> Boolean {
+    let cfg = default_hebbian_config();
+    let edge = record types::CorrelationEdge {
+        source_id: "a",
+        target_id: "b",
+        weight: 0.5,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+    let decayed = decay_edge(edge, 3600000, false, cfg);
+    let pruned = decay_edge(record types::CorrelationEdge {
+        source_id: "a",
+        target_id: "b",
+        weight: 0.005,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 0,
+    }, 0, false, cfg);
+    return decayed.prune == false
+        && std::math::fabs(decayed.weight - 0.5) < 0.0000001
+        && pruned.prune == true
+        && pruned.weight == MIN_EDGE_WEIGHT
+        && decayed.last_co_activation == 3600000;
+}
+
+fn test_activation_two_hop_and_dead_end_gate() -> Boolean {
+    let concepts: List<types::ConceptNode> = [
+        sample_concept("seed", "seed", "ACTIVE", 0.0),
+        sample_concept("fine", "fine", "ACTIVE", 0.0),
+        sample_concept("dead", "dead", "FAILED_DEAD_END", 1.0),
+        sample_concept("beyond", "beyond", "ACTIVE", 0.0),
+    ];
+    let edges: List<types::CorrelationEdge> = [
+        sample_edge("seed", "dead", 0.9),
+        sample_edge("dead", "beyond", 0.9),
+        sample_edge("seed", "fine", 0.9),
+    ];
+    let dead_ends: List<types::DeadEndRecord> = [
+        record types::DeadEndRecord {
+            concept_id: "dead",
+            concept_name: "dead",
+            penalty_weight: 1.0,
+            kind: "durable",
+            env_fingerprint: "env-a",
+            recorded_at: 100,
+            revalidated_at: 0,
+        },
+    ];
+    let seeds: List<SeedScore> = [record SeedScore { id: "seed", score: 1.0 }];
+    let cfg = default_activation_config();
+    let out = false;
+    match activate(seeds, concepts, edges, dead_ends, "env-a", 100, cfg) {
+        case Ok(items): {
+            let sorted = true;
+            let i = 1;
+            while i < std::list::len(items) {
+                if std::list::get(items, i - 1).score < std::list::get(items, i).score {
+                    sorted = false;
+                }
+                i = i + 1;
+            }
+            let threshold_ok = true;
+            i = 0;
+            while i < std::list::len(items) {
+                if std::list::get(items, i).score < cfg.threshold {
+                    threshold_ok = false;
+                }
+                i = i + 1;
+            }
+            out = contains_node(items, "seed")
+                && contains_node(items, "fine")
+                && !contains_node(items, "dead")
+                && !contains_node(items, "beyond")
+                && sorted
+                && threshold_ok;
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_activation_empty_seeds_and_invalid_config() -> Boolean {
+    let concepts: List<types::ConceptNode> = [];
+    let edges: List<types::CorrelationEdge> = [];
+    let dead_ends: List<types::DeadEndRecord> = [];
+    let seeds: List<SeedScore> = [];
+    let cfg = default_activation_config();
+    let out = false;
+    match activate(seeds, concepts, edges, dead_ends, "", 0, cfg) {
+        case Ok(items): { out = std::list::len(items) == 0; }
+        case Error(_): { out = false; }
+    }
+    let bad = record ActivationConfig {
+        damping: 0.65,
+        max_hops: -1,
+        threshold: 0.42,
+        frontier_min_activation: 0.1,
+        max_frontier: 0,
+        negative_policy: "baseline",
+        dead_end_gamma: 1.5,
+        superseded_gamma: 0.5,
+    };
+    match activate(seeds, concepts, edges, dead_ends, "", 0, bad) {
+        case Ok(_): { out = false; }
+        case Error(_): { out = out; }
+    }
+    let bad_policy = record ActivationConfig {
+        damping: 0.65,
+        max_hops: 2,
+        threshold: 0.42,
+        frontier_min_activation: 0.1,
+        max_frontier: 0,
+        negative_policy: "wishful_thinking",
+        dead_end_gamma: 1.5,
+        superseded_gamma: 0.5,
+    };
+    match activate(seeds, concepts, edges, dead_ends, "", 0, bad_policy) {
+        case Ok(_): { out = false; }
+        case Error(_): { out = out; }
+    }
+    return out;
+}
+
+fn test_activation_max_frontier_caps_propagation() -> Boolean {
+    let concepts: List<types::ConceptNode> = [
+        sample_concept("seed", "seed", "ACTIVE", 0.0),
+        sample_concept("n1", "n1", "ACTIVE", 0.0),
+        sample_concept("n2", "n2", "ACTIVE", 0.0),
+        sample_concept("n3", "n3", "ACTIVE", 0.0),
+        sample_concept("c1", "c1", "ACTIVE", 0.0),
+        sample_concept("c2", "c2", "ACTIVE", 0.0),
+        sample_concept("c3", "c3", "ACTIVE", 0.0),
+    ];
+    let edges: List<types::CorrelationEdge> = [
+        sample_edge("seed", "n1", 0.9),
+        sample_edge("seed", "n2", 0.5),
+        sample_edge("seed", "n3", 0.2),
+        sample_edge("n1", "c1", 0.9),
+        sample_edge("n2", "c2", 0.9),
+        sample_edge("n3", "c3", 0.9),
+    ];
+    let dead_ends: List<types::DeadEndRecord> = [];
+    let seeds: List<SeedScore> = [record SeedScore { id: "seed", score: 1.0 }];
+    let capped = record ActivationConfig {
+        damping: 0.65,
+        max_hops: 2,
+        threshold: 0.42,
+        frontier_min_activation: 0.1,
+        max_frontier: 1,
+        negative_policy: "baseline",
+        dead_end_gamma: 1.5,
+        superseded_gamma: 0.5,
+    };
+    let out = false;
+    match activate(seeds, concepts, edges, dead_ends, "", 0, capped) {
+        case Ok(items): {
+            out = contains_node(items, "c1")
+                && !contains_node(items, "c2")
+                && !contains_node(items, "c3");
+        }
+        case Error(_): { out = false; }
+    }
+    let unbounded = default_activation_config();
+    match activate(seeds, concepts, edges, dead_ends, "", 0, unbounded) {
+        case Ok(items): {
+            out = out && contains_node(items, "c2") && contains_node(items, "c3");
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_activation_sorts_scores_descending_with_id_tiebreak() -> Boolean {
+    let concepts: List<types::ConceptNode> = [
+        sample_concept("seed", "seed", "ACTIVE", 0.0),
+        sample_concept("b", "b", "ACTIVE", 0.0),
+        sample_concept("a", "a", "ACTIVE", 0.0),
+    ];
+    let edges: List<types::CorrelationEdge> = [
+        sample_edge("seed", "b", 0.8),
+        sample_edge("seed", "a", 0.8),
+    ];
+    let dead_ends: List<types::DeadEndRecord> = [];
+    let seeds: List<SeedScore> = [record SeedScore { id: "seed", score: 1.0 }];
+    let cfg = default_activation_config();
+    let out = false;
+    match activate(seeds, concepts, edges, dead_ends, "", 0, cfg) {
+        case Ok(items): {
+            out = std::list::len(items) == 3
+                && std::list::get(items, 0).node_id == "seed"
+                && std::list::get(items, 1).node_id == "a"
+                && std::list::get(items, 2).node_id == "b"
+                && std::list::get(items, 1).hops == 1
+                && std::list::get(items, 2).hops == 1;
+        }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_bench_2hop_synthetic_small() -> Boolean with time {
+    let out = false;
+    match bench_2hop_synthetic(8, 16) {
+        case Ok(report): {
+            out = report.nodes == 8
+                && report.edges == 16
+                && report.activated >= 1
+                && report.build_ns >= 0
+                && report.elapsed_ns >= 0
+                && report.elapsed_ms >= 0.0;
+        }
+        case Error(_): { out = false; }
+    }
+    let rejects_small = false;
+    match bench_2hop_synthetic(1, 0) {
+        case Ok(_): { rejects_small = false; }
+        case Error(_): { rejects_small = true; }
+    }
+    let rejects_dense = false;
+    match bench_2hop_synthetic(4, 100) {
+        case Ok(_): { rejects_dense = false; }
+        case Error(_): { rejects_dense = true; }
+    }
+    return out && rejects_small && rejects_dense;
+}

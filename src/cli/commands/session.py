@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 from typing import Any
 
 import typer
@@ -21,7 +20,8 @@ from cli.runtime import (
     _open_graph,
     _use_gateway,
 )
-from storage.episodic_log import EpisodicWAL
+from storage.episodic_log import EpisodicWAL, open_episodic_wal
+from storage.kronos_wal import KronosEpisodicWAL
 from storage.kuzu_graph import KuzuGraphEngine
 
 
@@ -98,11 +98,9 @@ def session(
         wal.close()
         graph.close()
 
-def _open_wal(wal_path: str) -> EpisodicWAL:
-    """Open the episodic log, tolerating a missing file."""
-    path = Path(wal_path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    return EpisodicWAL(str(path))
+def _open_wal(wal_path: str) -> EpisodicWAL | KronosEpisodicWAL:
+    """Open the episodic log selected by ``SYNAP_STORAGE_BACKEND``."""
+    return open_episodic_wal(wal_path)
 
 def _session_list_from_gateway(console: Console) -> bool:
     """Render the universe table from the running gateway.
@@ -147,7 +145,7 @@ def _session_list_from_gateway(console: Console) -> bool:
 
 def _session_list(
     graph: KuzuGraphEngine,
-    wal: EpisodicWAL,
+    wal: EpisodicWAL | KronosEpisodicWAL,
     console: Console,
 ) -> None:
     """Render the universe table."""

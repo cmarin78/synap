@@ -1,0 +1,1295 @@
+// context_assembler.hl — deterministic four-zone 32k context compiler.
+//
+// Mirrors src/inference/context_assembler.py:
+//   Zone 1  immutable prefix (byte-identical across turns)
+//   Zone 2  activated subgraph (procedural heuristics, dead-end warnings,
+//           deterministic table sorted by (hops, -score, id))
+//   Zone 3  rolling episodic buffer (chronologically ordered, semantically
+//           focused by rerank_turns: 30 recent + 20 relevant older turns)
+//   Zone 4  user prompt / scratchpad slice
+//
+// The assembled prompt order is Z1, Z3, Z2, Z4 (prefix + stable chronological
+// buffer first) so GPU KV prefix caching retains both Zone 1 and the rolling
+// conversation across turns whose Zone 2 retrieval changes.
+//
+// Contracts mirror hl/storage/types.hl (states), hl/storage/graph.hl
+// (DEFAULT_MAX_HOPS), hl/retrieval/stack.hl (RRF k) and the lexical scorer
+// of hl/retrieval/lexical.hl. Helios v4.22.0 rejects `../` imports with
+// "import path escapes the project root", so the core modules stay inside
+// hl/core and keep local copies of those small pure contracts.
+
+import "./prompt_fragments.hl";
+
+const STATE_HYPOTHESIS: Text = "HYPOTHESIS";
+const STATE_ACTIVE: Text = "ACTIVE";
+const STATE_VALIDATED: Text = "VALIDATED";
+const STATE_FAILED_DEAD_END: Text = "FAILED_DEAD_END";
+const STATE_SUPERSEDED: Text = "SUPERSEDED";
+const DEFAULT_MAX_HOPS: Integer = 2;
+const DEFAULT_RRF_K: Real = 60.0;
+
+const ZONE1_MARKER: Text = "#<<<ZONE1_IMMUTABLE_PREFIX>>>";
+const ZONE2_MARKER: Text = "#<<<ZONE2_ACTIVATED_SUBGRAPH>>>";
+const ZONE3_MARKER: Text = "#<<<ZONE3_ROLLING_BUFFER>>>";
+const ZONE4_MARKER: Text = "#<<<ZONE4_USER_PROMPT>>>";
+
+const DEAD_END_MARKER: Text = "⚠️ KNOWN DEAD-END";
+const DEAD_END_HEADING: Text = "### ⚠️ KNOWN DEAD-ENDS";
+
+const TURN_OVERHEAD_TOKENS: Integer = 6;
+const QUESTION_INDEX_OVERHEAD_TOKENS: Integer = 4;
+const ZONE_MARKER_TOKENS: Integer = 24;
+
+const QUESTION_INDEX_LEGEND: Text = "# q=N marks the Nth question asked by the user; assistant and tool turns are not questions.";
+
+const EXPERIENCE_HEADING: Text = "### 🧠 CONSOLIDATED EXPERIENCE (PROCEDURAL MEMORY)";
+const RECIPE_HEADING: Text = "### 🛠️ PROCEDURAL RECIPES (LEARNED STRATEGIES & HEURISTICS)";
+
+struct ZoneBudget {
+    prefix_tokens: Integer,
+    subgraph_tokens: Integer,
+    buffer_tokens: Integer,
+    headroom_tokens: Integer,
+}
+
+struct AssemblerConfig {
+    budget: ZoneBudget,
+    prompt_reserve_tokens: Integer,
+}
+
+struct ZoneCounts {
+    zone1_tokens: Integer,
+    zone2_tokens: Integer,
+    zone3_tokens: Integer,
+    zone4_tokens: Integer,
+    total_tokens: Integer,
+    input_budget_tokens: Integer,
+    generation_headroom_tokens: Integer,
+    total_budget_tokens: Integer,
+    within_budget: Boolean,
+}
+
+struct ActivatedNode {
+    id: Text,
+    node_id: Text,
+    name: Text,
+    state: Text,
+    score: Real,
+    penalty: Real,
+    hops: Integer,
+}
+
+struct SubgraphRow {
+    node: ActivatedNode,
+    domain: Text,
+    rationale: Text,
+}
+
+struct ProceduralHeuristic {
+    id: Text,
+    name: Text,
+    guidelines: Text,
+    state: Text,
+    reward_weight: Real,
+    penalty_weight: Real,
+}
+
+struct Experience {
+    trigger: Text,
+    avoid: Text,
+    action: Text,
+    lesson: Text,
+    confidence: Real,
+}
+
+struct EpisodicTurn {
+    turn_role: Text,
+    content: Text,
+    tokens: Integer,
+    question_index: Integer,
+    timestamp: Integer,
+}
+
+struct RenderedZone {
+    text: Text,
+    tokens: Integer,
+}
+
+struct RenderedSubgraph {
+    text: Text,
+    tokens: Integer,
+    omitted: Integer,
+}
+
+struct RenderedBuffer {
+    text: Text,
+    tokens: Integer,
+    dropped: Integer,
+}
+
+fn default_zone_budget() -> ZoneBudget {
+    return record ZoneBudget {
+        prefix_tokens: 2048,
+        subgraph_tokens: 8192,
+        buffer_tokens: 17664,
+        headroom_tokens: 4096,
+    };
+}
+
+fn default_assembler_config() -> AssemblerConfig {
+    return record AssemblerConfig {
+        budget: default_zone_budget(),
+        prompt_reserve_tokens: 2048,
+    };
+}
+
+fn budget_input_tokens(budget: ZoneBudget) -> Integer {
+    return budget.prefix_tokens + budget.subgraph_tokens + budget.buffer_tokens;
+}
+
+fn budget_total_tokens(budget: ZoneBudget) -> Integer {
+    return budget_input_tokens(budget) + budget.headroom_tokens;
+}
+
+fn validate_zone_budget(budget: ZoneBudget) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if budget.prefix_tokens < 0 || budget.subgraph_tokens < 0
+        || budget.buffer_tokens < 0 || budget.headroom_tokens < 0 {
+        out = Error("zone budgets must be non-negative");
+    }
+    return out;
+}
+
+fn validate_assembler_config(cfg: AssemblerConfig) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if cfg.prompt_reserve_tokens < 0 {
+        out = Error("prompt_reserve_tokens must be non-negative");
+    } else {
+        match validate_zone_budget(cfg.budget) {
+            case Ok(_): { out = Ok(true); }
+            case Error(reason): { out = Error(reason); }
+        }
+    }
+    return out;
+}
+
+fn zone_marker(zone: Integer) -> Text {
+    let out = "";
+    if zone == 1 {
+        out = ZONE1_MARKER;
+    } else if zone == 2 {
+        out = ZONE2_MARKER;
+    } else if zone == 3 {
+        out = ZONE3_MARKER;
+    } else if zone == 4 {
+        out = ZONE4_MARKER;
+    }
+    return out;
+}
+
+fn zone_end_marker(zone: Integer) -> Text {
+    if zone >= 1 && zone <= 4 {
+        return "#<<<END_ZONE" + std::text::from_int(zone) + ">>>";
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Deterministic token counter (mirrors HeuristicTokenCounter)
+// ---------------------------------------------------------------------------
+
+fn is_word_char(ch: Text) -> Boolean {
+    if ch == "" {
+        return false;
+    }
+    let alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_";
+    let out = std::text::contains(alphabet, ch);
+    if !out {
+        // Unicode letters (e.g. accented vowels) count as alphanumeric.
+        if std::text::to_lower(ch) != std::text::to_upper(ch) {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn count_chunk_tokens(chunk: Text) -> Integer {
+    let count = std::text::length(chunk);
+    let i = 0;
+    let total = 0;
+    while i < count {
+        let ch = std::text::slice(chunk, i, i + 1);
+        if is_word_char(ch) {
+            let j = i;
+            let keep = true;
+            while j < count && keep {
+                let next_ch = std::text::slice(chunk, j, j + 1);
+                if is_word_char(next_ch) {
+                    j = j + 1;
+                } else {
+                    keep = false;
+                }
+            }
+            let run = j - i;
+            total = total + ((run + 3) / 4);
+            i = j;
+        } else {
+            total = total + 1;
+            i = i + 1;
+        }
+    }
+    return total;
+}
+
+fn count_tokens(text: Text) -> Integer {
+    if text == "" {
+        return 0;
+    }
+    let normalized = std::text::replace(text, "\n", " ");
+    normalized = std::text::replace(normalized, "\t", " ");
+    normalized = std::text::replace(normalized, "\r", " ");
+    let chunks = std::text::split(normalized, " ");
+    let total = 0;
+    for chunk in chunks {
+        total = total + count_chunk_tokens(chunk);
+    }
+    return total;
+}
+
+// ---------------------------------------------------------------------------
+// Fixed-point formatting (2/3 decimal zone rendering)
+// ---------------------------------------------------------------------------
+
+fn pow10(decimals: Integer) -> Integer {
+    let out = 1;
+    let i = 0;
+    while i < decimals && i < 9 {
+        out = out * 10;
+        i = i + 1;
+    }
+    return out;
+}
+
+fn format_fixed(value: Real, decimals: Integer) -> Text {
+    let negative = value < 0.0;
+    let abs_value = std::math::fabs(value);
+    let scale = pow10(decimals);
+    let scaled_real = abs_value * std::math::to_real(scale);
+    let scaled = std::math::to_int(std::math::round(scaled_real));
+    let whole = scaled / scale;
+    let frac = scaled - whole * scale;
+    let out = std::text::from_int(whole);
+    if decimals > 0 {
+        let frac_text = std::text::from_int(frac);
+        let i = std::text::length(frac_text);
+        while i < decimals {
+            frac_text = "0" + frac_text;
+            i = i + 1;
+        }
+        out = out + "." + frac_text;
+    }
+    if negative {
+        out = "-" + out;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Zone 1 — immutable prefix
+// ---------------------------------------------------------------------------
+
+fn render_prefix(system_manifest: Text) -> RenderedZone {
+    let text = std::text::join([
+        ZONE1_MARKER,
+        std::text::trim(system_manifest),
+        zone_end_marker(1),
+        "",
+    ], "\n");
+    return record RenderedZone {
+        text: text,
+        tokens: count_tokens(text),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Zone 2 — activated subgraph, heuristics and dead-end warnings
+// ---------------------------------------------------------------------------
+
+fn render_experience_directive(experience: Experience) -> Text {
+    let trigger = std::text::trim(experience.trigger);
+    let avoid = std::text::trim(experience.avoid);
+    let action = std::text::trim(experience.action);
+    let lesson = std::text::trim(experience.lesson);
+    let failed = "la via anterior";
+    if avoid != "" {
+        failed = avoid;
+    } else if trigger != "" {
+        failed = trigger;
+    }
+    let recommended = "la leccion aprendida";
+    if action != "" {
+        recommended = action;
+    } else if lesson != "" {
+        recommended = lesson;
+    }
+    let lesson_text = recommended;
+    if lesson != "" {
+        lesson_text = lesson;
+    }
+    return "[EXPERIENCIA PREVIA CONSOLIDADA: En situaciones similares anteriores, "
+        + "la accion «" + failed + "» fallo; se recomienda «" + recommended + "». "
+        + "Leccion: " + lesson_text + ". Confianza: " + format_fixed(experience.confidence, 2)
+        + ". (Aplica solo si corresponde al dominio tecnico de la consulta)]";
+}
+
+fn row_id(row: SubgraphRow) -> Text {
+    let out = row.node.id;
+    if out == "" {
+        out = row.node.node_id;
+    }
+    return out;
+}
+
+fn row_name(row: SubgraphRow) -> Text {
+    let out = row.node.name;
+    if out == "" {
+        out = row_id(row);
+    }
+    return out;
+}
+
+fn subgraph_row_precedes(left: SubgraphRow, right: SubgraphRow) -> Boolean {
+    let out = false;
+    if left.node.hops != right.node.hops {
+        out = left.node.hops < right.node.hops;
+    } else if left.node.score != right.node.score {
+        out = left.node.score > right.node.score;
+    } else {
+        out = prompt_fragments::text_less(row_id(left), row_id(right));
+    }
+    return out;
+}
+
+fn sort_subgraph_rows(rows: List<SubgraphRow>) -> List<SubgraphRow> {
+    let out: List<SubgraphRow> = [];
+    for row in rows {
+        std::list::push(out, row);
+    }
+    let count = std::list::len(out);
+    let i = 0;
+    while i < count {
+        let j = i + 1;
+        while j < count {
+            let left = std::list::get(out, i);
+            let right = std::list::get(out, j);
+            if subgraph_row_precedes(right, left) {
+                std::list::set(out, i, right);
+                std::list::set(out, j, left);
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn failed_dead_end_rows(rows: List<SubgraphRow>) -> List<SubgraphRow> {
+    let out: List<SubgraphRow> = [];
+    for row in rows {
+        if row.node.state == STATE_FAILED_DEAD_END {
+            std::list::push(out, row);
+        }
+    }
+    return out;
+}
+
+fn render_subgraph_text(
+    rows: List<SubgraphRow>,
+    dead_ends: List<SubgraphRow>,
+    heuristics: List<ProceduralHeuristic>,
+    experiences: List<Experience>
+) -> Text {
+    let lines: List<Text> = [ZONE2_MARKER, ""];
+    if std::list::len(experiences) > 0 {
+        std::list::push(lines, EXPERIENCE_HEADING);
+        for experience in experiences {
+            std::list::push(lines, render_experience_directive(experience));
+        }
+        std::list::push(lines, "");
+    }
+    if std::list::len(heuristics) > 0 {
+        std::list::push(lines, RECIPE_HEADING);
+        let active_rec: List<ProceduralHeuristic> = [];
+        let dead_rec: List<ProceduralHeuristic> = [];
+        for rec in heuristics {
+            if rec.state != STATE_FAILED_DEAD_END
+                && rec.reward_weight >= rec.penalty_weight {
+                std::list::push(active_rec, rec);
+            } else {
+                std::list::push(dead_rec, rec);
+            }
+        }
+        for rec in active_rec {
+            let name = rec.name;
+            if name == "" {
+                name = rec.id;
+            }
+            std::list::push(lines, "- [VERIFIED RECIPE] **" + name + "** (score "
+                + format_fixed(rec.reward_weight, 2) + "): " + std::text::trim(rec.guidelines));
+        }
+        for rec in dead_rec {
+            let name = rec.name;
+            if name == "" {
+                name = rec.id;
+            }
+            std::list::push(lines, "- [⚠️ PROCEDURAL DEAD-END] **" + name + "** (penalty "
+                + format_fixed(rec.penalty_weight, 2) + "): " + std::text::trim(rec.guidelines));
+        }
+        std::list::push(lines, "");
+    }
+    if std::list::len(dead_ends) > 0 {
+        std::list::push(lines, DEAD_END_HEADING);
+        for row in dead_ends {
+            let identifier = row_id(row);
+            let name = row_name(row);
+            let rationale = std::text::trim(row.rationale);
+            let suffix = "";
+            if rationale != "" {
+                suffix = " Reason: " + rationale;
+            }
+            std::list::push(lines, "- `" + identifier + "` " + name + " — penalty "
+                + format_fixed(row.node.penalty, 2) + "; do not revisit." + suffix);
+        }
+        std::list::push(lines, "");
+    }
+    std::list::push(lines, "| Concept | Domain | State | Score | Hops |");
+    std::list::push(lines, "| --- | --- | --- | --- | --- |");
+    for row in rows {
+        let identifier = row_id(row);
+        let name = row_name(row);
+        let badge = "";
+        if row.node.state == STATE_FAILED_DEAD_END {
+            badge = " " + DEAD_END_MARKER;
+        }
+        std::list::push(lines, "| `" + identifier + "` | " + name + " | " + row.node.state
+            + badge + " | " + format_fixed(row.node.score, 3) + " | "
+            + std::text::from_int(row.node.hops) + " |");
+    }
+    if std::list::len(rows) == 0 {
+        std::list::push(lines, "| _none_ | | | | |");
+    }
+    std::list::push(lines, zone_end_marker(2));
+    std::list::push(lines, "");
+    return std::text::join(lines, "\n");
+}
+
+fn render_subgraph(
+    activated_subgraph: List<SubgraphRow>,
+    budget_tokens: Integer,
+    heuristics: List<ProceduralHeuristic>,
+    experiences: List<Experience>
+) -> RenderedSubgraph {
+    let rows = sort_subgraph_rows(activated_subgraph);
+    let dead_ends = failed_dead_end_rows(rows);
+    let text = render_subgraph_text(rows, dead_ends, heuristics, experiences);
+    let tokens = count_tokens(text);
+    let omitted = 0;
+    if budget_tokens > 0 && tokens > budget_tokens && std::list::len(rows) > 0 {
+        let empty_rows: List<SubgraphRow> = [];
+        let overhead = count_tokens(render_subgraph_text(empty_rows, dead_ends, heuristics, experiences));
+        let per_row = std::math::to_real(tokens - overhead) / std::math::to_real(std::list::len(rows));
+        if per_row < 1.0 {
+            per_row = 1.0;
+        }
+        let keep = 0;
+        if budget_tokens > overhead {
+            let raw_keep = std::math::to_real(budget_tokens - overhead) / per_row;
+            keep = std::math::to_int(std::math::floor(raw_keep));
+        }
+        if keep < 0 {
+            keep = 0;
+        }
+        if keep > std::list::len(rows) {
+            keep = std::list::len(rows);
+        }
+        let kept = std::list::slice(rows, 0, keep);
+        text = render_subgraph_text(kept, dead_ends, heuristics, experiences);
+        tokens = count_tokens(text);
+        omitted = std::list::len(rows) - std::list::len(kept);
+    }
+    return record RenderedSubgraph {
+        text: text,
+        tokens: tokens,
+        omitted: omitted,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Zone 3 — rolling episodic buffer (chronological + semantically focused)
+// ---------------------------------------------------------------------------
+
+fn normalized_role(input_role: Text) -> Text {
+    let out = std::text::to_upper(std::text::trim(input_role));
+    if out == "" {
+        out = "USER";
+    }
+    return out;
+}
+
+fn turn_question_index(turn: EpisodicTurn) -> Integer {
+    let out = 0;
+    if normalized_role(turn.turn_role) == "USER" && turn.question_index >= 1 {
+        out = turn.question_index;
+    }
+    return out;
+}
+
+fn sort_turns_by_timestamp(turns: List<EpisodicTurn>) -> List<EpisodicTurn> {
+    let out: List<EpisodicTurn> = [];
+    for turn in turns {
+        std::list::push(out, turn);
+    }
+    let count = std::list::len(out);
+    let i = 1;
+    while i < count {
+        let current = std::list::get(out, i);
+        let j = i - 1;
+        let keep = true;
+        while j >= 0 && keep {
+            let previous = std::list::get(out, j);
+            if previous.timestamp > current.timestamp {
+                std::list::set(out, j + 1, previous);
+                j = j - 1;
+            } else {
+                keep = false;
+            }
+        }
+        std::list::set(out, j + 1, current);
+        i = i + 1;
+    }
+    return out;
+}
+
+fn list_contains_text(values: List<Text>, wanted: Text) -> Boolean {
+    let out = false;
+    for value in values {
+        if value == wanted {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn focus_tokens(text: Text) -> List<Text> {
+    let cleaned = std::text::to_lower(text);
+    let punctuation = [",", ".", ";", ":", "!", "?", "(", ")", "[", "]", "\"", "'", "\n", "\t"];
+    for mark in punctuation {
+        cleaned = std::text::replace(cleaned, mark, " ");
+    }
+    let parts = std::text::split(cleaned, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        let token = std::text::trim(part);
+        if token != "" && !list_contains_text(out, token) {
+            std::list::push(out, token);
+        }
+    }
+    return out;
+}
+
+// Deterministic lexical coverage score used by Zone 3 turn focusing.
+fn focus_lexical_score(query: Text, documents: List<Text>) -> List<Real> {
+    let query_terms = focus_tokens(query);
+    let out: List<Real> = [];
+    for document in documents {
+        let document_terms = focus_tokens(document);
+        let hits = 0;
+        for term in query_terms {
+            if list_contains_text(document_terms, term) {
+                hits = hits + 1;
+            }
+        }
+        let score = 0.0;
+        if std::list::len(query_terms) > 0 {
+            score = std::math::to_real(hits) / std::math::to_real(std::list::len(query_terms));
+        }
+        std::list::push(out, score);
+    }
+    return out;
+}
+
+// Keep the rolling buffer within the fast-path SLA: <=50 turns preserve the
+// complete chronological history; above 50, keep the 30 most recent turns and
+// the 20 most relevant older turns (lexical scorer), then restore chronological
+// order. This keeps Zone 3 semantically focused for expert/cache locality.
+fn rerank_turns(query: Text, turns: List<EpisodicTurn>) -> List<EpisodicTurn> {
+    let out: List<EpisodicTurn> = [];
+    let count = std::list::len(turns);
+    if count <= 1 {
+        for turn in turns {
+            std::list::push(out, turn);
+        }
+        return out;
+    }
+    let ordered = sort_turns_by_timestamp(turns);
+    if count <= 50 {
+        return ordered;
+    }
+    let recent_start = count - 30;
+    let older = std::list::slice(ordered, 0, recent_start);
+    let recent = std::list::slice(ordered, recent_start, count);
+    let older_docs: List<Text> = [];
+    for turn in older {
+        std::list::push(older_docs, turn.content);
+    }
+    let scores = focus_lexical_score(query, older_docs);
+    let chosen: List<Integer> = [];
+    let used: List<Boolean> = [];
+    let idx = 0;
+    while idx < std::list::len(older) {
+        std::list::push(used, false);
+        idx = idx + 1;
+    }
+    let picks = 0;
+    while picks < 20 && picks < std::list::len(older) {
+        let best = -1;
+        let best_score = -1.0;
+        let k = 0;
+        while k < std::list::len(older) {
+            if !std::list::get(used, k) {
+                let score = std::list::get(scores, k);
+                if best < 0 || score > best_score {
+                    best = k;
+                    best_score = score;
+                }
+            }
+            k = k + 1;
+        }
+        if best >= 0 {
+            std::list::set(used, best, true);
+            std::list::push(chosen, best);
+        }
+        picks = picks + 1;
+    }
+    let selected: List<EpisodicTurn> = [];
+    for index in chosen {
+        std::list::push(selected, std::list::get(older, index));
+    }
+    for turn in recent {
+        std::list::push(selected, turn);
+    }
+    out = sort_turns_by_timestamp(selected);
+    return out;
+}
+
+fn render_buffer(turns: List<EpisodicTurn>, budget_tokens: Integer) -> RenderedBuffer {
+    let lines: List<Text> = [ZONE3_MARKER, ""];
+    let kept: List<EpisodicTurn> = [];
+    let used = 0;
+    let dropped = 0;
+    for turn in turns {
+        let role_text = normalized_role(turn.turn_role);
+        let q = turn_question_index(turn);
+        let turn_tokens = turn.tokens;
+        if turn_tokens <= 0 {
+            turn_tokens = count_tokens(turn.content);
+        }
+        turn_tokens = turn_tokens + TURN_OVERHEAD_TOKENS;
+        if q > 0 {
+            turn_tokens = turn_tokens + QUESTION_INDEX_OVERHEAD_TOKENS;
+        }
+        if budget_tokens > 0 && used + turn_tokens > budget_tokens {
+            dropped = dropped + 1;
+        } else {
+            std::list::push(kept, turn);
+            used = used + turn_tokens;
+        }
+    }
+    let indexed = false;
+    for turn in kept {
+        if turn_question_index(turn) > 0 {
+            indexed = true;
+        }
+    }
+    if indexed {
+        std::list::push(lines, QUESTION_INDEX_LEGEND);
+    }
+    for turn in kept {
+        let role_text = normalized_role(turn.turn_role);
+        let q = turn_question_index(turn);
+        if q > 0 {
+            std::list::push(lines, "[" + role_text + " q=" + std::text::from_int(q) + "] " + turn.content);
+        } else {
+            std::list::push(lines, "[" + role_text + "] " + turn.content);
+        }
+    }
+    if std::list::len(kept) == 0 {
+        std::list::push(lines, "[SYSTEM] (rolling buffer empty)");
+    }
+    std::list::push(lines, zone_end_marker(3));
+    std::list::push(lines, "");
+    let text = std::text::join(lines, "\n");
+    let tokens = used + ZONE_MARKER_TOKENS;
+    if indexed {
+        let legend_tokens = count_tokens(QUESTION_INDEX_LEGEND + "\n");
+        return record RenderedBuffer {
+            text: text,
+            tokens: tokens + legend_tokens,
+            dropped: dropped,
+        };
+    }
+    return record RenderedBuffer {
+        text: text,
+        tokens: tokens,
+        dropped: dropped,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Zone 4 — user prompt / scratchpad slice
+// ---------------------------------------------------------------------------
+
+fn render_prompt(user_prompt: Text, budget_tokens: Integer) -> RenderedZone {
+    let content = user_prompt;
+    if budget_tokens > 0 {
+        let shrinking = true;
+        while content != "" && shrinking && count_tokens(content) > budget_tokens {
+            let count = std::text::length(content);
+            let next_len = std::math::to_int(std::math::to_real(count) * 0.9);
+            if next_len <= 0 {
+                content = "";
+            } else {
+                content = std::text::slice(content, 0, next_len);
+            }
+        }
+    }
+    let text = std::text::join([
+        ZONE4_MARKER,
+        content,
+        zone_end_marker(4),
+        "",
+    ], "\n");
+    return record RenderedZone {
+        text: text,
+        tokens: count_tokens(text),
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Assembly and budget validation
+// ---------------------------------------------------------------------------
+
+fn assemble_context(
+    system_manifest: Text,
+    activated_subgraph: List<SubgraphRow>,
+    episodic_turns: List<EpisodicTurn>,
+    user_prompt: Text,
+    heuristics: List<ProceduralHeuristic>,
+    experiences: List<Experience>,
+    cfg: AssemblerConfig
+) -> Text {
+    let input_budget = budget_input_tokens(cfg.budget);
+    let prefix = render_prefix(system_manifest);
+    let reserve = cfg.prompt_reserve_tokens;
+    if reserve > input_budget - prefix.tokens {
+        reserve = input_budget - prefix.tokens;
+    }
+    if reserve < 0 {
+        reserve = 0;
+    }
+    let subgraph_budget = cfg.budget.subgraph_tokens;
+    let remaining_subgraph = input_budget - prefix.tokens - reserve;
+    if remaining_subgraph < 0 {
+        remaining_subgraph = 0;
+    }
+    if subgraph_budget > remaining_subgraph {
+        subgraph_budget = remaining_subgraph;
+    }
+    let subgraph = render_subgraph(activated_subgraph, subgraph_budget, heuristics, experiences);
+    let buffer_budget = cfg.budget.buffer_tokens - reserve;
+    if buffer_budget < 0 {
+        buffer_budget = 0;
+    }
+    let remaining_buffer = input_budget - prefix.tokens - subgraph.tokens - reserve;
+    if remaining_buffer < 0 {
+        remaining_buffer = 0;
+    }
+    if buffer_budget > remaining_buffer {
+        buffer_budget = remaining_buffer;
+    }
+    let buffer = render_buffer(episodic_turns, buffer_budget);
+    let prompt_budget = input_budget - prefix.tokens - subgraph.tokens - buffer_budget;
+    if prompt_budget < 0 {
+        prompt_budget = 0;
+    }
+    let prompt = render_prompt(user_prompt, prompt_budget);
+    // Stable chronological Zone 3 before dynamic Zone 2 keeps both Zone 1 and
+    // the conversation history resident in the GPU KV prefix cache.
+    return std::text::join([prefix.text, buffer.text, subgraph.text, prompt.text], "\n");
+}
+
+fn extract_zone(prompt: Text, zone: Integer) -> Text {
+    let out = "";
+    if zone >= 1 && zone <= 4 {
+        let start_marker = zone_marker(zone);
+        let end_marker = zone_end_marker(zone);
+        match std::text::index_of(prompt, start_marker) {
+            case Ok(start_at): {
+                match std::text::index_of_from(prompt, end_marker, start_at) {
+                    case Ok(end_at): {
+                        out = std::text::slice(prompt, start_at, end_at + std::text::length(end_marker));
+                    }
+                    case Error(_): {
+                        out = std::text::slice(prompt, start_at, std::text::length(prompt));
+                    }
+                }
+            }
+            case Error(_): { out = ""; }
+        }
+    }
+    return out;
+}
+
+fn prefix_digest(prompt: Text) -> Text {
+    return std::crypto::sha256(extract_zone(prompt, 1));
+}
+
+fn validate_budget(full_prompt: Text, budget: ZoneBudget, strict: Boolean) -> Result<ZoneCounts, Text> {
+    let zone1 = count_tokens(extract_zone(full_prompt, 1));
+    let zone2 = count_tokens(extract_zone(full_prompt, 2));
+    let zone3 = count_tokens(extract_zone(full_prompt, 3));
+    let zone4 = count_tokens(extract_zone(full_prompt, 4));
+    let total = zone1 + zone2 + zone3 + zone4;
+    let input_budget = budget_input_tokens(budget);
+    let within = total <= input_budget;
+    let counts = record ZoneCounts {
+        zone1_tokens: zone1,
+        zone2_tokens: zone2,
+        zone3_tokens: zone3,
+        zone4_tokens: zone4,
+        total_tokens: total,
+        input_budget_tokens: input_budget,
+        generation_headroom_tokens: budget.headroom_tokens,
+        total_budget_tokens: budget_total_tokens(budget),
+        within_budget: within,
+    };
+    let out: Result<ZoneCounts, Text> = Ok(counts);
+    if strict && !within {
+        out = Error("context of " + std::text::from_int(total)
+            + " tokens exceeds the input budget of " + std::text::from_int(input_budget) + " tokens");
+    }
+    return out;
+}
+
+// Reused RRF contract constant (stack.hl) for focus ranking compatibility.
+fn focus_rrf_k() -> Real {
+    return DEFAULT_RRF_K;
+}
+
+// ---------------------------------------------------------------------------
+// Pure tests
+// ---------------------------------------------------------------------------
+
+fn sample_manifest() -> Text {
+    return "SYNAP OPERATING PROTOCOL v2\nIdentity: deterministic test manifest.\n";
+}
+
+fn sample_node(id: Text, name: Text, state: Text, score: Real, hops: Integer, penalty: Real) -> ActivatedNode {
+    return record ActivatedNode {
+        id: id,
+        node_id: id,
+        name: name,
+        state: state,
+        score: score,
+        penalty: penalty,
+        hops: hops,
+    };
+}
+
+fn sample_row(id: Text, name: Text, domain: Text, state: Text, score: Real, hops: Integer, penalty: Real) -> SubgraphRow {
+    return record SubgraphRow {
+        node: sample_node(id, name, state, score, hops, penalty),
+        domain: domain,
+        rationale: "",
+    };
+}
+
+fn sample_turn(turn_role: Text, content: Text, q: Integer, timestamp: Integer) -> EpisodicTurn {
+    return record EpisodicTurn {
+        turn_role: turn_role,
+        content: content,
+        tokens: 0,
+        question_index: q,
+        timestamp: timestamp,
+    };
+}
+
+fn sample_experience() -> Experience {
+    return record Experience {
+        trigger: "build failed",
+        avoid: "re-run the same search",
+        action: "reformulate the query",
+        lesson: "distill keywords first",
+        confidence: 0.875,
+    };
+}
+
+fn sample_heuristic(active: Boolean) -> ProceduralHeuristic {
+    let state = STATE_ACTIVE;
+    let reward = 0.9;
+    let penalty = 0.1;
+    if !active {
+        state = STATE_FAILED_DEAD_END;
+        reward = 0.2;
+        penalty = 2.5;
+    }
+    return record ProceduralHeuristic {
+        id: "rec-1",
+        name: "Query distillation",
+        guidelines: "Use 3-5 keywords.",
+        state: state,
+        reward_weight: reward,
+        penalty_weight: penalty,
+    };
+}
+
+fn test_count_tokens_matches_heuristic_contract() -> Boolean {
+    return count_tokens("") == 0
+        && count_tokens("hello world") == 4
+        && count_tokens("hi, there!") == 5
+        && count_tokens("abcdefgh") == 2
+        && count_tokens("a\nb\tc") == 3;
+}
+
+fn test_format_fixed_pads_and_rounds() -> Boolean {
+    return format_fixed(0.5, 2) == "0.50"
+        && format_fixed(2.0, 2) == "2.00"
+        && format_fixed(-1.25, 2) == "-1.25"
+        && format_fixed(0.1234, 3) == "0.123"
+        && format_fixed(1.9999, 2) == "2.00";
+}
+
+fn test_render_prefix_is_deterministic_and_marked() -> Boolean {
+    let manifest = sample_manifest();
+    let first = render_prefix(manifest);
+    let second = render_prefix(manifest);
+    return first.text == second.text
+        && first.tokens == second.tokens
+        && std::text::starts_with(first.text, ZONE1_MARKER)
+        && std::text::contains(first.text, zone_end_marker(1));
+}
+
+fn test_prefix_invariance_across_zones_2_3_4() -> Boolean {
+    let cfg = default_assembler_config();
+    let manifest = sample_manifest();
+    let rows_a: List<SubgraphRow> = [
+        sample_row("a", "Alpha", "tech", STATE_ACTIVE, 0.9, 1, 1.0),
+    ];
+    let rows_b: List<SubgraphRow> = [
+        sample_row("b", "Beta", "science", STATE_FAILED_DEAD_END, 0.3, 2, 2.5),
+        sample_row("c", "Gamma", "tech", STATE_ACTIVE, 0.7, 0, 1.0),
+    ];
+    let turns_a: List<EpisodicTurn> = [sample_turn("USER", "first question", 1, 10)];
+    let turns_b: List<EpisodicTurn> = [
+        sample_turn("USER", "different question", 7, 20),
+        sample_turn("ASSISTANT", "different answer", 0, 21),
+    ];
+    let heuristics_a: List<ProceduralHeuristic> = [sample_heuristic(true)];
+    let heuristics_b: List<ProceduralHeuristic> = [sample_heuristic(false)];
+    let experiences_a: List<Experience> = [sample_experience()];
+    let experiences_b: List<Experience> = [];
+    let prompt_a = assemble_context(
+        manifest, rows_a, turns_a, "prompt one", heuristics_a, experiences_a, cfg
+    );
+    let prompt_b = assemble_context(
+        manifest, rows_b, turns_b, "different prompt", heuristics_b, experiences_b, cfg
+    );
+    let zone1_a = extract_zone(prompt_a, 1);
+    let zone1_b = extract_zone(prompt_b, 1);
+    let digest_a = prefix_digest(prompt_a);
+    let digest_b = prefix_digest(prompt_b);
+    return zone1_a == zone1_b
+        && digest_a == digest_b
+        && digest_a == std::crypto::sha256(zone1_a)
+        && std::text::starts_with(prompt_a, zone1_a)
+        && std::text::starts_with(prompt_b, zone1_b);
+}
+
+fn test_assemble_orders_stable_zones_before_dynamic() -> Boolean {
+    let cfg = default_assembler_config();
+    let rows: List<SubgraphRow> = [
+        sample_row("a", "Alpha", "tech", STATE_ACTIVE, 0.9, 1, 1.0),
+    ];
+    let turns: List<EpisodicTurn> = [sample_turn("USER", "hello", 1, 10)];
+    let heuristics: List<ProceduralHeuristic> = [];
+    let experiences: List<Experience> = [];
+    let prompt = assemble_context(
+        sample_manifest(), rows, turns, "current", heuristics, experiences, cfg
+    );
+    let i1 = -1;
+    let i2 = -1;
+    let i3 = -1;
+    let i4 = -1;
+    match std::text::index_of(prompt, ZONE1_MARKER) {
+        case Ok(v): { i1 = v; }
+        case Error(_): { i1 = -1; }
+    }
+    match std::text::index_of(prompt, ZONE2_MARKER) {
+        case Ok(v): { i2 = v; }
+        case Error(_): { i2 = -1; }
+    }
+    match std::text::index_of(prompt, ZONE3_MARKER) {
+        case Ok(v): { i3 = v; }
+        case Error(_): { i3 = -1; }
+    }
+    match std::text::index_of(prompt, ZONE4_MARKER) {
+        case Ok(v): { i4 = v; }
+        case Error(_): { i4 = -1; }
+    }
+    return i1 == 0 && i3 > i1 && i2 > i3 && i4 > i2;
+}
+
+fn test_subgraph_sorts_by_hops_score_id_and_marks_dead_ends() -> Boolean {
+    let rows: List<SubgraphRow> = [
+        record SubgraphRow {
+            node: sample_node("z", "Zeta", STATE_ACTIVE, 0.5, 1, 1.0),
+            domain: "tech",
+            rationale: "",
+        },
+        sample_row("b", "Beta", "tech", STATE_ACTIVE, 0.5, 1, 1.0),
+        sample_row("a", "Alpha", "tech", STATE_ACTIVE, 0.9, 0, 1.0),
+        record SubgraphRow {
+            node: sample_node("dead", "Dead Path", STATE_FAILED_DEAD_END, 0.0, 2, 2.5),
+            domain: "failure",
+            rationale: "proved empty",
+        },
+    ];
+    let heuristics: List<ProceduralHeuristic> = [];
+    let experiences: List<Experience> = [];
+    let rendered = render_subgraph(rows, 8192, heuristics, experiences);
+    let a_at = -1;
+    let b_at = -1;
+    let z_at = -1;
+    let dead_at = -1;
+    let dead_block_at = -1;
+    let table_at = -1;
+    match std::text::index_of(rendered.text, "| `a` |") {
+        case Ok(v): { a_at = v; }
+        case Error(_): { a_at = -1; }
+    }
+    match std::text::index_of(rendered.text, "| `b` |") {
+        case Ok(v): { b_at = v; }
+        case Error(_): { b_at = -1; }
+    }
+    match std::text::index_of(rendered.text, "| `z` |") {
+        case Ok(v): { z_at = v; }
+        case Error(_): { z_at = -1; }
+    }
+    match std::text::index_of(rendered.text, "| `dead` |") {
+        case Ok(v): { dead_at = v; }
+        case Error(_): { dead_at = -1; }
+    }
+    match std::text::index_of(rendered.text, DEAD_END_HEADING) {
+        case Ok(v): { dead_block_at = v; }
+        case Error(_): { dead_block_at = -1; }
+    }
+    match std::text::index_of(rendered.text, "| Concept |") {
+        case Ok(v): { table_at = v; }
+        case Error(_): { table_at = -1; }
+    }
+    return rendered.omitted == 0
+        && table_at > 0
+        && a_at > table_at
+        && a_at < b_at
+        && b_at < z_at
+        && dead_block_at > 0
+        && dead_block_at < table_at
+        && dead_at > table_at
+        && std::text::contains(rendered.text, DEAD_END_MARKER)
+        && std::text::contains(rendered.text, "Reason: proved empty");
+}
+
+fn test_subgraph_truncates_tail_deterministically() -> Boolean {
+    let rows: List<SubgraphRow> = [
+        sample_row("a", "Alpha", "tech", STATE_ACTIVE, 0.9, 1, 1.0),
+        sample_row("b", "Beta", "tech", STATE_ACTIVE, 0.8, 1, 1.0),
+        sample_row("c", "Gamma", "tech", STATE_ACTIVE, 0.7, 1, 1.0),
+        sample_row("d", "Delta", "tech", STATE_ACTIVE, 0.6, 1, 1.0),
+    ];
+    let heuristics: List<ProceduralHeuristic> = [];
+    let experiences: List<Experience> = [];
+    let full = render_subgraph(rows, 8192, heuristics, experiences);
+    let tight_budget = 90;
+    let tight = render_subgraph(rows, tight_budget, heuristics, experiences);
+    return full.omitted == 0
+        && tight.omitted > 0
+        && std::list::len(rows) == 4
+        && tight.tokens <= tight_budget
+        && std::text::contains(tight.text, "| `a` |")
+        && !std::text::contains(tight.text, "| `d` |");
+}
+
+fn test_render_experience_directive_formats_confidence() -> Boolean {
+    let directive = render_experience_directive(sample_experience());
+    let fallback = render_experience_directive(record Experience {
+        trigger: "",
+        avoid: "",
+        action: "",
+        lesson: "",
+        confidence: 0.0,
+    });
+    return std::text::contains(directive, "«re-run the same search»")
+        && std::text::contains(directive, "se recomienda «reformulate the query»")
+        && std::text::contains(directive, "Confianza: 0.88.")
+        && std::text::contains(fallback, "«la via anterior»")
+        && std::text::contains(fallback, "se recomienda «la leccion aprendida»")
+        && std::text::contains(fallback, "Confianza: 0.00.");
+}
+
+fn test_render_buffer_indexes_user_ordinals() -> Boolean {
+    let turns: List<EpisodicTurn> = [
+        sample_turn("USER", "first", 1, 10),
+        sample_turn("ASSISTANT", "reply", 5, 11),
+        sample_turn("TOOL", "observation", 6, 12),
+        sample_turn("USER", "second", 2, 13),
+    ];
+    let rendered = render_buffer(turns, 10000);
+    return rendered.dropped == 0
+        && std::text::contains(rendered.text, QUESTION_INDEX_LEGEND)
+        && std::text::contains(rendered.text, "[USER q=1] first")
+        && std::text::contains(rendered.text, "[ASSISTANT] reply")
+        && std::text::contains(rendered.text, "[TOOL] observation")
+        && std::text::contains(rendered.text, "[USER q=2] second")
+        && !std::text::contains(rendered.text, "[ASSISTANT q=")
+        && !std::text::contains(rendered.text, "[TOOL q=");
+}
+
+fn test_render_buffer_empty_and_budget_drops() -> Boolean {
+    let empty: List<EpisodicTurn> = [];
+    let empty_render = render_buffer(empty, 100);
+    let turns: List<EpisodicTurn> = [
+        sample_turn("USER", "this turn is much too large for the tiny budget allowed here", 1, 10),
+        sample_turn("USER", "ok", 2, 11),
+    ];
+    let tight = render_buffer(turns, 20);
+    return std::text::contains(empty_render.text, "[SYSTEM] (rolling buffer empty)")
+        && tight.dropped == 1
+        && std::text::contains(tight.text, "[USER q=2] ok")
+        && !std::text::contains(tight.text, "much too large");
+}
+
+fn test_render_prompt_truncates_to_budget() -> Boolean {
+    let long_prompt = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda mu";
+    let rendered = render_prompt(long_prompt, 12);
+    return rendered.tokens <= 12 + ZONE_MARKER_TOKENS
+        && std::text::starts_with(rendered.text, ZONE4_MARKER)
+        && std::text::contains(rendered.text, zone_end_marker(4));
+}
+
+fn test_rerank_turns_preserves_small_buffers_chronologically() -> Boolean {
+    let turns: List<EpisodicTurn> = [
+        sample_turn("USER", "second", 2, 20),
+        sample_turn("USER", "first", 1, 10),
+    ];
+    let ordered = rerank_turns("first", turns);
+    let first = std::list::get(ordered, 0);
+    let second = std::list::get(ordered, 1);
+    return std::list::len(ordered) == 2
+        && first.content == "first"
+        && second.content == "second";
+}
+
+fn test_rerank_turns_focuses_large_buffers() -> Boolean {
+    let turns: List<EpisodicTurn> = [];
+    let i = 0;
+    while i < 60 {
+        let content = "generic chatter number " + std::text::from_int(i);
+        if i == 3 {
+            content = "the quantum annealing prototype calibration";
+        }
+        std::list::push(turns, sample_turn("USER", content, i + 1, i));
+        i = i + 1;
+    }
+    let selected = rerank_turns("quantum annealing calibration", turns);
+    let count = std::list::len(selected);
+    let has_relevant = false;
+    let has_recent = false;
+    let chronological = true;
+    let previous = -999;
+    for turn in selected {
+        if std::text::contains(turn.content, "quantum annealing") {
+            has_relevant = true;
+        }
+        if std::text::contains(turn.content, "number 59") {
+            has_recent = true;
+        }
+        if turn.timestamp < previous {
+            chronological = false;
+        }
+        previous = turn.timestamp;
+    }
+    return count == 50 && has_relevant && has_recent && chronological && std::list::len(turns) == 60;
+}
+
+fn test_validate_budget_reports_zones_and_fails_closed() -> Boolean {
+    let cfg = default_assembler_config();
+    let rows: List<SubgraphRow> = [];
+    let turns: List<EpisodicTurn> = [];
+    let heuristics: List<ProceduralHeuristic> = [];
+    let experiences: List<Experience> = [];
+    let prompt = assemble_context(
+        sample_manifest(), rows, turns, "hello", heuristics, experiences, cfg
+    );
+    let ok = false;
+    match validate_budget(prompt, cfg.budget, true) {
+        case Ok(counts): {
+            ok = counts.within_budget
+                && counts.total_tokens <= counts.input_budget_tokens
+                && counts.zone1_tokens > 0
+                && counts.zone2_tokens > 0
+                && counts.zone3_tokens > 0
+                && counts.zone4_tokens > 0
+                && counts.total_budget_tokens == 32000;
+        }
+        case Error(_): { ok = false; }
+    }
+    let tiny_budget = record ZoneBudget {
+        prefix_tokens: 8,
+        subgraph_tokens: 8,
+        buffer_tokens: 8,
+        headroom_tokens: 8,
+    };
+    let rejected = false;
+    match validate_budget(prompt, tiny_budget, true) {
+        case Ok(_): { rejected = false; }
+        case Error(_): { rejected = true; }
+    }
+    let non_strict_ok = false;
+    match validate_budget(prompt, tiny_budget, false) {
+        case Ok(counts): { non_strict_ok = !counts.within_budget; }
+        case Error(_): { non_strict_ok = false; }
+    }
+    return ok && rejected && non_strict_ok;
+}
+
+fn test_budget_validation_rejects_negative_and_reuses_graph_constant() -> Boolean {
+    let bad = record ZoneBudget {
+        prefix_tokens: -1,
+        subgraph_tokens: 0,
+        buffer_tokens: 0,
+        headroom_tokens: 0,
+    };
+    let rejected = false;
+    match validate_zone_budget(bad) {
+        case Ok(_): { rejected = false; }
+        case Error(_): { rejected = true; }
+    }
+    let valid = false;
+    match validate_zone_budget(default_zone_budget()) {
+        case Ok(v): { valid = v; }
+        case Error(_): { valid = false; }
+    }
+    return rejected && valid
+        && DEFAULT_MAX_HOPS == 2
+        && focus_rrf_k() == 60.0;
+}

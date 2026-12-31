@@ -1,0 +1,238 @@
+// vector.hl — dense vector math and top-k cosine selection.
+//
+// Mirrors the ranking/cosine contract of src/storage/vector_index.py:
+// similarity is clamped to [-1, 1], dimension mismatches are hard errors and
+// ties resolve deterministically (descending score, ascending index).
+
+struct VectorMatch {
+    index: Integer,
+    score: Real,
+}
+
+fn dimension_mismatch(expected: Integer, got: Integer) -> Text {
+    return "dimension mismatch: expected " + std::text::from_int(expected)
+        + " got " + std::text::from_int(got);
+}
+
+fn l2_norm(vector: List<Real>) -> Real {
+    return std::vector::norm(vector);
+}
+
+fn clamp_similarity(value: Real) -> Real {
+    let out = value;
+    if out < -1.0 {
+        out = -1.0;
+    } else if out > 1.0 {
+        out = 1.0;
+    }
+    return out;
+}
+
+fn dot(left: List<Real>, right: List<Real>) -> Result<Real, Text> {
+    let out: Result<Real, Text> = Ok(0.0);
+    if std::list::len(left) != std::list::len(right) {
+        out = Error(dimension_mismatch(std::list::len(left), std::list::len(right)));
+    } else {
+        out = Ok(std::vector::dot(left, right));
+    }
+    return out;
+}
+
+fn normalize(vector: List<Real>) -> Result<List<Real>, Text> {
+    let norm = std::vector::norm(vector);
+    let out: Result<List<Real>, Text> = Error("cannot normalize a zero-norm vector");
+    if norm > 0.0 {
+        out = Ok(std::vector::scale(vector, 1.0 / norm));
+    }
+    return out;
+}
+
+fn cosine_similarity(left: List<Real>, right: List<Real>) -> Result<Real, Text> {
+    let out: Result<Real, Text> = Ok(0.0);
+    if std::list::len(left) != std::list::len(right) {
+        out = Error(dimension_mismatch(std::list::len(left), std::list::len(right)));
+    } else {
+        let left_norm = std::vector::norm(left);
+        let right_norm = std::vector::norm(right);
+        if left_norm > 0.0 && right_norm > 0.0 {
+            let value = std::vector::dot(left, right) / (left_norm * right_norm);
+            out = Ok(clamp_similarity(value));
+        } else {
+            out = Ok(0.0);
+        }
+    }
+    return out;
+}
+
+// Rank vectors against a query by cosine similarity. Every vector is
+// dimension-checked; a mismatch fails the whole call. top_k <= 0 yields [].
+fn top_k(query: List<Real>, vectors: List<List<Real>>, top_k: Integer) -> Result<List<VectorMatch>, Text> {
+    let empty: List<VectorMatch> = [];
+    let out: Result<List<VectorMatch>, Text> = Ok(empty);
+    let count = std::list::len(vectors);
+    if count > 0 {
+        let matches: List<VectorMatch> = [];
+        let failed = false;
+        let i = 0;
+        while i < count && !failed {
+            match cosine_similarity(query, std::list::get(vectors, i)) {
+                case Ok(score): {
+                    std::list::push(matches, record VectorMatch { index: i, score: score });
+                }
+                case Error(reason): {
+                    failed = true;
+                    out = Error(reason);
+                }
+            }
+            i = i + 1;
+        }
+        if !failed {
+            let total = std::list::len(matches);
+            let a = 0;
+            while a < total {
+                let b = a + 1;
+                while b < total {
+                    let left = std::list::get(matches, a);
+                    let right = std::list::get(matches, b);
+                    let swap = false;
+                    if right.score > left.score {
+                        swap = true;
+                    } else if right.score == left.score && right.index < left.index {
+                        swap = true;
+                    }
+                    if swap {
+                        std::list::set(matches, a, right);
+                        std::list::set(matches, b, left);
+                    }
+                    b = b + 1;
+                }
+                a = a + 1;
+            }
+            let result: List<VectorMatch> = [];
+            if top_k > 0 {
+                let limit = total;
+                if top_k < total {
+                    limit = top_k;
+                }
+                let j = 0;
+                while j < limit {
+                    std::list::push(result, std::list::get(matches, j));
+                    j = j + 1;
+                }
+            }
+            out = Ok(result);
+        }
+    }
+    return out;
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_dot_product_and_dimension_error() -> Boolean {
+    let ok = false;
+    let rejected = false;
+    match dot([1.0, 2.0], [3.0, 4.0]) {
+        case Ok(value): { ok = value == 11.0; }
+        case Error(_): { ok = false; }
+    }
+    match dot([1.0, 2.0], [3.0]) {
+        case Ok(_): { rejected = false; }
+        case Error(reason): { rejected = std::text::contains(reason, "dimension mismatch"); }
+    }
+    return ok && rejected;
+}
+
+fn test_l2_norm_and_normalize() -> Boolean {
+    let norm = l2_norm([3.0, 4.0]);
+    let ok = false;
+    match normalize([3.0, 4.0]) {
+        case Ok(values): {
+            ok = std::list::len(values) == 2
+                && std::math::fabs(std::list::get(values, 0) - 0.6) < 1.0e-9
+                && std::math::fabs(std::list::get(values, 1) - 0.8) < 1.0e-9;
+        }
+        case Error(_): { ok = false; }
+    }
+    let zero_rejected = false;
+    match normalize([0.0, 0.0]) {
+        case Ok(_): { zero_rejected = false; }
+        case Error(_): { zero_rejected = true; }
+    }
+    return norm == 5.0 && ok && zero_rejected;
+}
+
+fn test_cosine_similarity_orthogonal_parallel_and_opposite() -> Boolean {
+    let orthogonal = false;
+    let parallel = false;
+    let opposite = false;
+    let mismatch = false;
+    match cosine_similarity([1.0, 0.0], [0.0, 1.0]) {
+        case Ok(value): { orthogonal = value == 0.0; }
+        case Error(_): { orthogonal = false; }
+    }
+    match cosine_similarity([1.0, 0.0], [2.0, 0.0]) {
+        case Ok(value): { parallel = std::math::fabs(value - 1.0) < 1.0e-9; }
+        case Error(_): { parallel = false; }
+    }
+    match cosine_similarity([-1.0, 0.0], [1.0, 0.0]) {
+        case Ok(value): { opposite = std::math::fabs(value + 1.0) < 1.0e-9; }
+        case Error(_): { opposite = false; }
+    }
+    match cosine_similarity([1.0, 0.0], [1.0, 0.0, 0.0]) {
+        case Ok(_): { mismatch = false; }
+        case Error(reason): { mismatch = std::text::contains(reason, "dimension mismatch"); }
+    }
+    return orthogonal && parallel && opposite && mismatch;
+}
+
+fn test_cosine_similarity_zero_vector_is_zero() -> Boolean {
+    let out = false;
+    match cosine_similarity([0.0, 0.0], [1.0, 0.0]) {
+        case Ok(value): { out = value == 0.0; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_top_k_orders_and_truncates() -> Boolean {
+    let query = [1.0, 0.0];
+    let vectors = [[0.0, 1.0], [1.0, 0.0], [0.8, 0.6]];
+    let ok = false;
+    let top_two: List<VectorMatch> = [];
+    match top_k(query, vectors, 2) {
+        case Ok(matches): { top_two = matches; }
+        case Error(_): { top_two = []; }
+    }
+    if std::list::len(top_two) == 2 {
+        let first = std::list::get(top_two, 0);
+        let second = std::list::get(top_two, 1);
+        ok = first.index == 1 && std::math::fabs(first.score - 1.0) < 1.0e-9
+            && second.index == 2 && std::math::fabs(second.score - 0.8) < 1.0e-9;
+    }
+    return ok;
+}
+
+fn test_top_k_empty_limit_and_mismatch() -> Boolean {
+    let query = [1.0, 0.0];
+    let vectors = [[1.0, 0.0], [1.0, 0.0]];
+    let empty_ok = false;
+    let tie_ok = false;
+    let mismatch_ok = false;
+    match top_k(query, vectors, 0) {
+        case Ok(matches): { empty_ok = std::list::len(matches) == 0; }
+        case Error(_): { empty_ok = false; }
+    }
+    match top_k(query, vectors, 2) {
+        case Ok(matches): {
+            tie_ok = std::list::len(matches) == 2
+                && std::list::get(matches, 0).index == 0
+                && std::list::get(matches, 1).index == 1;
+        }
+        case Error(_): { tie_ok = false; }
+    }
+    match top_k(query, [[1.0, 0.0, 0.0]], 1) {
+        case Ok(_): { mismatch_ok = false; }
+        case Error(reason): { mismatch_ok = std::text::contains(reason, "dimension mismatch"); }
+    }
+    return empty_ok && tie_ok && mismatch_ok;
+}

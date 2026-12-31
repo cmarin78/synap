@@ -1,0 +1,580 @@
+// host_cli.hl — strict allowlisted diagnostic command validator for
+// src/mcp/tools/host_cli.py.
+//
+// Pure validation only: no process is ever spawned in this module. It mirrors
+// the src binary whitelist and blocked patterns and adds strict rejection of
+// shell metacharacters, path traversal, quotes and known-dangerous flags
+// (python -c/-m, git -c/--exec*, curl output/upload/POST, docker mutations,
+// ip mutations, env with arguments). Commands are tokenized on whitespace and
+// are meant to be executed with argv semantics, never through a shell.
+
+struct CommandPlan {
+    command: Text,
+    binary: Text,
+    argv: List<Text>,
+    timeout_sec: Real,
+}
+
+fn allowed_binaries() -> List<Text> {
+    return [
+        "cat",
+        "curl",
+        "df",
+        "docker",
+        "echo",
+        "env",
+        "free",
+        "git",
+        "grep",
+        "head",
+        "ip",
+        "ls",
+        "nvidia-smi",
+        "ps",
+        "pwd",
+        "pytest",
+        "python",
+        "python3",
+        "sleep",
+        "synap",
+        "tail",
+        "uname",
+        "uptime",
+        "wc",
+        "which",
+        "whoami",
+    ];
+}
+
+fn blocked_patterns() -> List<Text> {
+    return [
+        "rm ",
+        "mkfs",
+        "dd ",
+        "shutdown",
+        "reboot",
+        "poweroff",
+        ":(){",
+        ">/dev/",
+        "kill -9 1",
+        "|",
+        ";",
+        "&",
+        "`",
+        "$(",
+    ];
+}
+
+fn shell_metachars() -> List<Text> {
+    return [
+        "|", ";", "&", "`", "$", ">", "<", "(", ")", "{", "}", "\"", "'", "\\",
+        "*", "?", "[", "]", "#", "~", "\n", "\r",
+    ];
+}
+
+fn default_timeout_sec() -> Real {
+    return 10.0;
+}
+
+fn max_timeout_sec() -> Real {
+    return 300.0;
+}
+
+fn max_output_chars() -> Integer {
+    return 32768;
+}
+
+fn list_contains(values: List<Text>, needle: Text) -> Boolean {
+    let found = false;
+    for value in values {
+        if value == needle {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn starts_with_any(value: Text, prefixes: List<Text>) -> Boolean {
+    let found = false;
+    for prefix in prefixes {
+        if std::text::starts_with(value, prefix) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn flag_matches(arg: Text, flag: Text) -> Boolean {
+    return arg == flag || std::text::starts_with(arg, flag + "=");
+}
+
+fn binary_basename(token: Text) -> Text {
+    let name = token;
+    if std::text::starts_with(name, "./") || std::text::starts_with(name, "/") {
+        name = std::regex::replace("^.*/", name, "");
+    }
+    return std::text::to_lower(name);
+}
+
+fn split_tokens(command: Text) -> List<Text> {
+    let normalized = std::text::trim(std::regex::replace("\\s+", command, " "));
+    let out: List<Text> = [];
+    if normalized != "" {
+        out = std::text::split(normalized, " ");
+    }
+    return out;
+}
+
+fn git_subcommands() -> List<Text> {
+    return [
+        "blame", "branch", "cat-file", "describe", "diff", "log", "ls-files",
+        "remote", "rev-list", "rev-parse", "show", "status", "tag",
+    ];
+}
+
+fn validate_git_args(args: List<Text>) -> Text {
+    let out = "";
+    let subcommand = "";
+    let forbidden = [
+        "-c", "--config", "--exec-path", "--exec", "--upload-pack",
+        "--receive-pack", "--git-dir", "--work-tree", "--ext-diff", "--no-index",
+    ];
+    let mutating = [
+        "-d", "-D", "-m", "-M", "-c", "-C", "-f", "--delete", "--move", "--copy",
+        "--force", "--annotate", "--sign", "--set-upstream-to",
+    ];
+    let remote_mutators = [
+        "add", "remove", "rm", "rename", "set-url", "set-head", "prune", "update",
+    ];
+    for arg in args {
+        if out == "" {
+            if list_contains(forbidden, arg)
+                || std::text::starts_with(arg, "--exec")
+                || std::text::starts_with(arg, "--output") {
+                out = "git flag is not allowed: " + arg;
+            } else if subcommand == "" {
+                if std::text::starts_with(arg, "-") {
+                    out = "git global flag is not allowed: " + arg;
+                } else if !list_contains(git_subcommands(), arg) {
+                    out = "git subcommand is not allowed: " + arg;
+                } else {
+                    subcommand = arg;
+                }
+            } else {
+                if (subcommand == "branch" || subcommand == "tag") && list_contains(mutating, arg) {
+                    out = "git " + subcommand + " flag is not allowed: " + arg;
+                } else if subcommand == "remote" && list_contains(remote_mutators, arg) {
+                    out = "git remote verb is not allowed: " + arg;
+                } else if subcommand == "tag" && arg == "-a" {
+                    out = "git tag flag is not allowed: " + arg;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn validate_python_args(args: List<Text>) -> Text {
+    let out = "";
+    let allowed_flags = ["-V", "--version", "-h", "--help"];
+    for arg in args {
+        if out == "" && !list_contains(allowed_flags, arg) {
+            out = "python only permits version/help flags: " + arg;
+        }
+    }
+    return out;
+}
+
+fn docker_subcommands() -> List<Text> {
+    return ["images", "info", "inspect", "logs", "network", "ps", "stats", "system", "version", "volume"];
+}
+
+fn validate_docker_args(args: List<Text>) -> Text {
+    let out = "";
+    if std::list::len(args) == 0 {
+        out = "docker requires a read-only subcommand";
+    } else {
+        let first = std::list::get(args, 0);
+        if first == "--version" || first == "-v" {
+            if std::list::len(args) > 1 {
+                out = "docker --version takes no arguments";
+            }
+        } else if !list_contains(docker_subcommands(), first) {
+            out = "docker subcommand is not allowed: " + first;
+        } else if first == "system" || first == "network" || first == "volume" {
+            if std::list::len(args) < 2 {
+                out = "docker " + first + " requires a read-only verb";
+            } else {
+                let verb = std::list::get(args, 1);
+                if !list_contains(["ls", "list", "df", "info", "inspect"], verb) {
+                    out = "docker " + first + " verb is not allowed: " + verb;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn curl_forbidden_long_flags() -> List<Text> {
+    return [
+        "--output", "--output-document", "--remote-name", "--upload-file",
+        "--data", "--data-raw", "--data-binary", "--data-urlencode", "--form",
+        "--request", "--config", "--json", "--cookie-jar", "--dump-header",
+    ];
+}
+
+fn is_curl_forbidden_short_bundle(arg: Text) -> Boolean {
+    let bad = false;
+    if std::text::starts_with(arg, "-") && !std::text::starts_with(arg, "--") {
+        for ch in ["o", "O", "T", "d", "F", "X", "K"] {
+            if std::text::contains(arg, ch) {
+                bad = true;
+            }
+        }
+    }
+    return bad;
+}
+
+fn validate_curl_args(args: List<Text>) -> Text {
+    let out = "";
+    for arg in args {
+        if out == "" {
+            if std::text::starts_with(arg, "--") {
+                for flag in curl_forbidden_long_flags() {
+                    if out == "" && flag_matches(arg, flag) {
+                        out = "curl flag is not allowed: " + flag;
+                    }
+                }
+            } else if is_curl_forbidden_short_bundle(arg) {
+                out = "curl flag is not allowed: " + arg;
+            }
+        }
+    }
+    return out;
+}
+
+fn validate_ip_args(args: List<Text>) -> Text {
+    let out = "";
+    let mutators = [
+        "add", "change", "replace", "del", "delete", "flush", "append",
+        "prepend", "set", "restore", "save", "exec", "batch",
+    ];
+    for arg in args {
+        if out == "" && list_contains(mutators, arg) {
+            out = "ip mutating verb is not allowed: " + arg;
+        }
+    }
+    return out;
+}
+
+fn validate_sleep_args(args: List<Text>) -> Text {
+    let out = "";
+    if std::list::len(args) != 1 {
+        out = "sleep requires exactly one duration";
+    } else {
+        let arg = std::list::get(args, 0);
+        if !std::regex::is_match("^[0-9]+(\\.[0-9]+)?$", arg) {
+            out = "sleep duration is not a number: " + arg;
+        }
+    }
+    return out;
+}
+
+fn validate_args(binary: Text, args: List<Text>) -> Text {
+    let out = "";
+    if binary == "git" {
+        out = validate_git_args(args);
+    } else if binary == "python" || binary == "python3" {
+        out = validate_python_args(args);
+    } else if binary == "docker" {
+        out = validate_docker_args(args);
+    } else if binary == "curl" {
+        out = validate_curl_args(args);
+    } else if binary == "ip" {
+        out = validate_ip_args(args);
+    } else if binary == "sleep" {
+        out = validate_sleep_args(args);
+    } else if binary == "env" {
+        if std::list::len(args) > 0 {
+            out = "env arguments can execute programs";
+        }
+    }
+    return out;
+}
+
+fn validate_command_with_timeout(command: Text, timeout_sec: Real) -> Result<CommandPlan, Text> {
+    if timeout_sec <= 0.0 {
+        return Error("timeout must be positive");
+    }
+    if timeout_sec > max_timeout_sec() {
+        return Error("timeout exceeds maximum of " + std::text::from_real(max_timeout_sec()) + " seconds");
+    }
+    let clean = std::text::trim(command);
+    if clean == "" {
+        return Error("command cannot be empty");
+    }
+    if std::text::contains(clean, "\n") || std::text::contains(clean, "\r") {
+        return Error("Security boundary violation: command contains a control newline");
+    }
+    let lowered = std::text::to_lower(clean);
+    let hit = "";
+    for pattern in blocked_patterns() {
+        if hit == "" && std::text::contains(lowered, pattern) {
+            hit = pattern;
+        }
+    }
+    if hit != "" {
+        return Error("Security boundary violation: command contains prohibited pattern '" + hit + "'");
+    }
+    let meta = "";
+    for ch in shell_metachars() {
+        if meta == "" && std::text::contains(clean, ch) {
+            meta = ch;
+        }
+    }
+    if meta != "" {
+        return Error("Security boundary violation: command contains shell metacharacter '" + meta + "'");
+    }
+    if std::text::contains(clean, "..") {
+        return Error("Security boundary violation: path traversal is not allowed");
+    }
+    let tokens = split_tokens(clean);
+    if std::list::len(tokens) == 0 {
+        return Error("command cannot be empty");
+    }
+    let binary = binary_basename(std::list::get(tokens, 0));
+    if !list_contains(allowed_binaries(), binary) {
+        return Error(
+            "Security boundary: '" + binary + "' is not in the allowed diagnostic whitelist: "
+                + std::text::join(allowed_binaries(), ", ")
+        );
+    }
+    let args: List<Text> = [];
+    let i = 1;
+    while i < std::list::len(tokens) {
+        std::list::push(args, std::list::get(tokens, i));
+        i = i + 1;
+    }
+    let reason = validate_args(binary, args);
+    if reason != "" {
+        return Error("Security boundary: " + reason);
+    }
+    return Ok(record CommandPlan {
+        command: clean,
+        binary: binary,
+        argv: tokens,
+        timeout_sec: timeout_sec,
+    });
+}
+
+fn validate_command(command: Text) -> Result<CommandPlan, Text> {
+    return validate_command_with_timeout(command, default_timeout_sec());
+}
+
+fn truncate_output_to(text: Text, limit: Integer) -> Text {
+    let cap = limit;
+    if cap < 0 {
+        cap = 0;
+    }
+    let out = text;
+    if std::text::length(out) > cap {
+        out = std::text::slice(out, 0, cap);
+    }
+    return out;
+}
+
+fn truncate_output(text: Text) -> Text {
+    return truncate_output_to(text, max_output_chars());
+}
+
+fn output_truncated(text: Text) -> Boolean {
+    return std::text::length(text) > max_output_chars();
+}
+
+// -- unit tests ------------------------------------------------------------
+
+fn test_allowlist_contract() -> Boolean {
+    let allowed = allowed_binaries();
+    return std::list::len(allowed) == 26
+        && list_contains(allowed, "git")
+        && list_contains(allowed, "nvidia-smi")
+        && list_contains(allowed, "python3")
+        && !list_contains(allowed, "find")
+        && !list_contains(allowed, "sh")
+        && list_contains(blocked_patterns(), "rm ")
+        && default_timeout_sec() == 10.0
+        && max_output_chars() == 32768;
+}
+
+fn test_accepts_diagnostic_commands() -> Boolean {
+    let git = match validate_command("  git   status  ") {
+        case Ok(plan): {
+            plan.binary == "git"
+                && plan.command == "git   status"
+                && std::text::join(plan.argv, ",") == "git,status"
+                && plan.timeout_sec == 10.0;
+        }
+        case Error(_): false;
+    };
+    let absolute = match validate_command("/usr/bin/uname -a") {
+        case Ok(plan): plan.binary == "uname" && std::list::len(plan.argv) == 2;
+        case Error(_): false;
+    };
+    let relative = match validate_command("./git log --oneline -5") {
+        case Ok(plan): plan.binary == "git" && std::list::len(plan.argv) == 4;
+        case Error(_): false;
+    };
+    let accepted = true;
+    for command in [
+        "df -h",
+        "free -m",
+        "docker ps -a",
+        "docker system df",
+        "docker network ls",
+        "curl -s https://example.com/api",
+        "curl -sS -I https://example.com",
+        "git diff --stat",
+        "git branch -a",
+        "git remote -v",
+        "git tag -l",
+        "python3 --version",
+        "pytest -q",
+        "ip addr show",
+        "echo hello world",
+        "nvidia-smi --query-gpu=name --format=csv",
+        "sleep 1.5",
+        "tail -n 20 log.txt",
+    ] {
+        match validate_command(command) {
+            case Ok(_): { }
+            case Error(_): { accepted = false; }
+        }
+    }
+    return git && absolute && relative && accepted;
+}
+
+fn test_rejects_metacharacters_traversal_and_binaries() -> Boolean {
+    let rejected = true;
+    for command in [
+        "",
+        "   ",
+        "rm -rf /",
+        "ls; whoami",
+        "ls && pwd",
+        "cat x | head",
+        "echo $(whoami)",
+        "echo `id`",
+        "ls > out.txt",
+        "git status\nwhoami",
+        "cat ../../etc/passwd",
+        "cat a\\b",
+        "cat /tmp/../etc/passwd",
+        "ls \"quoted\"",
+        "echo 'quoted'",
+        "unknowncmd --version",
+        "/bin/sh -c id",
+        "foo/git status",
+        "find . -name x",
+    ] {
+        match validate_command(command) {
+            case Ok(_): { rejected = false; }
+            case Error(_): { }
+        }
+    }
+    let empty_message = match validate_command("") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let whitelist_message = match validate_command("find .") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    return rejected
+        && empty_message == "command cannot be empty"
+        && std::text::contains(whitelist_message, "not in the allowed diagnostic whitelist");
+}
+
+fn test_rejects_dangerous_flags() -> Boolean {
+    let rejected = true;
+    for command in [
+        "python3 -c print(1)",
+        "python -m http.server",
+        "git -c core.pager=cat log",
+        "git --exec-path log",
+        "git log --output=/tmp/x",
+        "git branch -D feature",
+        "git tag -a v1",
+        "git remote add origin https://example.com",
+        "curl -o /tmp/x https://example.com",
+        "curl -O https://example.com/file",
+        "curl -sSo /tmp/x https://example.com",
+        "curl -X POST https://example.com",
+        "curl --data x https://example.com",
+        "curl --request DELETE https://example.com",
+        "docker exec box sh",
+        "docker run alpine",
+        "docker system prune",
+        "docker network rm net",
+        "docker volume create vol",
+        "ip addr flush dev eth0",
+        "ip link set eth0 down",
+        "env whoami",
+        "sleep 1; id",
+        "sleep abc",
+    ] {
+        match validate_command(command) {
+            case Ok(_): { rejected = false; }
+            case Error(_): { }
+        }
+    }
+    let python_reason = match validate_command("python3 -c print") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let status_ok = match validate_command("git status -D") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    return rejected
+        && std::text::contains(python_reason, "python only permits version/help flags")
+        && status_ok;
+}
+
+fn test_rejects_traversal_message() -> Boolean {
+    let reason = match validate_command("cat ../secret.txt") {
+        case Ok(_): "";
+        case Error(message): message;
+    };
+    let timeout_zero = match validate_command_with_timeout("echo hi", 0.0) {
+        case Ok(_): "";
+        case Error(message): message;
+    };
+    let timeout_high = match validate_command_with_timeout("echo hi", 301.0) {
+        case Ok(_): "";
+        case Error(message): message;
+    };
+    let timeout_ok = match validate_command_with_timeout("echo hi", 2.5) {
+        case Ok(plan): plan.timeout_sec == 2.5;
+        case Error(_): false;
+    };
+    return std::text::contains(reason, "path traversal is not allowed")
+        && timeout_zero == "timeout must be positive"
+        && std::text::contains(timeout_high, "timeout exceeds maximum")
+        && timeout_ok;
+}
+
+fn test_output_truncation() -> Boolean {
+    let short = truncate_output_to("abcdef", 3);
+    let zero = truncate_output_to("abcdef", 0);
+    let negative = truncate_output_to("abcdef", -5);
+    let full = truncate_output_to("abcdef", 10);
+    let long = std::text::join(std::list::repeat(3300, "0123456789"), "");
+    let truncated = truncate_output(long);
+    return short == "abc"
+        && zero == ""
+        && negative == ""
+        && full == "abcdef"
+        && output_truncated(long)
+        && !output_truncated("short")
+        && std::text::length(truncated) == 32768;
+}

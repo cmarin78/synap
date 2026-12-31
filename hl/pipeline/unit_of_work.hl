@@ -1,0 +1,613 @@
+// unit_of_work.hl — pure staged transactional batch for one extraction unit.
+//
+// Mirrors the participant ordering of src/pipeline/unit_of_work.py:
+//   1. the WAL is durable first (append-only intent log);
+//   2. the graph batch commits as one unit (events + concepts + edges + dead ends);
+//   3. a failure before commit rolls the whole batch back.
+//
+// This module is a pure state machine: it never performs I/O. The caller owns
+// the WAL/graph/vector adapters and drives the three deterministic transitions
+// `OPEN -> WAL_DURABLE -> COMMITTED` or `OPEN/WAL_DURABLE -> ROLLED_BACK`.
+
+// NOTE (Helios v4.22.0): `import "../storage/types.hl"` is rejected with
+// "import path escapes the project root" because the project root of a
+// checked file is its own directory. The row shapes and fail-closed
+// validators below mirror hl/storage/types.hl verbatim so this module stays
+// pure and self-contained.
+
+const STATE_HYPOTHESIS: Text = "HYPOTHESIS";
+const STATE_ACTIVE: Text = "ACTIVE";
+const STATE_VALIDATED: Text = "VALIDATED";
+const STATE_FAILED_DEAD_END: Text = "FAILED_DEAD_END";
+const STATE_SUPERSEDED: Text = "SUPERSEDED";
+const DEAD_END_CLASS_DURABLE: Text = "durable";
+const DEAD_END_CLASS_ENVIRONMENTAL: Text = "environmental";
+
+struct EventRecord {
+    id: Text,
+    universe_id: Text,
+    turn_index: Integer,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+    norm_content: Text,
+}
+
+struct ConceptNode {
+    id: Text,
+    name: Text,
+    domain: Text,
+    state: Text,
+    embedding_id: Text,
+    created_at: Integer,
+    last_activated: Integer,
+    activation_score: Real,
+    penalty_weight: Real,
+    valid_from: Integer,
+    valid_until: Integer,
+    recorded_at: Integer,
+    dead_end_class: Text,
+    environment_fingerprint: Text,
+    revalidated_at: Integer,
+}
+
+struct CorrelationEdge {
+    source_id: Text,
+    target_id: Text,
+    weight: Real,
+    decay_lambda: Real,
+    last_co_activation: Integer,
+    co_occurrences: Integer,
+}
+
+struct DeadEndRecord {
+    concept_id: Text,
+    concept_name: Text,
+    penalty_weight: Real,
+    kind: Text,
+    env_fingerprint: Text,
+    recorded_at: Integer,
+    revalidated_at: Integer,
+}
+
+fn valid_concept_states() -> List<Text> {
+    return [STATE_HYPOTHESIS, STATE_ACTIVE, STATE_VALIDATED, STATE_FAILED_DEAD_END];
+}
+
+fn validate_event(rec: EventRecord) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("event id must not be empty");
+    } else if std::text::trim(rec.universe_id) == "" {
+        out = Error("event universe_id must not be empty");
+    } else if rec.turn_index < 0 {
+        out = Error("event turn_index must be >= 0");
+    } else if std::text::trim(rec.turn_role) == "" {
+        out = Error("event role must not be empty");
+    } else if rec.timestamp < 0 {
+        out = Error("event timestamp must be >= 0");
+    }
+    return out;
+}
+
+fn validate_concept_node(rec: ConceptNode) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    let state_ok = false;
+    for state in valid_concept_states() {
+        if rec.state == state {
+            state_ok = true;
+        }
+    }
+    if std::text::trim(rec.id) == "" {
+        out = Error("concept id must not be empty");
+    } else if std::text::trim(rec.name) == "" {
+        out = Error("concept name must not be empty");
+    } else if std::text::trim(rec.domain) == "" {
+        out = Error("concept domain must not be empty");
+    } else if !state_ok {
+        out = Error("unknown concept state: " + rec.state);
+    } else if rec.penalty_weight < 0.0 {
+        out = Error("concept penalty_weight must be >= 0");
+    } else if rec.activation_score < 0.0 {
+        out = Error("concept activation_score must be >= 0");
+    } else if rec.created_at < 0 || rec.last_activated < 0 {
+        out = Error("concept timestamps must be >= 0");
+    } else if rec.valid_from < 0 || rec.valid_until < 0 || rec.recorded_at < 0 {
+        out = Error("concept validity timestamps must be >= 0");
+    } else if rec.revalidated_at < 0 {
+        out = Error("concept revalidated_at must be >= 0");
+    } else if rec.dead_end_class != ""
+        && rec.dead_end_class != DEAD_END_CLASS_DURABLE
+        && rec.dead_end_class != DEAD_END_CLASS_ENVIRONMENTAL {
+        out = Error("invalid concept dead_end_class: " + rec.dead_end_class);
+    }
+    return out;
+}
+
+fn validate_correlation_edge(rec: CorrelationEdge) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.source_id) == "" {
+        out = Error("correlation source_id must not be empty");
+    } else if std::text::trim(rec.target_id) == "" {
+        out = Error("correlation target_id must not be empty");
+    } else if rec.source_id == rec.target_id {
+        out = Error("correlation edge must not be a self-loop");
+    } else if rec.weight < 0.0 {
+        out = Error("correlation weight must be >= 0");
+    } else if rec.decay_lambda < 0.0 {
+        out = Error("correlation decay_lambda must be >= 0");
+    } else if rec.last_co_activation < 0 {
+        out = Error("correlation last_co_activation must be >= 0");
+    } else if rec.co_occurrences < 0 {
+        out = Error("correlation co_occurrences must be >= 0");
+    }
+    return out;
+}
+
+fn validate_dead_end(rec: DeadEndRecord) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    let kind_ok = rec.kind == DEAD_END_CLASS_DURABLE || rec.kind == DEAD_END_CLASS_ENVIRONMENTAL;
+    if std::text::trim(rec.concept_id) == "" {
+        out = Error("dead-end concept_id must not be empty");
+    } else if rec.penalty_weight < 0.0 {
+        out = Error("dead-end penalty_weight must be >= 0");
+    } else if rec.recorded_at < 0 || rec.revalidated_at < 0 {
+        out = Error("dead-end timestamps must be >= 0");
+    } else if !kind_ok {
+        out = Error("invalid dead-end kind: " + rec.kind);
+    }
+    return out;
+}
+
+const UNIT_OPEN: Text = "OPEN";
+const UNIT_WAL_DURABLE: Text = "WAL_DURABLE";
+const UNIT_COMMITTED: Text = "COMMITTED";
+const UNIT_ROLLED_BACK: Text = "ROLLED_BACK";
+
+struct UnitOfWork {
+    universe_id: Text,
+    status: Text,
+    events: List<EventRecord>,
+    concepts: List<ConceptNode>,
+    edges: List<CorrelationEdge>,
+    dead_ends: List<DeadEndRecord>,
+    wal_durable: Boolean,
+}
+
+fn empty_events() -> List<EventRecord> {
+    let items: List<EventRecord> = [];
+    return items;
+}
+
+fn empty_concepts() -> List<ConceptNode> {
+    let items: List<ConceptNode> = [];
+    return items;
+}
+
+fn empty_edges() -> List<CorrelationEdge> {
+    let items: List<CorrelationEdge> = [];
+    return items;
+}
+
+fn empty_dead_ends() -> List<DeadEndRecord> {
+    let items: List<DeadEndRecord> = [];
+    return items;
+}
+
+fn unit_begin(universe_id: Text) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("universe_id must be a non-empty string");
+    if std::text::trim(universe_id) != "" {
+        out = Ok(record UnitOfWork {
+            universe_id: std::text::trim(universe_id),
+            status: UNIT_OPEN,
+            events: empty_events(),
+            concepts: empty_concepts(),
+            edges: empty_edges(),
+            dead_ends: empty_dead_ends(),
+            wal_durable: false,
+        });
+    }
+    return out;
+}
+
+fn unit_status(unit: UnitOfWork) -> Text {
+    return unit.status;
+}
+
+fn unit_is_active(unit: UnitOfWork) -> Boolean {
+    return unit.status == UNIT_OPEN || unit.status == UNIT_WAL_DURABLE;
+}
+
+fn unit_staged_total(unit: UnitOfWork) -> Integer {
+    return std::list::len(unit.events)
+        + std::list::len(unit.concepts)
+        + std::list::len(unit.edges)
+        + std::list::len(unit.dead_ends);
+}
+
+fn unit_has_event(unit: UnitOfWork, event_id: Text) -> Boolean {
+    let found = false;
+    for event in unit.events {
+        if event.id == event_id {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn unit_stage_event(unit: UnitOfWork, record_in: EventRecord) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("unit of work is not open for staging");
+    if unit.status == UNIT_OPEN {
+        match validate_event(record_in) {
+            case Ok(_): {
+                if unit_has_event(unit, record_in.id) {
+                    // Idempotent by event id: the WAL and graph are append/merge.
+                    out = Ok(unit);
+                } else {
+                    let events = std::list::slice(unit.events, 0, std::list::len(unit.events));
+                    std::list::push(events, record_in);
+                    out = Ok(record UnitOfWork {
+                        universe_id: unit.universe_id,
+                        status: unit.status,
+                        events: events,
+                        concepts: unit.concepts,
+                        edges: unit.edges,
+                        dead_ends: unit.dead_ends,
+                        wal_durable: unit.wal_durable,
+                    });
+                }
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn unit_stage_concept(unit: UnitOfWork, record_in: ConceptNode) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("unit of work is not open for staging");
+    if unit.status == UNIT_OPEN {
+        match validate_concept_node(record_in) {
+            case Ok(_): {
+                let concepts = std::list::slice(unit.concepts, 0, std::list::len(unit.concepts));
+                std::list::push(concepts, record_in);
+                out = Ok(record UnitOfWork {
+                    universe_id: unit.universe_id,
+                    status: unit.status,
+                    events: unit.events,
+                    concepts: concepts,
+                    edges: unit.edges,
+                    dead_ends: unit.dead_ends,
+                    wal_durable: unit.wal_durable,
+                });
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn unit_stage_edge(unit: UnitOfWork, record_in: CorrelationEdge) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("unit of work is not open for staging");
+    if unit.status == UNIT_OPEN {
+        match validate_correlation_edge(record_in) {
+            case Ok(_): {
+                let edges = std::list::slice(unit.edges, 0, std::list::len(unit.edges));
+                std::list::push(edges, record_in);
+                out = Ok(record UnitOfWork {
+                    universe_id: unit.universe_id,
+                    status: unit.status,
+                    events: unit.events,
+                    concepts: unit.concepts,
+                    edges: edges,
+                    dead_ends: unit.dead_ends,
+                    wal_durable: unit.wal_durable,
+                });
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn unit_stage_dead_end(unit: UnitOfWork, record_in: DeadEndRecord) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("unit of work is not open for staging");
+    if unit.status == UNIT_OPEN {
+        match validate_dead_end(record_in) {
+            case Ok(_): {
+                let dead_ends = std::list::slice(unit.dead_ends, 0, std::list::len(unit.dead_ends));
+                std::list::push(dead_ends, record_in);
+                out = Ok(record UnitOfWork {
+                    universe_id: unit.universe_id,
+                    status: unit.status,
+                    events: unit.events,
+                    concepts: unit.concepts,
+                    edges: unit.edges,
+                    dead_ends: dead_ends,
+                    wal_durable: unit.wal_durable,
+                });
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+// WAL intent is durable before the graph transaction may commit.
+fn unit_mark_wal_durable(unit: UnitOfWork) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("unit of work is not open: expected OPEN");
+    if unit.status == UNIT_OPEN {
+        out = Ok(record UnitOfWork {
+            universe_id: unit.universe_id,
+            status: UNIT_WAL_DURABLE,
+            events: unit.events,
+            concepts: unit.concepts,
+            edges: unit.edges,
+            dead_ends: unit.dead_ends,
+            wal_durable: true,
+        });
+    }
+    return out;
+}
+
+fn unit_commit(unit: UnitOfWork) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("WAL must be durable before the graph commit");
+    if unit.status == UNIT_COMMITTED {
+        out = Error("unit of work is already committed");
+    } else if unit.status == UNIT_ROLLED_BACK {
+        out = Error("unit of work was rolled back and cannot commit");
+    } else if unit.status == UNIT_WAL_DURABLE {
+        out = Ok(record UnitOfWork {
+            universe_id: unit.universe_id,
+            status: UNIT_COMMITTED,
+            events: unit.events,
+            concepts: unit.concepts,
+            edges: unit.edges,
+            dead_ends: unit.dead_ends,
+            wal_durable: unit.wal_durable,
+        });
+    }
+    return out;
+}
+
+// Rollback discards every staged write (graph batch and staged vectors).
+fn unit_rollback(unit: UnitOfWork) -> Result<UnitOfWork, Text> {
+    let out: Result<UnitOfWork, Text> = Error("a committed unit of work cannot be rolled back");
+    if unit.status == UNIT_OPEN || unit.status == UNIT_WAL_DURABLE {
+        out = Ok(record UnitOfWork {
+            universe_id: unit.universe_id,
+            status: UNIT_ROLLED_BACK,
+            events: empty_events(),
+            concepts: empty_concepts(),
+            edges: empty_edges(),
+            dead_ends: empty_dead_ends(),
+            wal_durable: false,
+        });
+    } else if unit.status == UNIT_ROLLED_BACK {
+        out = Ok(unit);
+    }
+    return out;
+}
+
+// -- fixtures --------------------------------------------------------------
+
+fn sample_event(event_id: Text) -> EventRecord {
+    return record EventRecord {
+        id: event_id,
+        universe_id: "u1",
+        turn_index: 0,
+        turn_role: "USER",
+        content: "hello",
+        timestamp: 1,
+        norm_content: "hello",
+    };
+}
+
+fn sample_concept() -> ConceptNode {
+    return record ConceptNode {
+        id: "c1",
+        name: "Concept One",
+        domain: "test",
+        state: STATE_ACTIVE,
+        embedding_id: "",
+        created_at: 1,
+        last_activated: 1,
+        activation_score: 0.0,
+        penalty_weight: 0.0,
+        valid_from: 1,
+        valid_until: 0,
+        recorded_at: 1,
+        dead_end_class: "",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+}
+
+fn sample_edge() -> CorrelationEdge {
+    return record CorrelationEdge {
+        source_id: "c1",
+        target_id: "c2",
+        weight: 0.5,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+}
+
+fn sample_dead_end() -> DeadEndRecord {
+    return record DeadEndRecord {
+        concept_id: "c1",
+        concept_name: "Concept One",
+        penalty_weight: 1.8,
+        kind: DEAD_END_CLASS_ENVIRONMENTAL,
+        env_fingerprint: "env-a",
+        recorded_at: 1,
+        revalidated_at: 0,
+    };
+}
+
+fn unit_ok(result: Result<UnitOfWork, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = true; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn unit_error(result: Result<UnitOfWork, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn unit_value(result: Result<UnitOfWork, Text>) -> UnitOfWork {
+    let out = record UnitOfWork {
+        universe_id: "",
+        status: "",
+        events: empty_events(),
+        concepts: empty_concepts(),
+        edges: empty_edges(),
+        dead_ends: empty_dead_ends(),
+        wal_durable: false,
+    };
+    match result {
+        case Ok(unit): { out = unit; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_unit_begin_rejects_empty_universe() -> Boolean {
+    return unit_error(unit_begin("")) && unit_error(unit_begin("   "));
+}
+
+fn test_unit_stage_and_commit_transitions() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let staged = unit_value(unit_stage_event(started, sample_event("e1")));
+    let with_concept = unit_value(unit_stage_concept(staged, sample_concept()));
+    let with_edge = unit_value(unit_stage_edge(with_concept, sample_edge()));
+    let with_dead = unit_value(unit_stage_dead_end(with_edge, sample_dead_end()));
+    let durable = unit_value(unit_mark_wal_durable(with_dead));
+    let committed = unit_value(unit_commit(durable));
+    return unit_status(started) == UNIT_OPEN
+        && !started.wal_durable
+        && unit_staged_total(with_dead) == 4
+        && unit_status(durable) == UNIT_WAL_DURABLE
+        && durable.wal_durable
+        && unit_status(committed) == UNIT_COMMITTED
+        && std::list::len(committed.events) == 1
+        && std::list::len(committed.concepts) == 1
+        && std::list::len(committed.edges) == 1
+        && std::list::len(committed.dead_ends) == 1;
+}
+
+fn test_unit_commit_requires_wal_durable() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let staged = unit_value(unit_stage_event(started, sample_event("e1")));
+    return unit_error(unit_commit(started))
+        && unit_error(unit_commit(staged))
+        && unit_is_active(staged);
+}
+
+fn test_unit_rollback_clears_staged_and_is_idempotent() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let staged = unit_value(unit_stage_event(started, sample_event("e1")));
+    let rolled = unit_value(unit_rollback(staged));
+    let again = unit_value(unit_rollback(rolled));
+    return unit_status(rolled) == UNIT_ROLLED_BACK
+        && unit_staged_total(rolled) == 0
+        && !rolled.wal_durable
+        && unit_status(again) == UNIT_ROLLED_BACK
+        && unit_error(unit_commit(rolled));
+}
+
+fn test_unit_rollback_after_wal_durable_blocks_commit() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let durable = unit_value(unit_mark_wal_durable(started));
+    let rolled = unit_value(unit_rollback(durable));
+    return unit_status(rolled) == UNIT_ROLLED_BACK
+        && !rolled.wal_durable
+        && unit_error(unit_commit(rolled));
+}
+
+fn test_unit_commit_is_terminal() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let durable = unit_value(unit_mark_wal_durable(started));
+    let committed = unit_value(unit_commit(durable));
+    return unit_error(unit_commit(committed))
+        && unit_error(unit_rollback(committed))
+        && unit_error(unit_mark_wal_durable(committed))
+        && unit_error(unit_stage_event(committed, sample_event("e2")));
+}
+
+fn test_unit_rejects_invalid_record_without_mutating() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let bad_event = record EventRecord {
+        id: "",
+        universe_id: "u1",
+        turn_index: 0,
+        turn_role: "USER",
+        content: "x",
+        timestamp: 1,
+        norm_content: "x",
+    };
+    let bad_edge = record CorrelationEdge {
+        source_id: "c1",
+        target_id: "c1",
+        weight: 0.5,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+    let bad_dead = record DeadEndRecord {
+        concept_id: "",
+        concept_name: "x",
+        penalty_weight: 1.0,
+        kind: "durable",
+        env_fingerprint: "",
+        recorded_at: 1,
+        revalidated_at: 0,
+    };
+    return unit_error(unit_stage_event(started, bad_event))
+        && unit_error(unit_stage_edge(started, bad_edge))
+        && unit_error(unit_stage_dead_end(started, bad_dead))
+        && unit_staged_total(started) == 0;
+}
+
+fn test_unit_duplicate_event_id_is_skipped() -> Boolean {
+    let started = unit_value(unit_begin("u1"));
+    let once = unit_value(unit_stage_event(started, sample_event("e1")));
+    let twice = unit_value(unit_stage_event(once, sample_event("e1")));
+    return std::list::len(twice.events) == 1
+        && unit_status(twice) == UNIT_OPEN
+        && unit_staged_total(twice) == 1;
+}
+
+fn test_unit_rejects_unknown_dead_end_kind() -> Boolean {
+    // Dead-end kind must be classified; an unknown class fails closed.
+    let started = unit_value(unit_begin("u1"));
+    let bad = record DeadEndRecord {
+        concept_id: "c1",
+        concept_name: "x",
+        penalty_weight: 1.0,
+        kind: "eternal",
+        env_fingerprint: "",
+        recorded_at: 1,
+        revalidated_at: 0,
+    };
+    return unit_error(unit_stage_dead_end(started, bad))
+        && unit_ok(unit_stage_dead_end(started, sample_dead_end()));
+}

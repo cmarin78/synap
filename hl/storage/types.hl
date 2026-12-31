@@ -1,0 +1,686 @@
+// types.hl — typed storage records and pure validation helpers.
+//
+// Mirrors the row/record shapes of:
+//   src/storage/episodic_log.py        (events, epoch_summaries)
+//   src/storage/kronos_wal.py          (same WAL schemas over PG v3)
+//   src/storage/kuzu_graph.py          (Concept, CORRELATES_WITH, Universe)
+//   src/storage/graph/dead_ends.py     (dead-end metadata and staleness)
+//   src/storage/graph/activation.py    (spreading-activation frontier rows)
+//
+// Every validator is pure and fail-closed: it returns Result<Boolean, Text>,
+// never a silent default.
+
+const STATE_HYPOTHESIS: Text = "HYPOTHESIS";
+const STATE_ACTIVE: Text = "ACTIVE";
+const STATE_VALIDATED: Text = "VALIDATED";
+const STATE_FAILED_DEAD_END: Text = "FAILED_DEAD_END";
+const STATE_SUPERSEDED: Text = "SUPERSEDED";
+
+const DEAD_END_CLASS_DURABLE: Text = "durable";
+const DEAD_END_CLASS_ENVIRONMENTAL: Text = "environmental";
+const DEFAULT_DEAD_END_CLASS: Text = "environmental";
+
+struct EventRecord {
+    id: Text,
+    universe_id: Text,
+    turn_index: Integer,
+    turn_role: Text,
+    content: Text,
+    timestamp: Integer,
+    norm_content: Text,
+}
+
+struct EpochSummary {
+    id: Text,
+    universe_id: Text,
+    level: Integer,
+    start_turn: Integer,
+    end_turn: Integer,
+    summary: Text,
+    key_entities: Text,
+    created_at: Integer,
+}
+
+struct ConceptNode {
+    id: Text,
+    name: Text,
+    domain: Text,
+    state: Text,
+    embedding_id: Text,
+    created_at: Integer,
+    last_activated: Integer,
+    activation_score: Real,
+    penalty_weight: Real,
+    valid_from: Integer,
+    valid_until: Integer,
+    recorded_at: Integer,
+    dead_end_class: Text,
+    environment_fingerprint: Text,
+    revalidated_at: Integer,
+}
+
+struct CorrelationEdge {
+    source_id: Text,
+    target_id: Text,
+    weight: Real,
+    decay_lambda: Real,
+    last_co_activation: Integer,
+    co_occurrences: Integer,
+}
+
+struct DeadEndRecord {
+    concept_id: Text,
+    concept_name: Text,
+    penalty_weight: Real,
+    kind: Text,
+    env_fingerprint: Text,
+    recorded_at: Integer,
+    revalidated_at: Integer,
+}
+
+struct ActivatedNode {
+    id: Text,
+    node_id: Text,
+    name: Text,
+    state: Text,
+    score: Real,
+    penalty: Real,
+    hops: Integer,
+}
+
+struct UniverseRecord {
+    id: Text,
+    name: Text,
+    active_branch: Text,
+    metadata: Text,
+    created_at: Integer,
+}
+
+// -- small list helpers ----------------------------------------------------
+
+fn text_in_list(values: List<Text>, wanted: Text) -> Boolean {
+    let out = false;
+    let i = 0;
+    let count = std::list::len(values);
+    while i < count && !out {
+        if std::list::get(values, i) == wanted {
+            out = true;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn admissible_states() -> List<Text> {
+    return [
+        STATE_HYPOTHESIS,
+        STATE_ACTIVE,
+        STATE_VALIDATED,
+        STATE_FAILED_DEAD_END,
+        STATE_SUPERSEDED,
+    ];
+}
+
+fn terminal_states() -> List<Text> {
+    return [STATE_FAILED_DEAD_END, STATE_SUPERSEDED];
+}
+
+fn admissible_dead_end_classes() -> List<Text> {
+    return [DEAD_END_CLASS_DURABLE, DEAD_END_CLASS_ENVIRONMENTAL];
+}
+
+// -- normalizers -----------------------------------------------------------
+
+fn normalize_state(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_upper(std::text::trim(raw));
+    let out: Result<Text, Text> = Error(
+        "unknown concept state '" + raw + "'; expected one of: "
+            + std::text::join(admissible_states(), ", ")
+    );
+    if text_in_list(admissible_states(), value) {
+        out = Ok(value);
+    }
+    return out;
+}
+
+fn is_terminal_state(state: Text) -> Boolean {
+    return text_in_list(terminal_states(), std::text::to_upper(std::text::trim(state)));
+}
+
+// Empty input mirrors ``normalize_dead_end_class(None)``: no explicit class.
+fn normalize_dead_end_kind(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error(
+        "unknown dead-end class '" + raw + "'; expected one of: "
+            + std::text::join(admissible_dead_end_classes(), ", ")
+    );
+    if value == "" {
+        out = Ok("");
+    } else if text_in_list(admissible_dead_end_classes(), value) {
+        out = Ok(value);
+    }
+    return out;
+}
+
+fn validate_dead_end_kind(raw: Text) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error(
+        "dead-end kind must be durable or environmental: " + raw
+    );
+    match normalize_dead_end_kind(raw) {
+        case Ok(value): {
+            if value != "" {
+                out = Ok(value);
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn validate_state(raw: Text) -> Result<Text, Text> {
+    return normalize_state(raw);
+}
+
+// -- record validators -----------------------------------------------------
+
+fn validate_event(rec: EventRecord) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("event id must not be empty");
+    } else if std::text::trim(rec.universe_id) == "" {
+        out = Error("event universe_id must not be empty");
+    } else if rec.turn_index < 0 {
+        out = Error("event turn_index must be >= 0");
+    } else if std::text::trim(rec.turn_role) == "" {
+        out = Error("event role must not be empty");
+    } else if rec.timestamp < 0 {
+        out = Error("event timestamp must be >= 0");
+    }
+    return out;
+}
+
+fn validate_epoch_summary(rec: EpochSummary) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("epoch summary id must not be empty");
+    } else if std::text::trim(rec.universe_id) == "" {
+        out = Error("epoch summary universe_id must not be empty");
+    } else if rec.level < 0 {
+        out = Error("epoch summary level must be >= 0");
+    } else if rec.start_turn < 0 {
+        out = Error("epoch summary start_turn must be >= 0");
+    } else if rec.end_turn < rec.start_turn {
+        out = Error("epoch summary end_turn must be >= start_turn");
+    } else if rec.created_at < 0 {
+        out = Error("epoch summary created_at must be >= 0");
+    }
+    return out;
+}
+
+fn validate_concept_node(rec: ConceptNode) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("concept id must not be empty");
+    } else if std::text::trim(rec.name) == "" {
+        out = Error("concept name must not be empty");
+    } else if std::text::trim(rec.domain) == "" {
+        out = Error("concept domain must not be empty");
+    } else if rec.penalty_weight < 0.0 {
+        out = Error("concept penalty_weight must be >= 0");
+    } else if rec.activation_score < 0.0 {
+        out = Error("concept activation_score must be >= 0");
+    } else if rec.created_at < 0 || rec.last_activated < 0 {
+        out = Error("concept timestamps must be >= 0");
+    } else if rec.valid_from < 0 || rec.valid_until < 0 || rec.recorded_at < 0 {
+        out = Error("concept validity timestamps must be >= 0");
+    } else if rec.revalidated_at < 0 {
+        out = Error("concept revalidated_at must be >= 0");
+    } else {
+        match validate_state(rec.state) {
+            case Ok(_): {
+                if rec.dead_end_class != "" {
+                    match validate_dead_end_kind(rec.dead_end_class) {
+                        case Ok(_): {
+                        }
+                        case Error(reason): {
+                            out = Error(reason);
+                        }
+                    }
+                }
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn validate_correlation_edge(rec: CorrelationEdge) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.source_id) == "" {
+        out = Error("correlation source_id must not be empty");
+    } else if std::text::trim(rec.target_id) == "" {
+        out = Error("correlation target_id must not be empty");
+    } else if rec.source_id == rec.target_id {
+        out = Error("correlation edge must not be a self-loop");
+    } else if rec.weight < 0.0 {
+        out = Error("correlation weight must be >= 0");
+    } else if rec.decay_lambda < 0.0 {
+        out = Error("correlation decay_lambda must be >= 0");
+    } else if rec.last_co_activation < 0 {
+        out = Error("correlation last_co_activation must be >= 0");
+    } else if rec.co_occurrences < 0 {
+        out = Error("correlation co_occurrences must be >= 0");
+    }
+    return out;
+}
+
+fn validate_dead_end(rec: DeadEndRecord) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.concept_id) == "" {
+        out = Error("dead-end concept_id must not be empty");
+    } else if rec.penalty_weight < 0.0 {
+        out = Error("dead-end penalty_weight must be >= 0");
+    } else if rec.recorded_at < 0 || rec.revalidated_at < 0 {
+        out = Error("dead-end timestamps must be >= 0");
+    } else {
+        match validate_dead_end_kind(rec.kind) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                out = Error(reason);
+            }
+        }
+    }
+    return out;
+}
+
+fn validate_activated_node(rec: ActivatedNode) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("activated node id must not be empty");
+    } else if std::text::trim(rec.node_id) == "" {
+        out = Error("activated node node_id must not be empty");
+    } else if rec.id != rec.node_id {
+        out = Error("activated node id and node_id must match");
+    } else if rec.score < 0.0 {
+        out = Error("activated node score must be >= 0");
+    } else if rec.penalty < 0.0 {
+        out = Error("activated node penalty must be >= 0");
+    } else if rec.hops < 0 {
+        out = Error("activated node hops must be >= 0");
+    }
+    return out;
+}
+
+fn validate_universe(rec: UniverseRecord) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(rec.id) == "" {
+        out = Error("universe id must not be empty");
+    } else if std::text::trim(rec.name) == "" {
+        out = Error("universe name must not be empty");
+    } else if std::text::trim(rec.active_branch) == "" {
+        out = Error("universe active_branch must not be empty");
+    } else if std::text::trim(rec.metadata) == "" {
+        out = Error("universe metadata must not be empty");
+    } else if rec.created_at < 0 {
+        out = Error("universe created_at must be >= 0");
+    }
+    return out;
+}
+
+// -- dead-end environment semantics ---------------------------------------
+
+fn is_stale_dead_end(kind: Text, recorded_fingerprint: Text, current_fingerprint: Text) -> Boolean {
+    let out = false;
+    if kind == DEAD_END_CLASS_ENVIRONMENTAL
+        && recorded_fingerprint != ""
+        && current_fingerprint != ""
+        && recorded_fingerprint != current_fingerprint {
+        out = true;
+    }
+    return out;
+}
+
+fn dead_end_confirmed_at(recorded_at: Integer, revalidated_at: Integer) -> Integer {
+    let out = recorded_at;
+    if revalidated_at > recorded_at {
+        out = revalidated_at;
+    }
+    return out;
+}
+
+// -- fixtures / test helpers ----------------------------------------------
+
+fn bool_result_is(result: Result<Boolean, Text>, wanted: Boolean) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = !wanted; }
+    }
+    return out;
+}
+
+fn text_result_is(result: Result<Text, Text>, wanted: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn text_result_is_error(result: Result<Text, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn sample_concept() -> ConceptNode {
+    return record ConceptNode {
+        id: "c1",
+        name: "Cache invalidation",
+        domain: "storage",
+        state: STATE_ACTIVE,
+        embedding_id: "",
+        created_at: 1000,
+        last_activated: 1000,
+        activation_score: 0.5,
+        penalty_weight: 0.0,
+        valid_from: 1000,
+        valid_until: 0,
+        recorded_at: 1000,
+        dead_end_class: "",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+}
+
+fn test_normalize_state_accepts_all_known_states() -> Boolean {
+    return text_result_is(normalize_state("hypothesis"), STATE_HYPOTHESIS)
+        && text_result_is(normalize_state(" ACTIVE "), STATE_ACTIVE)
+        && text_result_is(normalize_state("validated"), STATE_VALIDATED)
+        && text_result_is(normalize_state("failed_dead_end"), STATE_FAILED_DEAD_END)
+        && text_result_is(normalize_state("superseded"), STATE_SUPERSEDED);
+}
+
+fn test_normalize_state_rejects_unknown() -> Boolean {
+    return text_result_is_error(normalize_state("DREAMING"))
+        && text_result_is_error(normalize_state(""));
+}
+
+fn test_terminal_states() -> Boolean {
+    return is_terminal_state(STATE_FAILED_DEAD_END)
+        && is_terminal_state(STATE_SUPERSEDED)
+        && !is_terminal_state(STATE_ACTIVE)
+        && !is_terminal_state(STATE_HYPOTHESIS);
+}
+
+fn test_dead_end_kind_normalization() -> Boolean {
+    return text_result_is(normalize_dead_end_kind("durable"), DEAD_END_CLASS_DURABLE)
+        && text_result_is(normalize_dead_end_kind(" Environmental "), DEAD_END_CLASS_ENVIRONMENTAL)
+        && text_result_is(normalize_dead_end_kind(""), "")
+        && text_result_is_error(normalize_dead_end_kind("universal"))
+        && text_result_is_error(validate_dead_end_kind(""))
+        && text_result_is(validate_dead_end_kind("durable"), DEAD_END_CLASS_DURABLE);
+}
+
+fn test_validate_event() -> Boolean {
+    let good = record EventRecord {
+        id: "e1",
+        universe_id: "u1",
+        turn_index: 0,
+        turn_role: "USER",
+        content: "hola",
+        timestamp: 1,
+        norm_content: "hola",
+    };
+    let empty_id = record EventRecord {
+        id: "",
+        universe_id: "u1",
+        turn_index: 0,
+        turn_role: "USER",
+        content: "hola",
+        timestamp: 1,
+        norm_content: "hola",
+    };
+    let negative_turn = record EventRecord {
+        id: "e2",
+        universe_id: "u1",
+        turn_index: -1,
+        turn_role: "USER",
+        content: "hola",
+        timestamp: 1,
+        norm_content: "hola",
+    };
+    return bool_result_is(validate_event(good), true)
+        && bool_result_is(validate_event(empty_id), false)
+        && bool_result_is(validate_event(negative_turn), false);
+}
+
+fn test_validate_epoch_summary() -> Boolean {
+    let good = record EpochSummary {
+        id: "s1",
+        universe_id: "u1",
+        level: 1,
+        start_turn: 0,
+        end_turn: 5,
+        summary: "chapter",
+        key_entities: "ada, grace",
+        created_at: 10,
+    };
+    let bad_range = record EpochSummary {
+        id: "s2",
+        universe_id: "u1",
+        level: 1,
+        start_turn: 6,
+        end_turn: 5,
+        summary: "chapter",
+        key_entities: "",
+        created_at: 10,
+    };
+    return bool_result_is(validate_epoch_summary(good), true)
+        && bool_result_is(validate_epoch_summary(bad_range), false);
+}
+
+fn test_validate_concept_node() -> Boolean {
+    let good = sample_concept();
+    let bad_state = record ConceptNode {
+        id: "c2",
+        name: "Bad",
+        domain: "storage",
+        state: "BOGUS",
+        embedding_id: "",
+        created_at: 0,
+        last_activated: 0,
+        activation_score: 0.5,
+        penalty_weight: 0.0,
+        valid_from: 0,
+        valid_until: 0,
+        recorded_at: 0,
+        dead_end_class: "",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+    let bad_penalty = record ConceptNode {
+        id: "c3",
+        name: "Bad",
+        domain: "storage",
+        state: STATE_ACTIVE,
+        embedding_id: "",
+        created_at: 0,
+        last_activated: 0,
+        activation_score: 0.5,
+        penalty_weight: -0.1,
+        valid_from: 0,
+        valid_until: 0,
+        recorded_at: 0,
+        dead_end_class: "",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+    let bad_class = record ConceptNode {
+        id: "c4",
+        name: "Bad",
+        domain: "storage",
+        state: STATE_FAILED_DEAD_END,
+        embedding_id: "",
+        created_at: 0,
+        last_activated: 0,
+        activation_score: 0.5,
+        penalty_weight: 2.0,
+        valid_from: 0,
+        valid_until: 0,
+        recorded_at: 0,
+        dead_end_class: "eternal",
+        environment_fingerprint: "",
+        revalidated_at: 0,
+    };
+    return bool_result_is(validate_concept_node(good), true)
+        && bool_result_is(validate_concept_node(bad_state), false)
+        && bool_result_is(validate_concept_node(bad_penalty), false)
+        && bool_result_is(validate_concept_node(bad_class), false);
+}
+
+fn test_validate_correlation_edge() -> Boolean {
+    let good = record CorrelationEdge {
+        source_id: "a",
+        target_id: "b",
+        weight: 0.5,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+    let self_loop = record CorrelationEdge {
+        source_id: "a",
+        target_id: "a",
+        weight: 0.5,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+    let negative_weight = record CorrelationEdge {
+        source_id: "a",
+        target_id: "b",
+        weight: -0.2,
+        decay_lambda: 0.015,
+        last_co_activation: 0,
+        co_occurrences: 1,
+    };
+    return bool_result_is(validate_correlation_edge(good), true)
+        && bool_result_is(validate_correlation_edge(self_loop), false)
+        && bool_result_is(validate_correlation_edge(negative_weight), false);
+}
+
+fn test_validate_dead_end() -> Boolean {
+    let good = record DeadEndRecord {
+        concept_id: "c1",
+        concept_name: "unsafe deserialization",
+        penalty_weight: 2.0,
+        kind: "durable",
+        env_fingerprint: "gpu-a",
+        recorded_at: 100,
+        revalidated_at: 0,
+    };
+    let bad_kind = record DeadEndRecord {
+        concept_id: "c2",
+        concept_name: "unknown",
+        penalty_weight: 2.0,
+        kind: "permanent",
+        env_fingerprint: "",
+        recorded_at: 100,
+        revalidated_at: 0,
+    };
+    let bad_penalty = record DeadEndRecord {
+        concept_id: "c3",
+        concept_name: "bad",
+        penalty_weight: -1.0,
+        kind: "environmental",
+        env_fingerprint: "",
+        recorded_at: 100,
+        revalidated_at: 0,
+    };
+    return bool_result_is(validate_dead_end(good), true)
+        && bool_result_is(validate_dead_end(bad_kind), false)
+        && bool_result_is(validate_dead_end(bad_penalty), false);
+}
+
+fn test_validate_activated_node() -> Boolean {
+    let good = record ActivatedNode {
+        id: "c1",
+        node_id: "c1",
+        name: "Cache invalidation",
+        state: STATE_ACTIVE,
+        score: 0.7,
+        penalty: 0.0,
+        hops: 1,
+    };
+    let mismatch = record ActivatedNode {
+        id: "c1",
+        node_id: "c2",
+        name: "Cache invalidation",
+        state: STATE_ACTIVE,
+        score: 0.7,
+        penalty: 0.0,
+        hops: 1,
+    };
+    let negative_score = record ActivatedNode {
+        id: "c1",
+        node_id: "c1",
+        name: "Cache invalidation",
+        state: STATE_ACTIVE,
+        score: -0.1,
+        penalty: 0.0,
+        hops: 1,
+    };
+    return bool_result_is(validate_activated_node(good), true)
+        && bool_result_is(validate_activated_node(mismatch), false)
+        && bool_result_is(validate_activated_node(negative_score), false);
+}
+
+fn test_validate_universe() -> Boolean {
+    let good = record UniverseRecord {
+        id: "u1",
+        name: "session",
+        active_branch: "main",
+        metadata: "{}",
+        created_at: 10,
+    };
+    let empty_branch = record UniverseRecord {
+        id: "u2",
+        name: "session",
+        active_branch: " ",
+        metadata: "{}",
+        created_at: 10,
+    };
+    let empty_metadata = record UniverseRecord {
+        id: "u3",
+        name: "session",
+        active_branch: "main",
+        metadata: "",
+        created_at: 10,
+    };
+    return bool_result_is(validate_universe(good), true)
+        && bool_result_is(validate_universe(empty_branch), false)
+        && bool_result_is(validate_universe(empty_metadata), false);
+}
+
+fn test_dead_end_staleness_is_environmental_only() -> Boolean {
+    return !is_stale_dead_end("durable", "old", "new")
+        && !is_stale_dead_end("environmental", "", "new")
+        && !is_stale_dead_end("environmental", "old", "")
+        && !is_stale_dead_end("environmental", "same", "same")
+        && is_stale_dead_end("environmental", "old", "new");
+}
+
+fn test_dead_end_confirmed_at_takes_latest() -> Boolean {
+    return dead_end_confirmed_at(0, 0) == 0
+        && dead_end_confirmed_at(100, 50) == 100
+        && dead_end_confirmed_at(50, 100) == 100;
+}
