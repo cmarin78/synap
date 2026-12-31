@@ -402,6 +402,7 @@ fn run_tui_loop(
             let graph_body = fetch_graph_body(gateway_url);
             let chat_lines: List<Text> = [];
             let running = true;
+            let launch_chat = false;
             while running {
                 let raw_frame = tui::render_tab_view_ctx(
                     tab,
@@ -425,6 +426,9 @@ fn run_tui_loop(
                                 let text = event_field(event, "text");
                                 if kind == "key" {
                                     if is_quit_event(event) {
+                                        running = false;
+                                    } else if key == "char" && (text == "c" || text == "C") {
+                                        launch_chat = true;
                                         running = false;
                                     } else if key == "char" && text == "1" {
                                         tab = 0;
@@ -462,6 +466,13 @@ fn run_tui_loop(
                 case Ok(_): {
                 }
                 case Error(_): {
+                }
+            }
+            if launch_chat {
+                let simulated = cluster.gateway.state != "ONLINE";
+                let code = chat::run_chat(simulated, "", universe);
+                if code != 0 {
+                    ran = true;
                 }
             }
             ran = true;

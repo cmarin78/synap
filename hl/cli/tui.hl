@@ -264,12 +264,13 @@ fn render_chat_tab(chat_lines: List<Text>, width: Integer, theme: Text, tick: In
     let w = normalize_width(width);
     let inner = w - 4;
     let markdown = std::term::term_markdown(transcript_markdown(chat_lines), t, inner);
-    let preview_label = std::term::term_theme_style(t, "accent", "Transcript preview");
-    let spinner = std::term::term_spinner_frame("dots", tick);
-    let status_line = std::term::term_theme_style(t, "muted", "assistant") + " " + spinner;
-    let tool = std::term::term_tool_card("slash", "ok", "commands ready", "/help /stats /fork /exit", false, t, inner);
-    let card_body = preview_label + "\n" + markdown + "\n" + status_line + "\n" + tool;
-    return std::term::term_box_rounded("Chat Preview", "theme " + t, card_body, t, w);
+    let preview_label = ansi_fg(t, "34;211;238", "8;145;178", true, "Interactive Chat");
+    let launch_hint = ansi_pill(t, "6;78;59", "167;243;208", "Press [c] to launch interactive chat REPL");
+    let spinner = ansi_fg(t, "34;211;238", "8;145;178", true, std::term::term_spinner_frame("dots", tick));
+    let status_line = ansi_fg(t, "167;139;250", "109;40;217", false, "assistant") + " " + spinner;
+    let tool = std::term::term_tool_card("slash", "ok", "commands ready (run inside REPL)", "/help  /stats  /fork  /goal  /think  /exit", false, t, inner);
+    let card_body = preview_label + "  " + launch_hint + "\n" + markdown + "\n" + status_line + "\n" + tool;
+    return std::term::term_box_rounded("Chat Preview", "press [c] to chat · theme " + t, card_body, t, w);
 }
 
 fn graph_online(graph_body: Text) -> Boolean {
@@ -361,8 +362,8 @@ fn render_footer(cluster: status::ClusterStatus, width: Integer, theme: Text, ti
         "theme " + t,
         w
     );
-    let spinner = std::term::term_spinner_frame("dots", tick);
-    let keys = std::term::term_theme_style(t, "selected", "[1-4 / Tab] Switch  [r] Refresh  [t] Theme  [q] Quit");
+    let spinner = ansi_fg(t, "34;211;238", "8;145;178", true, std::term::term_spinner_frame("dots", tick));
+    let keys = ansi_pill(t, "30;41;59", "125;211;252", "[1-4 / Tab] Switch  [c] Chat  [r] Refresh  [t] Theme  [q] Quit");
     return bar + "\n" + spinner + " " + keys;
 }
 
