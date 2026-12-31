@@ -10,8 +10,8 @@ Requirements: Python 3.11+, git, and a machine that can run the models you
 intend to test with (the test suite itself runs offline).
 
 ```bash
-git clone https://github.com/cmarin78/light-reasoning.git
-cd light-reasoning
+git clone https://github.com/cmarin78/synap.git
+cd synap
 python3 -m venv .venv
 . .venv/bin/activate
 pip install -e . pytest mypy pytest-cov
