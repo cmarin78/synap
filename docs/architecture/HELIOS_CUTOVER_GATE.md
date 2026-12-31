@@ -8,6 +8,10 @@ the live blockers below are closed.
   `feat/helios-migration`)
 - Target runtime: Helios v4.22.0 (`/home/cmarin78/.local/bin/helios`)
 - Report date: 2026-12-31
+- Wave 10B update: branch `hl/10b-kronos-live` (base `f78dbb3`) closed
+  **Blocker 2** on 2026-12-31 with `./scripts/verify_kronos_live.sh` against an
+  isolated `kronos --serve` (KRONOS 2.0.0). Target contract Helios v4.23.0;
+  workspace binary reports v4.24.0.
 - No merge to `main`, no git tag and no background daemon were left by this
   branch; `v0.1-python` is an operator action in the pre-merge checklist.
 
@@ -25,7 +29,7 @@ the live blockers below are closed.
 | `helios-infernus` (`hl-server`) | External Helios inference server; gateway defaults to HTTP Infernus | **External runtime dependency** | Mock verified; real GPU GGUF + `hl-server` live run remains a post-merge gate |
 | TinyASR | `hl/sensory` spec + validation contracts; INT4 Zipformer packs 30–38 MiB/language | **Optional / not shipped** | No ONNX graph/tokenizer/feature extractor bridge in pure Helios; default stays `faster_whisper`; weights absent |
 | Sensory STT/TTS/vision | `hl/sensory/*.hl` contracts; gateway `/api/sensory/*` + audio/vision/presence routes | **Honest 503 readiness** | No fake transcript/voice/face output; `faster-whisper`, Kokoro and SCRFD/ArcFace weights are not installed |
-| Kronos / PG v3 | `hl/storage/kronos_wal.hl` SQL/DSN contracts + `std::db::pg_*` wrappers | **Verified by handoff, not re-run live in Wave 6** | Live requires `HELIOS_HTTP_ALLOW_LIVE=1` + `KRONOS_ROOT_PASSWORD`; DuckDB adapter remains Python-side (no DuckDB in `std::db`) |
+| Kronos / PG v3 | `hl/storage/kronos_wal.hl` SQL/DSN contracts + `std::db::pg_*` wrappers; `hl/storage/kronos_e2e.hl` native smoke binary | **Verified live (Wave 10B, 2026-12-31)** | `./scripts/verify_kronos_live.sh`: 8/8 checks PASS, `KRONOS_LIVE_RESULT: PASS`; isolated temp data dir + ephemeral port + throwaway random password; 23505/42703/`INSERT OR REPLACE` verified; DuckDB adapter remains Python-side (no DuckDB in `std::db`) |
 | MCP server | `hl/mcp/*.hl` pure contracts + `std::sandbox` jail lifecycle helpers | **Pure contract + jail lifecycle PASS** | `mcp_jail_open`/`mcp_jail_close`/`mcp_jail_dispatch`/`mcp_jail_handle_request` dispatch cleanly without `-32001`; live stdio loop not wired |
 | Workspace / core / retrieval | `hl/workspace`, `hl/core`, `hl/retrieval` pure contracts | **100% pure Helios** | 18 + 36 + 34 tests pass; ONNX reranker probe exists, cross-encoder inference needs tokenizer bridge |
 | Gateway ReAct/tool parser | `hl/gateway/react_parser.hl`, `react_runtime.hl` | **100% pure Helios** | 50 gateway tests pass; no network in pure parser/runtime |
@@ -145,12 +149,50 @@ Recorded timings (from the script's `E2E_TIMING` lines):
 
 - No GPU `helios-infernus`/`hl-server` GGUF run; the mock validates the wire and
   streaming contract, not real model throughput or KV cache behavior.
-- No live Kronos PostgreSQL run; the earlier handoff numbers remain the
-  reference and require `KRONOS_ROOT_PASSWORD` + `HELIOS_HTTP_ALLOW_LIVE=1`.
+- No live Kronos PostgreSQL run in Wave 6; closed in Wave 10B (see section 3.5).
 - No Kokoro / faster-whisper / TinyASR / SCRFD / ArcFace weights; sensory
   routes correctly remain 503.
 - No live MCP stdio loop; only the pure registry/dispatch and nano-jail
   lifecycle are tested.
+
+### 3.5 Wave 10B live Kronos PG v3 E2E (recorded 2026-12-31)
+
+Command: `./scripts/verify_kronos_live.sh` -> exit 0, `KRONOS_LIVE_RESULT: PASS`.
+
+Environment: isolated `kronos --serve` (KRONOS 2.0.0) on an ephemeral
+`127.0.0.1` port with a temporary `--data-dir`, private `--socket` and
+`--local-port`, and a throwaway random `KRONOS_ROOT_PASSWORD` generated per
+run; `HELIOS_HTTP_ALLOW_LIVE=1`; native binary built with `helios build`
+(workspace reports v4.24.0 vs v4.23.0 target contract). Pure
+`hl/storage/kronos_wal.hl` was not modified: live testing revealed no bug.
+
+| Check | Result |
+| :--- | :--- |
+| `live_init_schema` | PASS — 4/4 statements applied (`events`, `norm_content` migration, `epoch_summaries`, `wal_meta`) |
+| insert + `fetch_event` | PASS — insert returned 1 row; `fetch_event("e0")` round-tripped all 6 columns |
+| `INSERT OR REPLACE` upsert | PASS — replaced `sum-1` (`summary=segunda version`, `end_turn=2`, `key_entities=acme,beta`), row count stayed 1 (`upsert_rows=1`) |
+| ordered turn query | PASS — `ORDER BY turn_index DESC LIMIT 3` returned `[e2, e1, e0]` (turn indices `2,1,0`), `turn_index` in `SELECT` |
+| `search_verbatim` accent-folded LIKE | PASS — `CORRUPCIÓN` -> `corrupcion` (3x) + `credencial_s` -> `credencial.s` (1x) returned `[e0=4 hits, e1=1 hit]`; USER `¿Corrupción?` excluded |
+| duplicate PK fail-closed | PASS — SQLSTATE `23505`: `db: pgwire: the server refused the statement: duplicate key value violates unique constraint (23505)` |
+| ORDER BY missing column fail-closed | PASS — SQLSTATE `42703`: `db: pgwire: the server refused the statement: the column of the order does not exist (42703)` |
+| Teardown | PASS — trap covered `EXIT`/`INT`/`TERM`; zero processes referencing the temp data dir; temp dir removed; pre-existing `kronos --serve` PID `1668444` untouched |
+
+Exact timings (second recorded run; µs unless noted):
+
+| Operation / phase | Measured |
+| :--- | ---: |
+| `kronos --serve` startup | 60 ms |
+| `helios build` (`target/synap-kronos-e2e`, 2,568,208 B) | 380 ms |
+| e2e binary wall | 50 ms |
+| `live_init_schema` (4 statements) | 12,384 µs |
+| single `insert_event` | 2,055 µs |
+| `fetch_event` | 2,899 µs |
+| `INSERT OR REPLACE` upsert (seed + replace + fetch) | 4,333 µs |
+| ordered `fetch_turns` query | 3,432 µs |
+| `search_verbatim` (2 weighted patterns) | 5,310 µs |
+| duplicate PK fail-closed insert | 2,118 µs |
+| ORDER BY 42703 fail-closed query | 2,980 µs |
+| instrumented e2e total | 44,467 µs |
 
 ## 4. Remaining blockers
 
@@ -192,9 +234,20 @@ Recorded timings (from the script's `E2E_TIMING` lines):
      untouched.
    - Unsupported architectures (`gemma3`, `phi3`, `mistral3`, `deepseek2`,
      non-GPT-2 `gemma4` tokenizer) stay fail-closed in `hl-server`.
-2. **Kronos live PG E2E** — re-verify `live_init_schema`, insert/query/upsert
-   and latency with `KRONOS_ROOT_PASSWORD` + `HELIOS_HTTP_ALLOW_LIVE=1`; keep
-   the DuckDB WAL adapter Python-side until a pure Helios DuckDB path exists.
+2. **Kronos live PG E2E — VERIFIED (2026-12-31)** — `./scripts/verify_kronos_live.sh`
+   (exit 0, `KRONOS_LIVE_RESULT: PASS`) ran `target/synap-kronos-e2e` built from
+   `hl/storage/kronos_e2e.hl` against isolated `kronos --serve` (2.0.0) on an
+   ephemeral port with temp data dir and throwaway random
+   `KRONOS_ROOT_PASSWORD`. 8/8 checks PASS: `live_init_schema` 4/4,
+   insert/fetch, `INSERT OR REPLACE` upsert (row count stays 1), ordered
+   `fetch_turns` `[e2,e1,e0]`, accent-folded `search_verbatim` `[e0=4,e1=1]`
+   with USER question excluded, duplicate PK SQLSTATE `23505`, missing ORDER BY
+   column SQLSTATE `42703`. Timings: startup 60 ms, build 380 ms, e2e wall
+   50 ms, instrumented e2e total 44,467 µs (init 12,384 / insert 2,055 / fetch
+   2,899 / upsert 4,333 / ordered 3,432 / search 5,310 / duplicate 2,118 /
+   order_by 2,980 µs). Teardown clean; pre-existing Kronos PID `1668444`
+   untouched. Keep the DuckDB WAL adapter Python-side until a pure Helios
+   DuckDB path exists (no DuckDB in `std::db`).
 3. **Production graph storage** — pure `std::graph` is not viable at 2.04M
    decisions (quadratic edge insertion); keep Kùzu behind `libkuzu` FFI or
    adopt Kronos graph once `MATCH`/traversal/bitemporal support lands.
@@ -230,12 +283,17 @@ Recorded timings (from the script's `E2E_TIMING` lines):
       (verified 2026-12-31: `qwen2.5-0.5b-instruct-q8_0.gguf` + Vulkan on RTX
       4060 Ti; 1,839 ms startup, 131.4 ms non-stream, SSE TTFT 14.3 ms /
       total 42.6 ms; see section 4)
-- [ ] Blocker 2 — live Kronos PG E2E with credentials and live-socket gate
+- [x] Blocker 2 — live Kronos PG E2E with credentials and live-socket gate
+      (verified 2026-12-31: `./scripts/verify_kronos_live.sh` exit 0, 8/8
+      checks PASS; isolated `kronos --serve` ephemeral port + temp data dir +
+      throwaway random password; 60 ms startup, 44,467 µs instrumented e2e;
+      SQLSTATE `23505`/`42703` and `INSERT OR REPLACE` verified live; clean
+      teardown; see sections 3.5 and 4)
 - [ ] Blocker 3 — production graph decision (`libkuzu` FFI or Kronos graph)
 - [ ] Blocker 4 — sensory weights + effectful ONNX/audio bridge
 - [ ] Blocker 5 — live MCP stdio driver + capability mapping
 - [ ] Blocker 6 — Python fallback removal plan approved
 
 **Verdict:** GO to merge the pure-Helios integration branch into `main` with a
-`v0.1-python` backup tag. NO-GO to retire the Python runtime until the live
-blockers above are verified.
+`v0.1-python` backup tag. NO-GO to retire the Python runtime until blockers 3–6
+above are verified (Blockers 1 and 2 are verified).

@@ -51,10 +51,11 @@ Pure-Helios (`hl/storage/*.hl`, no effects except the explicitly gated
   keeps raw weight on `activation`, matching `dead_ends.py` and the evaluated
   product policy).
 
-## Helios capability check (installed `helios --version`: v4.22.0)
+## Helios capability check (installed `helios --version`: v4.24.0)
 
-The task target is v4.21.0; this workspace binary reports **v4.22.0**. Checked
-with `helios doc std::<mod>` (the `helios_lookup` MCP tool was not used).
+The Wave 10B target contract is v4.23.0; this workspace binary reports
+**v4.24.0**. Checked with `helios doc std::<mod>` (the `helios_lookup` MCP tool
+was not used).
 
 ### `std::db` — PostgreSQL v3 wire is present
 
@@ -117,3 +118,28 @@ helios test hl/storage/text_fold.hl
 helios test hl/storage/kronos_wal.hl
 helios test hl/storage/graph.hl
 ```
+
+## Live Kronos PG v3 smoke (Wave 10B)
+
+```bash
+./scripts/verify_kronos_live.sh
+```
+
+Builds `hl/storage/kronos_e2e.hl` into `target/synap-kronos-e2e`, starts an
+isolated `kronos --serve` on an ephemeral localhost port (temporary
+`--data-dir`, private `--socket`/`--local-port`, throwaway random
+`KRONOS_ROOT_PASSWORD`), sets `HELIOS_HTTP_ALLOW_LIVE=1` and asserts:
+
+- `live_init_schema` applies 4/4 statements;
+- `insert` + `fetch_event` round-trip;
+- `INSERT OR REPLACE` epoch-summary upsert replaces the row (count stays 1);
+- ordered `fetch_turns` query (`ORDER BY turn_index DESC`, column in `SELECT`);
+- `search_verbatim` accent-folded LIKE patterns (`exclude_questions=true`,
+  3x priority / 1x secondary weights, USER question excluded);
+- duplicate `events.id` fails closed with SQLSTATE `23505`;
+- `ORDER BY turn_index` without `turn_index` in `SELECT` fails closed with
+  SQLSTATE `42703`.
+
+It prints a JSON document with every check and per-operation timings in µs,
+traps `EXIT`/`INT`/`TERM`, terminates only the daemon it started (keyed by its
+unique temporary data dir), and removes the temporary directory.

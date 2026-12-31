@@ -1,0 +1,466 @@
+// kronos_e2e.hl — live smoke binary for the Kronos PG v3 storage contracts.
+//
+// Exercises the pure-Helios `kronos_wal.hl` helpers against an isolated
+// `kronos --serve` instance:
+//   - live_init_schema (4 schema statements)
+//   - insert + fetch_event
+//   - INSERT OR REPLACE upsert (epoch_summaries count/row replacement)
+//   - ordered turn query (ORDER BY column present in SELECT)
+//   - search_verbatim with accent-folded LIKE patterns and question filter
+//   - duplicate primary key fail-closed (SQLSTATE 23505)
+//   - ORDER BY column missing from SELECT fail-closed (SQLSTATE 42703)
+//
+// The DSN comes from SYNAP_KRONOS_DSN (or argv[0]). Live sockets require
+// HELIOS_HTTP_ALLOW_LIVE=1 and a native binary built with `helios build`.
+// Prints one JSON document with every check and per-operation timings in µs.
+
+import "./kronos_wal.hl";
+import "./text_fold.hl";
+
+const UNIVERSE: Text = "live-u";
+
+fn encode_params(values: List<Text>) -> Text {
+    let out = "[]";
+    match kronos_wal::params_json_text(values) {
+        case Ok(document): { out = document; }
+        case Error(_): { out = "[]"; }
+    }
+    return out;
+}
+
+fn result_ok_count(result: Result<Integer, Text>) -> Integer {
+    let out = -1;
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { out = -1; }
+    }
+    return out;
+}
+
+fn result_error_text(result: Result<Integer, Text>) -> Text {
+    let out = "";
+    match result {
+        case Ok(_): { out = ""; }
+        case Error(reason): { out = reason; }
+    }
+    return out;
+}
+
+fn query_document(result: Result<Text, Text>) -> Text {
+    let out = std::serde::null();
+    match result {
+        case Ok(body): {
+            match std::serde::json_decode(body) {
+                case Ok(decoded): { out = decoded; }
+                case Error(_): { out = std::serde::null(); }
+            }
+        }
+        case Error(_): { out = std::serde::null(); }
+    }
+    return out;
+}
+
+fn query_error_text(result: Result<Text, Text>) -> Text {
+    let out = "";
+    match result {
+        case Ok(_): { out = ""; }
+        case Error(reason): { out = reason; }
+    }
+    return out;
+}
+
+fn query_failed_with(result: Result<Text, Text>, needle: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(reason): { out = std::text::contains(reason, needle); }
+    }
+    return out;
+}
+
+fn exec_failed_with(result: Result<Integer, Text>, needle: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(reason): { out = std::text::contains(reason, needle); }
+    }
+    return out;
+}
+
+fn json_len(document: Text) -> Integer {
+    let out = -1;
+    match std::serde::len(document) {
+        case Ok(count): { out = count; }
+        case Error(_): { out = -1; }
+    }
+    return out;
+}
+
+fn member_text(row: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(row, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(value): { out = value; }
+                case Error(_): {
+                    match std::serde::json_encode(member) {
+                        case Ok(encoded): { out = encoded; }
+                        case Error(_): { out = ""; }
+                    }
+                }
+            }
+        }
+        case Error(_): { out = ""; }
+    }
+    return out;
+}
+
+fn row_at(document: Text, index: Integer) -> Text {
+    let out = "null";
+    match std::serde::at(document, index) {
+        case Ok(row): { out = row; }
+        case Error(_): { out = "null"; }
+    }
+    return out;
+}
+
+fn row_member(document: Text, index: Integer, key: Text) -> Text {
+    return member_text(row_at(document, index), key);
+}
+
+fn elapsed_us(start_ns: Integer) -> Integer with time {
+    let elapsed = std::datetime::monotonic_ns() - start_ns;
+    if elapsed < 0 {
+        elapsed = 0;
+    }
+    return elapsed / 1000;
+}
+
+fn insert_event(
+    dsn: Text,
+    event_id: Text,
+    turn_index: Integer,
+    role_name: Text,
+    content: Text,
+    timestamp: Text
+) -> Result<Integer, Text> with net {
+    let params = encode_params([
+        event_id,
+        UNIVERSE,
+        std::text::from_int(turn_index),
+        role_name,
+        content,
+        timestamp,
+        text_fold::fold_text(content),
+    ]);
+    return kronos_wal::live_exec(dsn, kronos_wal::insert_event_sql(), params);
+}
+
+fn main() with net, sys, time {
+    let started_ns = std::datetime::monotonic_ns();
+    let dsn = std::env::get_or("SYNAP_KRONOS_DSN", "");
+    let argv = std::env::args();
+    if std::list::len(argv) > 0 {
+        dsn = std::list::get(argv, 0);
+    }
+
+    let init_ok = false;
+    let insert_ok = false;
+    let fetch_ok = false;
+    let upsert_ok = false;
+    let ordered_ok = false;
+    let search_ok = false;
+    let duplicate_ok = false;
+    let order_by_ok = false;
+
+    let schema_applied = 0;
+    let insert_count = -1;
+    let upsert_rows = 0;
+    let ordered_ids = "";
+    let search_ids = "";
+    let search_hits = "";
+    let upsert_summary = "";
+    let duplicate_error = "";
+    let order_by_error = "";
+
+    let init_us = 0;
+    let insert_us = 0;
+    let fetch_us = 0;
+    let upsert_us = 0;
+    let ordered_us = 0;
+    let search_us = 0;
+    let duplicate_us = 0;
+    let order_by_us = 0;
+
+    if dsn == "" {
+        print("{\"ok\": false, \"error\": \"SYNAP_KRONOS_DSN is not set\"}");
+        std::process::exit(2);
+    } else {
+        // 1. live_init_schema: 4 statements.
+        let step_start = std::datetime::monotonic_ns();
+        match kronos_wal::live_init_schema(dsn) {
+            case Ok(applied): {
+                schema_applied = applied;
+                init_ok = applied == 4;
+            }
+            case Error(_): {
+                init_ok = false;
+            }
+        }
+        init_us = elapsed_us(step_start);
+
+        // 2. Insert 3 turns (turn 0, 1 and a USER question) + fetch_event.
+        step_start = std::datetime::monotonic_ns();
+        let e0_insert = insert_event(
+            dsn,
+            "e0",
+            0,
+            "ASSISTANT",
+            "Corrupción de credenciales en el nodo",
+            "1700000000000"
+        );
+        insert_us = elapsed_us(step_start);
+        insert_count = result_ok_count(e0_insert);
+        let e1_insert = insert_event(dsn, "e1", 1, "ASSISTANT", "credenciales rotadas", "1700000000001");
+        let e2_insert = insert_event(dsn, "e2", 2, "USER", "¿Corrupción?", "1700000000002");
+        insert_ok = insert_count == 1
+            && result_ok_count(e1_insert) == 1
+            && result_ok_count(e2_insert) == 1;
+
+        step_start = std::datetime::monotonic_ns();
+        let fetch_params = encode_params(["e0"]);
+        let fetch_result = kronos_wal::live_query(dsn, kronos_wal::fetch_event_sql(), fetch_params);
+        fetch_us = elapsed_us(step_start);
+        let fetched = query_document(fetch_result);
+        fetch_ok = json_len(fetched) == 1
+            && row_member(fetched, 0, "id") == "e0"
+            && row_member(fetched, 0, "universe_id") == UNIVERSE
+            && row_member(fetched, 0, "turn_index") == "0"
+            && row_member(fetched, 0, "role") == "ASSISTANT"
+            && row_member(fetched, 0, "content") == "Corrupción de credenciales en el nodo";
+
+        // 3. INSERT OR REPLACE into epoch_summaries: replace same id, count stays 1.
+        step_start = std::datetime::monotonic_ns();
+        let summary_first = encode_params([
+            "sum-1",
+            UNIVERSE,
+            "1",
+            "0",
+            "1",
+            "primera version",
+            "acme",
+            "1700000000100",
+        ]);
+        let first_seed = kronos_wal::live_exec(
+            dsn,
+            kronos_wal::append_epoch_summary_sql(),
+            summary_first
+        );
+        let summary_replace = encode_params([
+            "sum-1",
+            UNIVERSE,
+            "1",
+            "0",
+            "2",
+            "segunda version",
+            "acme,beta",
+            "1700000000200",
+        ]);
+        let replace_result = kronos_wal::live_exec(
+            dsn,
+            kronos_wal::append_epoch_summary_sql(),
+            summary_replace
+        );
+        upsert_us = elapsed_us(step_start);
+        upsert_rows = result_ok_count(replace_result);
+        let summaries_params = encode_params([UNIVERSE, "5"]);
+        let summaries_result = kronos_wal::live_query(
+            dsn,
+            kronos_wal::fetch_epoch_summaries_sql(),
+            summaries_params
+        );
+        let summaries = query_document(summaries_result);
+        upsert_summary = row_member(summaries, 0, "summary");
+        upsert_ok = result_ok_count(first_seed) == 1
+            && upsert_rows == 1
+            && json_len(summaries) == 1
+            && upsert_summary == "segunda version"
+            && row_member(summaries, 0, "end_turn") == "2"
+            && row_member(summaries, 0, "key_entities") == "acme,beta";
+
+        // 4. Ordered turn query: ORDER BY turn_index DESC, turn_index in SELECT.
+        step_start = std::datetime::monotonic_ns();
+        let turns_params = encode_params([UNIVERSE, "3"]);
+        let turns_result = kronos_wal::live_query(dsn, kronos_wal::fetch_turns_sql(), turns_params);
+        ordered_us = elapsed_us(step_start);
+        let turns = query_document(turns_result);
+        ordered_ids = row_member(turns, 0, "id")
+            + "," + row_member(turns, 1, "id")
+            + "," + row_member(turns, 2, "id");
+        ordered_ok = json_len(turns) == 3
+            && row_member(turns, 0, "id") == "e2"
+            && row_member(turns, 0, "turn_index") == "2"
+            && row_member(turns, 1, "id") == "e1"
+            && row_member(turns, 1, "turn_index") == "1"
+            && row_member(turns, 2, "id") == "e0"
+            && row_member(turns, 2, "turn_index") == "0";
+
+        // 5. search_verbatim: accent-folded priority/secondary patterns, USER
+        //    question excluded, weighted hit order (e0=4, e1=1).
+        step_start = std::datetime::monotonic_ns();
+        let weights: List<Integer> = [3, 1];
+        let patterns: List<Text> = [
+            text_fold::like_pattern(text_fold::fold_text("CORRUPCIÓN")),
+            text_fold::like_pattern(text_fold::fold_text("credencial_s")),
+        ];
+        let search_params = encode_params([
+            std::list::get(patterns, 0),
+            std::list::get(patterns, 1),
+            UNIVERSE,
+            std::list::get(patterns, 0),
+            std::list::get(patterns, 1),
+            "8",
+        ]);
+        let search_sql = kronos_wal::pg_search_verbatim_sql(weights, true);
+        let search_result: Result<Text, Text> = Error("search_verbatim_sql failed");
+        match search_sql {
+            case Ok(sql): { search_result = kronos_wal::live_query(dsn, sql, search_params); }
+            case Error(_): { search_result = Error("search_verbatim_sql failed"); }
+        }
+        search_us = elapsed_us(step_start);
+        let found = query_document(search_result);
+        search_ids = row_member(found, 0, "id") + "," + row_member(found, 1, "id");
+        search_hits = row_member(found, 0, "match_hits") + "," + row_member(found, 1, "match_hits");
+        search_ok = json_len(found) == 2
+            && row_member(found, 0, "id") == "e0"
+            && row_member(found, 0, "match_hits") == "4"
+            && row_member(found, 1, "id") == "e1"
+            && row_member(found, 1, "match_hits") == "1"
+            && row_member(found, 1, "content") == "credenciales rotadas";
+
+        // 6. Duplicate primary key must fail closed with SQLSTATE 23505.
+        step_start = std::datetime::monotonic_ns();
+        let duplicate_insert = insert_event(
+            dsn,
+            "e0",
+            99,
+            "ASSISTANT",
+            "duplicado",
+            "1700000000300"
+        );
+        duplicate_us = elapsed_us(step_start);
+        duplicate_error = result_error_text(duplicate_insert);
+        duplicate_ok = exec_failed_with(duplicate_insert, "23505");
+
+        // 7. ORDER BY column missing from SELECT must fail closed with 42703.
+        step_start = std::datetime::monotonic_ns();
+        let bad_order_params = encode_params([UNIVERSE, "3"]);
+        let bad_order_result = kronos_wal::live_query(
+            dsn,
+            "SELECT id FROM events WHERE universe_id = ? ORDER BY turn_index DESC LIMIT ?",
+            bad_order_params
+        );
+        order_by_us = elapsed_us(step_start);
+        order_by_error = query_error_text(bad_order_result);
+        order_by_ok = query_failed_with(bad_order_result, "42703");
+    }
+
+    let total_us = elapsed_us(started_ns);
+    let all_ok = init_ok
+        && insert_ok
+        && fetch_ok
+        && upsert_ok
+        && ordered_ok
+        && search_ok
+        && duplicate_ok
+        && order_by_ok;
+
+    let checks_obj = std::serde::object(
+        [
+            "live_init_schema",
+            "insert",
+            "fetch",
+            "insert_or_replace_upsert",
+            "ordered_turn_query",
+            "search_verbatim_accent_folded",
+            "duplicate_pk_23505",
+            "order_by_42703",
+        ],
+        [
+            std::serde::boolean(init_ok),
+            std::serde::boolean(insert_ok),
+            std::serde::boolean(fetch_ok),
+            std::serde::boolean(upsert_ok),
+            std::serde::boolean(ordered_ok),
+            std::serde::boolean(search_ok),
+            std::serde::boolean(duplicate_ok),
+            std::serde::boolean(order_by_ok),
+        ]
+    );
+    let details_obj = std::serde::object(
+        [
+            "schema_applied",
+            "insert_rows",
+            "upsert_rows",
+            "upsert_summary",
+            "ordered_ids",
+            "search_ids",
+            "search_hits",
+            "duplicate_error",
+            "order_by_42703_error",
+        ],
+        [
+            std::serde::integer(schema_applied),
+            std::serde::integer(insert_count),
+            std::serde::integer(upsert_rows),
+            std::serde::text(upsert_summary),
+            std::serde::text(ordered_ids),
+            std::serde::text(search_ids),
+            std::serde::text(search_hits),
+            std::serde::text(duplicate_error),
+            std::serde::text(order_by_error),
+        ]
+    );
+    let timings_obj = std::serde::object(
+        [
+            "init_schema_us",
+            "insert_event_us",
+            "fetch_event_us",
+            "upsert_us",
+            "ordered_turn_query_us",
+            "search_verbatim_us",
+            "duplicate_pk_us",
+            "order_by_42703_us",
+            "total_us",
+        ],
+        [
+            std::serde::integer(init_us),
+            std::serde::integer(insert_us),
+            std::serde::integer(fetch_us),
+            std::serde::integer(upsert_us),
+            std::serde::integer(ordered_us),
+            std::serde::integer(search_us),
+            std::serde::integer(duplicate_us),
+            std::serde::integer(order_by_us),
+            std::serde::integer(total_us),
+        ]
+    );
+    let root = std::serde::object(
+        ["ok", "checks", "details", "timings_us"],
+        [
+            std::serde::boolean(all_ok),
+            checks_obj,
+            details_obj,
+            timings_obj,
+        ]
+    );
+    let document = "{}";
+    match std::serde::json_encode(root) {
+        case Ok(encoded): { document = encoded; }
+        case Error(_): { document = "{\"ok\": false}"; }
+    }
+    print(document);
+    if !all_ok {
+        std::process::exit(1);
+    }
+}
