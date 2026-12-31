@@ -375,6 +375,14 @@ fn fetch_graph_body(gateway_url: Text) -> Text with net {
     return out;
 }
 
+fn to_raw_crlf(frame: Text) -> Text {
+    // Raw mode disables OPOST/ONLCR, so bare '\n' produces a diagonal
+    // staircase. Normalize every LF to "\x1b[K\r\n" (and collapse existing
+    // "\r\n" first so we never emit "\r\r\n").
+    let lf = std::text::replace(frame, "\r\n", "\n");
+    return std::text::replace(lf, "\n", "\x1b[K\r\n");
+}
+
 // run_tui_loop owns the raw-mode session: every exit path disables the mouse
 // and restores the terminal attributes before returning.
 fn run_tui_loop(
@@ -395,7 +403,7 @@ fn run_tui_loop(
             let chat_lines: List<Text> = [];
             let running = true;
             while running {
-                let frame = "\x1b[H\x1b[2J" + tui::render_tab_view_ctx(
+                let raw_frame = tui::render_tab_view_ctx(
                     tab,
                     cluster,
                     graph_body,
@@ -406,6 +414,7 @@ fn run_tui_loop(
                     universe,
                     gateway_url
                 );
+                let frame = "\x1b[?2026h\x1b[H\x1b[2J" + to_raw_crlf(raw_frame) + "\x1b[K\x1b[?2026l";
                 match std::term::term_write_raw(frame) {
                     case Ok(_): {
                         match std::term::term_read_event(250) {
