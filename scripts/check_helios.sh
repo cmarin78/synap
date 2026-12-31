@@ -26,9 +26,11 @@ if [[ "$BUILD" -eq 1 ]]; then
     if grep -qE '^fn main\(' "$f"; then
       rel="${f#$ROOT/hl/}"
       name="$(basename "$f" .hl)"
-      # hl/gateway/main.hl is the synap-gateway entry point.
+      # Entry points named main.hl map to their package binary name.
       if [[ "$rel" == "gateway/main.hl" ]]; then
         name="gateway"
+      elif [[ "$rel" == "cli/main.hl" ]]; then
+        name="cli"
       fi
       echo "building target/synap-${name} from ${f#$ROOT/}"
       helios build "$f" -o "$ROOT/target/synap-${name}"
