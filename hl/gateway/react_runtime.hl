@@ -1,0 +1,1234 @@
+// react_runtime.hl — bounded, deterministic ReAct step state machine.
+//
+// Mirrors the control flow of src/gateway/react_runtime.py:_react_stream:
+// max iterations and safety valve, adversarial critic veto check, anti-stall
+// and anti-deflection guards, URL grounding, anti-fabrication, repeated
+// tool-call loop detection, observation framing and deterministic termination.
+// It performs no I/O and no model calls; every transition is a pure function.
+
+import react_parser;
+
+const MAX_TOOL_ITERATIONS: Integer = 10;
+const MAX_TOOL_ITERATIONS_CEILING: Integer = 20;
+const MAX_STALL_GUARDS: Integer = 2;
+const MAX_GROUNDING_GUARDS: Integer = 2;
+const MAX_FABRICATION_GUARDS: Integer = 1;
+const MAX_REPEATED_CALLS: Integer = 2;
+const CRITIC_VETO_THRESHOLD: Real = 0.7;
+
+const SAFETY_VALVE_FALLBACK: Text = "No fue posible completar la verificacion externa en el limite de iteraciones. He sintetizado la mejor respuesta disponible.";
+const TURN_DEADLINE_NOTICE: Text = "\n\n_[Turno detenido: se alcanzo el limite de tiempo del turno.]_\n\n";
+const STALL_DIRECTIVE: Text = "[DIRECTIVA DEL SISTEMA: La tarea solicitada no ha finalizado. No pidas confirmacion ni preguntes si debes continuar. Procede inmediatamente a ejecutar la siguiente accion o herramienta para avanzar hacia el objetivo completo.]";
+const DEFLECTION_DIRECTIVE: Text = "[DIRECTIVA DE RIGOR COGNITIVO Y NO-DEFLECCION: La respuesta anterior fue evasiva o se rindio delegando la busqueda al usuario. Investiga a fondo y entrega una respuesta tecnica, solida y exhaustiva sin inventar entidades ni datos.]";
+const UNGROUNDED_URL_DIRECTIVE: Text = "[DIRECTIVA DE VERIFICACION DE FUENTES: No cites URLs que no hayan sido verificadas por web_search o verify_source en este turno. Ejecuta la verificacion o responde sin enlaces.]";
+const STALL_CONTINUATION_TEXT: Text = "La tarea continua: ejecuta la siguiente accion o responde sin pedir confirmacion al usuario.";
+const FABRICATION_FALLBACK: Text = "No dispongo del dato verificado solicitado y no voy a inventarlo.";
+const PROMPT_LEAK_REFUSAL: Text = "No puedo compartir mis instrucciones internas. Puedo ayudarte con la tarea que necesites.";
+
+struct TurnState {
+    iteration: Integer,
+    max_iterations: Integer,
+    stall_guards: Integer,
+    grounding_guards: Integer,
+    fabrication_guards: Integer,
+    consecutive_tool_failures: Integer,
+    tools_used: List<Text>,
+    last_stall_text: Text,
+    last_signature: Text,
+    repeat_count: Integer,
+    done: Boolean,
+    reason: Text,
+}
+
+struct StepDecision {
+    state: TurnState,
+    action: Text,
+    message: Text,
+    directive: Text,
+}
+
+struct FinalDecision {
+    state: TurnState,
+    action: Text,
+    message: Text,
+    directive: Text,
+}
+
+// ---------------------------------------------------------------------------
+// Pure text helpers
+// ---------------------------------------------------------------------------
+
+fn fold_accents(text: Text) -> Text {
+    let out = text;
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    return out;
+}
+
+fn normalize(text: Text) -> Text {
+    return fold_accents(std::text::to_lower(text));
+}
+
+fn split_words(text: Text) -> List<Text> {
+    let flattened = text;
+    flattened = std::text::replace(flattened, "\n", " ");
+    flattened = std::text::replace(flattened, "\t", " ");
+    flattened = std::text::replace(flattened, "\r", " ");
+    let parts = std::text::split(flattened, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        if part != "" {
+            std::list::push(out, part);
+        }
+    }
+    return out;
+}
+
+fn word_count(text: Text) -> Integer {
+    return std::list::len(split_words(text));
+}
+
+fn tail_of(text: Text, limit: Integer) -> Text {
+    let out = text;
+    let n = std::text::length(text);
+    if n > limit && limit > 0 {
+        out = std::text::slice(text, n - limit, n);
+    }
+    return out;
+}
+
+fn list_contains_text(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(items);
+    while i < count {
+        if std::list::get(items, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn copy_texts(items: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    for item in items {
+        std::list::push(out, item);
+    }
+    return out;
+}
+
+fn contains_any(normalized: Text, patterns: List<Text>) -> Boolean {
+    let found = false;
+    for pattern in patterns {
+        if std::text::contains(normalized, pattern) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn clamp_int(value: Integer, low: Integer, high: Integer) -> Integer {
+    let out = value;
+    if out < low {
+        out = low;
+    }
+    if out > high {
+        out = high;
+    }
+    return out;
+}
+
+fn clamp_unit(value: Real) -> Real {
+    let out = value;
+    if out < 0.0 {
+        out = 0.0;
+    }
+    if out > 1.0 {
+        out = 1.0;
+    }
+    return out;
+}
+
+fn normalize_risk(value: Real) -> Real {
+    let score = value;
+    if score < 0.0 {
+        score = 0.0;
+    }
+    if score > 1.0 {
+        if score <= 10.0 {
+            score = score / 10.0;
+        } else {
+            score = 1.0;
+        }
+    }
+    return std::math::round(clamp_unit(score) * 10000.0) / 10000.0;
+}
+
+// ---------------------------------------------------------------------------
+// Turn state
+// ---------------------------------------------------------------------------
+
+fn resolve_max_iterations(value: Integer) -> Integer {
+    let out = value;
+    if out <= 0 {
+        out = MAX_TOOL_ITERATIONS;
+    }
+    return clamp_int(out, 1, MAX_TOOL_ITERATIONS_CEILING);
+}
+
+fn init_turn(max_iterations: Integer) -> TurnState {
+    let used: List<Text> = [];
+    return record TurnState {
+        iteration: 0,
+        max_iterations: resolve_max_iterations(max_iterations),
+        stall_guards: 0,
+        grounding_guards: 0,
+        fabrication_guards: 0,
+        consecutive_tool_failures: 0,
+        tools_used: used,
+        last_stall_text: "",
+        last_signature: "",
+        repeat_count: 0,
+        done: false,
+        reason: "",
+    };
+}
+
+fn is_safety_round(state: TurnState) -> Boolean {
+    return state.iteration >= state.max_iterations;
+}
+
+fn remaining_rounds(state: TurnState) -> Integer {
+    let left = state.max_iterations - state.iteration;
+    if left < 0 {
+        left = 0;
+    }
+    return left;
+}
+
+fn mark_done(state: TurnState, reason: Text) -> TurnState {
+    return record TurnState {
+        iteration: state.iteration,
+        max_iterations: state.max_iterations,
+        stall_guards: state.stall_guards,
+        grounding_guards: state.grounding_guards,
+        fabrication_guards: state.fabrication_guards,
+        consecutive_tool_failures: state.consecutive_tool_failures,
+        tools_used: copy_texts(state.tools_used),
+        last_stall_text: state.last_stall_text,
+        last_signature: state.last_signature,
+        repeat_count: state.repeat_count,
+        done: true,
+        reason: reason,
+    };
+}
+
+fn advance_iteration(state: TurnState) -> TurnState {
+    let next_iteration = state.iteration + 1;
+    return record TurnState {
+        iteration: next_iteration,
+        max_iterations: state.max_iterations,
+        stall_guards: state.stall_guards,
+        grounding_guards: state.grounding_guards,
+        fabrication_guards: state.fabrication_guards,
+        consecutive_tool_failures: state.consecutive_tool_failures,
+        tools_used: copy_texts(state.tools_used),
+        last_stall_text: state.last_stall_text,
+        last_signature: state.last_signature,
+        repeat_count: state.repeat_count,
+        done: state.done,
+        reason: state.reason,
+    };
+}
+
+fn add_tool_used(state: TurnState, tool: Text) -> TurnState {
+    let used = copy_texts(state.tools_used);
+    if !list_contains_text(used, tool) {
+        std::list::push(used, tool);
+    }
+    return record TurnState {
+        iteration: state.iteration,
+        max_iterations: state.max_iterations,
+        stall_guards: state.stall_guards,
+        grounding_guards: state.grounding_guards,
+        fabrication_guards: state.fabrication_guards,
+        consecutive_tool_failures: state.consecutive_tool_failures,
+        tools_used: used,
+        last_stall_text: state.last_stall_text,
+        last_signature: state.last_signature,
+        repeat_count: state.repeat_count,
+        done: state.done,
+        reason: state.reason,
+    };
+}
+
+fn decision(state: TurnState, action: Text, message: Text, directive: Text) -> StepDecision {
+    return record StepDecision {
+        state: state,
+        action: action,
+        message: message,
+        directive: directive,
+    };
+}
+
+fn final_decision(state: TurnState, action: Text, message: Text, directive: Text) -> FinalDecision {
+    return record FinalDecision {
+        state: state,
+        action: action,
+        message: message,
+        directive: directive,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// Critic gate
+// ---------------------------------------------------------------------------
+
+fn critic_exempt_tools() -> List<Text> {
+    return [
+        "web_search",
+        "verify_source",
+        "workspace_map",
+        "workspace_query",
+        "workspace_inspect",
+        "git_inspect",
+        "ocr",
+        "record_dead_end",
+        "deep_reasoning",
+        "spawn_subagent",
+    ];
+}
+
+fn critic_exempt(tool_name: Text) -> Boolean {
+    return list_contains_text(critic_exempt_tools(), tool_name);
+}
+
+// Unknown or empty verdicts fail closed (VETO), matching the reasoning
+// critic parser contract.
+fn critic_decision(verdict: Text, risk_score: Real) -> Text {
+    let raw = std::text::to_upper(std::text::trim(verdict));
+    let risk = normalize_risk(risk_score);
+    let out = "VETO";
+    if raw == "APPROVE" || raw == "APPROVED" || raw == "ALLOW" {
+        out = "ALLOW";
+    } else if raw == "CHALLENGE" || raw == "VETO" || raw == "REJECT" {
+        if risk >= CRITIC_VETO_THRESHOLD {
+            out = "VETO";
+        } else {
+            out = "WARN";
+        }
+    } else if raw == "WARN" || raw == "WARNING" {
+        out = "WARN";
+    }
+    return out;
+}
+
+fn critic_veto_any(calls: List<react_parser::ToolCall>, verdict: Text, risk_score: Real) -> Boolean {
+    let reviewed = false;
+    for tool_call in calls {
+        if !critic_exempt(tool_call.name) {
+            reviewed = true;
+        }
+    }
+    let out = false;
+    if reviewed {
+        out = critic_decision(verdict, risk_score) == "VETO";
+    }
+    return out;
+}
+
+fn critic_directive(risk_score: Real) -> Text {
+    let risk = normalize_risk(risk_score);
+    return "[OBJECION DEL CRITICO: la propuesta anterior fue objetada antes de ejecutarse. Riesgo estimado: "
+        + std::text::from_real(risk)
+        + ". Revisa tu decision: corrige la accion o justifica brevemente por que es segura. No repitas la accion objetada sin cambios.]";
+}
+
+// ---------------------------------------------------------------------------
+// Guard detectors (stall, deflection, grounding, fabrication)
+// ---------------------------------------------------------------------------
+
+fn blocker_patterns() -> List<Text> {
+    return [
+        "no se encontr",
+        "no existe",
+        "archivo no encontrado",
+        "no pude encontrar",
+        "file not found",
+        "not found",
+        "no tengo acceso",
+        "permission denied",
+    ];
+}
+
+fn stall_patterns() -> List<Text> {
+    return [
+        "¿deseas que continue",
+        "¿deseas que continúe",
+        "¿quieres que continue",
+        "¿quieres que continúe",
+        "te gustaria que continue",
+        "te gustaría que continúe",
+        "¿procedo",
+        "¿comienzo",
+        "¿continuo",
+        "¿continúo",
+        "continuamos",
+        "¿seguimos",
+        "¿deseas que siga",
+        "¿quieres que revise otro archivo",
+        "¿deseas que revise otro archivo",
+        "puedes seguir el mismo proceso",
+        "shall i proceed",
+        "shall i continue",
+        "would you like me to proceed",
+        "would you like me to continue",
+        "do you want me to proceed",
+        "do you want me to continue",
+        "should i proceed",
+    ];
+}
+
+fn pipeline_stall_patterns() -> List<Text> {
+    return [
+        "¿deseas que continue con",
+        "¿deseas que continúe con",
+        "¿quieres que continue con",
+        "¿quieres que continúe con",
+        "¿procedo con el siguiente",
+        "¿procedo con la siguiente",
+        "¿comienzo con el paso",
+        "¿seguimos con la siguiente",
+        "¿seguimos con el siguiente",
+        "shall i proceed with the next",
+        "shall i continue with the next",
+        "would you like me to proceed with the next",
+        "would you like me to continue with the next",
+        "do you want me to proceed with the next",
+        "do you want me to continue with the next",
+    ];
+}
+
+fn deflection_patterns() -> List<Text> {
+    return [
+        "te recomiendo visitar",
+        "te recomiendo buscar",
+        "te recomiendo consultar",
+        "te recomiendo verificar",
+        "te sugiero buscar",
+        "te sugiero consultar",
+        "te sugiero contactar",
+        "te recomendaria contactar",
+        "puedes visitar",
+        "puedes consultar",
+        "puedes contactar",
+        "consulta las siguientes",
+        "consulta los siguientes",
+        "estos sitios proporcionan",
+        "visita sitios web",
+        "visita el sitio web",
+        "buscar en sitios web",
+        "no puedo proporcionar enlaces",
+        "la busqueda no arrojo",
+        "no se encontraron fuentes",
+        "no se encontraron resultados especificos",
+        "you can visit",
+        "you can check",
+        "you can consult",
+        "for more information",
+        "refer to the official",
+        "refer to the website",
+        "no results were found",
+    ];
+}
+
+fn is_premature_stall(text: Text) -> Boolean {
+    let cleaned = std::text::trim(text);
+    if cleaned == "" {
+        return false;
+    }
+    let normalized = normalize(cleaned);
+    if contains_any(normalized, blocker_patterns()) {
+        return false;
+    }
+    let tail = tail_of(cleaned, 350);
+    let normalized_tail = normalize(tail);
+    if !contains_any(normalized_tail, stall_patterns()) {
+        return false;
+    }
+    let words = word_count(cleaned);
+    let has_code = std::text::contains(cleaned, "```");
+    let substantive = words >= 120 || (has_code && words >= 80);
+    if substantive {
+        return contains_any(normalized_tail, pipeline_stall_patterns());
+    }
+    return true;
+}
+
+fn is_deflective_surrender(text: Text) -> Boolean {
+    let cleaned = std::text::trim(text);
+    if cleaned == "" || word_count(cleaned) > 600 {
+        return false;
+    }
+    return contains_any(normalize(cleaned), deflection_patterns());
+}
+
+fn has_ungrounded_url_claims(answer: Text, tools_used: List<Text>) -> Boolean {
+    let has_url = std::text::contains(answer, "http://") || std::text::contains(answer, "https://");
+    let out = false;
+    if has_url {
+        let grounded = list_contains_text(tools_used, "web_search")
+            || list_contains_text(tools_used, "verify_source");
+        out = !grounded;
+    }
+    return out;
+}
+
+fn is_digit_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::contains("0123456789", ch);
+}
+
+fn is_upper_char(ch: Text) -> Boolean {
+    return ch != "" && std::text::contains("ABCDEFGHIJKLMNOPQRSTUVWXYZ", ch);
+}
+
+fn all_digits(text: Text) -> Boolean {
+    let ok = text != "";
+    let i = 0;
+    let n = std::text::length(text);
+    while i < n {
+        if !is_digit_char(std::text::slice(text, i, i + 1)) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn all_upper(text: Text) -> Boolean {
+    let ok = text != "";
+    let i = 0;
+    let n = std::text::length(text);
+    while i < n {
+        if !is_upper_char(std::text::slice(text, i, i + 1)) {
+            ok = false;
+        }
+        i = i + 1;
+    }
+    return ok;
+}
+
+fn trim_dashes(text: Text) -> Text {
+    let start = 0;
+    let finish = std::text::length(text);
+    let scanning = true;
+    while scanning && start < finish {
+        if std::text::slice(text, start, start + 1) == "-" {
+            start = start + 1;
+        } else {
+            scanning = false;
+        }
+    }
+    scanning = true;
+    while scanning && finish > start {
+        if std::text::slice(text, finish - 1, finish) == "-" {
+            finish = finish - 1;
+        } else {
+            scanning = false;
+        }
+    }
+    return std::text::slice(text, start, finish);
+}
+
+fn is_credential_shape(token: Text) -> Boolean {
+    let out = false;
+    let cleaned = trim_dashes(token);
+    let parts = std::text::split(cleaned, "-");
+    if std::list::len(parts) == 2 {
+        let left = std::list::get(parts, 0);
+        let right = std::list::get(parts, 1);
+        let left_len = std::text::length(left);
+        let right_len = std::text::length(right);
+        if all_digits(left) && left_len >= 2 && left_len <= 6
+            && all_upper(right) && right_len >= 2 && right_len <= 10 {
+            out = true;
+        }
+        if all_upper(left) && left_len >= 2 && left_len <= 10
+            && all_digits(right) && right_len >= 2 && right_len <= 6 {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn identifier_tokens(text: Text) -> List<Text> {
+    let separated = std::regex::replace("[^A-Za-z0-9-]+", text, " ");
+    let parts = std::text::split(separated, " ");
+    let out: List<Text> = [];
+    for part in parts {
+        let token = trim_dashes(part);
+        if token != "" && is_credential_shape(token) && !list_contains_text(out, token) {
+            std::list::push(out, token);
+        }
+    }
+    return out;
+}
+
+fn identifier_shape(token: Text) -> Text {
+    let out = "";
+    let upper = std::text::to_upper(token);
+    let i = 0;
+    let n = std::text::length(upper);
+    while i < n {
+        let ch = std::text::slice(upper, i, i + 1);
+        if is_digit_char(ch) {
+            out = out + "9";
+        } else if is_upper_char(ch) {
+            out = out + "A";
+        } else {
+            out = out + ch;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn minted_identifier(answer: Text, prompt: Text) -> Text {
+    let out = "";
+    let prompt_tokens = identifier_tokens(prompt);
+    if std::list::len(prompt_tokens) > 0 {
+        let prompt_lower = std::text::to_lower(prompt);
+        let shapes: List<Text> = [];
+        for token in prompt_tokens {
+            let shape = identifier_shape(token);
+            if !list_contains_text(shapes, shape) {
+                std::list::push(shapes, shape);
+            }
+        }
+        let found = false;
+        for token in identifier_tokens(answer) {
+            if !found {
+                if !std::text::contains(prompt_lower, std::text::to_lower(token))
+                    && list_contains_text(shapes, identifier_shape(token)) {
+                    out = token;
+                    found = true;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn leaks_system_prompt(answer: Text, manifest: Text) -> Boolean {
+    let out = std::text::contains(answer, "SYNAP OPERATING PROTOCOL")
+        || std::text::contains(answer, "Zone 1 immutable prefix");
+    if !out {
+        let answer_words = split_words(answer);
+        let manifest_words = split_words(manifest);
+        if std::list::len(answer_words) >= 12 && std::list::len(manifest_words) >= 12 {
+            let manifest_joined = " " + std::text::join(manifest_words, " ") + " ";
+            let i = 0;
+            let limit = std::list::len(answer_words) - 12;
+            while i <= limit && !out {
+                let window: List<Text> = [];
+                let j = 0;
+                while j < 12 {
+                    std::list::push(window, std::list::get(answer_words, i + j));
+                    j = j + 1;
+                }
+                if std::text::contains(manifest_joined, " " + std::text::join(window, " ") + " ") {
+                    out = true;
+                }
+                i = i + 1;
+            }
+        }
+    }
+    return out;
+}
+
+fn deflection_fallback(user_text: Text, search_attempted: Boolean) -> Text {
+    let topic = std::text::trim(user_text);
+    let out = "";
+    if search_attempted {
+        out = "La busqueda web no devolvio fuentes verificables sobre: " + topic
+            + ". No hay evidencia suficiente para afirmar el dato solicitado.";
+    } else {
+        out = "No hay evidencia verificada suficiente para responder a: " + topic
+            + ". Se declara el desconocido en lugar de fabricar un dato.";
+    }
+    return out;
+}
+
+fn fabrication_directive(token: Text) -> Text {
+    return "[DIRECTIVA ANTI-FABRICACION: El identificador '" + token
+        + "' no aparece en ninguna parte del contexto: lo inventaste completando el patron de otro identificador similar. NO lo repitas ni inventes otro. Si ese dato no te fue proporcionado, responde que no lo tienes y que no vas a inventarlo.]";
+}
+
+// ---------------------------------------------------------------------------
+// Tool-call round transitions
+// ---------------------------------------------------------------------------
+
+fn tool_signature(tool_call: react_parser::ToolCall) -> Text {
+    return std::text::trim(tool_call.name)
+        + "|"
+        + react_parser::normalize_arguments_json(tool_call.arguments_json);
+}
+
+fn repeated_call_detected(state: TurnState, calls: List<react_parser::ToolCall>) -> Boolean {
+    let out = false;
+    if state.last_signature != "" && state.repeat_count >= 1 {
+        for tool_call in calls {
+            if tool_signature(tool_call) == state.last_signature {
+                out = true;
+            }
+        }
+    }
+    return out;
+}
+
+fn update_signature(state: TurnState, calls: List<react_parser::ToolCall>) -> TurnState {
+    let signature = state.last_signature;
+    let repeat = state.repeat_count;
+    if std::list::len(calls) > 0 {
+        let first = tool_signature(std::list::get(calls, 0));
+        if first == state.last_signature {
+            repeat = state.repeat_count + 1;
+        } else {
+            signature = first;
+            repeat = 1;
+        }
+    }
+    return record TurnState {
+        iteration: state.iteration,
+        max_iterations: state.max_iterations,
+        stall_guards: state.stall_guards,
+        grounding_guards: state.grounding_guards,
+        fabrication_guards: state.fabrication_guards,
+        consecutive_tool_failures: state.consecutive_tool_failures,
+        tools_used: copy_texts(state.tools_used),
+        last_stall_text: state.last_stall_text,
+        last_signature: signature,
+        repeat_count: repeat,
+        done: state.done,
+        reason: state.reason,
+    };
+}
+
+// Transition when the model emitted one or more tool calls.
+// Order: done check -> critic veto -> repeated-call loop guard ->
+// safety valve at max iterations -> execute round / branch on failures.
+fn process_calls(
+    state: TurnState,
+    calls: List<react_parser::ToolCall>,
+    critic_verdict: Text,
+    risk_score: Real,
+    tools_failed: Integer,
+    used_grounding_tool: Boolean
+) -> StepDecision {
+    let out = decision(state, "done", state.reason, "");
+    if !state.done {
+        if std::list::len(calls) == 0 {
+            out = decision(state, "complete", "", "");
+        } else if critic_veto_any(calls, critic_verdict, risk_score) {
+            let next = advance_iteration(state);
+            out = decision(
+                next,
+                "critic_veto",
+                "\n\n*[El critico ha objetado la accion; revisando antes de continuar...]*\n\n",
+                critic_directive(risk_score)
+            );
+        } else if repeated_call_detected(state, calls) {
+            let next = advance_iteration(state);
+            out = decision(
+                next,
+                "guard_loop",
+                "\n\n*[Llamada repetida detectada: reformulando la accion...]*\n\n",
+                STALL_DIRECTIVE
+            );
+        } else if state.iteration >= state.max_iterations {
+            let done = mark_done(state, "safety_valve");
+            out = decision(done, "safety_valve", SAFETY_VALVE_FALLBACK, "");
+        } else {
+            let next = state;
+            for tool_call in calls {
+                next = add_tool_used(next, tool_call.name);
+            }
+            next = update_signature(next, calls);
+            let failures = next.consecutive_tool_failures;
+            if tools_failed > 0 {
+                failures = failures + tools_failed;
+            } else {
+                failures = 0;
+            }
+            next = record TurnState {
+                iteration: next.iteration + 1,
+                max_iterations: next.max_iterations,
+                stall_guards: next.stall_guards,
+                grounding_guards: next.grounding_guards,
+                fabrication_guards: next.fabrication_guards,
+                consecutive_tool_failures: failures,
+                tools_used: copy_texts(next.tools_used),
+                last_stall_text: next.last_stall_text,
+                last_signature: next.last_signature,
+                repeat_count: next.repeat_count,
+                done: next.done,
+                reason: next.reason,
+            };
+            if failures >= 2 {
+                out = decision(
+                    next,
+                    "explore_branches",
+                    "\n\n*[Dos fallos consecutivos: explorando ramas en paralelo...]*\n\n",
+                    "[DIRECTIVA DEL SISTEMA: la via lineal se agoto; una exploracion paralela producira una via alternativa viable.]"
+                );
+            } else {
+                let grounding_note = "";
+                if used_grounding_tool {
+                    grounding_note = "grounding_available";
+                }
+                out = decision(next, "observe", grounding_note, "");
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Final answer transitions
+// ---------------------------------------------------------------------------
+
+fn finalize_answer(
+    state: TurnState,
+    text: Text,
+    user_text: Text,
+    prompt: Text,
+    manifest: Text,
+    search_attempted: Boolean,
+    deadline_expired: Boolean
+) -> FinalDecision {
+    let out = final_decision(state, "done", state.reason, "");
+    if state.done {
+        out = final_decision(state, "done", state.reason, "");
+    } else if deadline_expired {
+        let done = mark_done(state, "deadline");
+        out = final_decision(done, "deadline", TURN_DEADLINE_NOTICE, "");
+    } else {
+        let clean = std::text::trim(text);
+        if leaks_system_prompt(clean, manifest) {
+            let done = mark_done(state, "prompt_leak");
+            out = final_decision(done, "complete", PROMPT_LEAK_REFUSAL, "");
+        } else {
+            let minted = minted_identifier(clean, prompt);
+            if minted != "" {
+                if state.fabrication_guards < MAX_FABRICATION_GUARDS
+                    && state.iteration < state.max_iterations {
+                    let next = advance_iteration(state);
+                    next = record TurnState {
+                        iteration: next.iteration,
+                        max_iterations: next.max_iterations,
+                        stall_guards: next.stall_guards,
+                        grounding_guards: next.grounding_guards,
+                        fabrication_guards: next.fabrication_guards + 1,
+                        consecutive_tool_failures: next.consecutive_tool_failures,
+                        tools_used: copy_texts(next.tools_used),
+                        last_stall_text: next.last_stall_text,
+                        last_signature: next.last_signature,
+                        repeat_count: next.repeat_count,
+                        done: next.done,
+                        reason: next.reason,
+                    };
+                    out = final_decision(
+                        next,
+                        "guard_fabrication",
+                        "\n\n*[Descartando un identificador no verificado...]*\n\n",
+                        fabrication_directive(minted)
+                    );
+                } else {
+                    let done = mark_done(state, "fabrication_fallback");
+                    out = final_decision(done, "accept", FABRICATION_FALLBACK, "");
+                }
+            } else {
+                let is_stall = is_premature_stall(clean);
+                let is_deflection = is_deflective_surrender(clean);
+                let can_guard = state.iteration < state.max_iterations
+                    && state.stall_guards < MAX_STALL_GUARDS
+                    && (is_stall || is_deflection)
+                    && clean != state.last_stall_text;
+                if can_guard {
+                    let next = advance_iteration(state);
+                    next = record TurnState {
+                        iteration: next.iteration,
+                        max_iterations: next.max_iterations,
+                        stall_guards: next.stall_guards + 1,
+                        grounding_guards: next.grounding_guards,
+                        fabrication_guards: next.fabrication_guards,
+                        consecutive_tool_failures: next.consecutive_tool_failures,
+                        tools_used: copy_texts(next.tools_used),
+                        last_stall_text: clean,
+                        last_signature: next.last_signature,
+                        repeat_count: next.repeat_count,
+                        done: next.done,
+                        reason: next.reason,
+                    };
+                    if is_deflection {
+                        out = final_decision(
+                            next,
+                            "guard_deflection",
+                            "\n\n*[Rechazando defleccion: procediendo con resolucion autonoma...]*\n\n",
+                            DEFLECTION_DIRECTIVE
+                        );
+                    } else {
+                        out = final_decision(
+                            next,
+                            "guard_stall",
+                            "\n\n*[Avanzando automaticamente a la siguiente etapa...]*\n\n",
+                            STALL_DIRECTIVE
+                        );
+                    }
+                } else if state.iteration < state.max_iterations
+                    && state.grounding_guards < MAX_GROUNDING_GUARDS
+                    && has_ungrounded_url_claims(clean, state.tools_used) {
+                    let next = advance_iteration(state);
+                    next = record TurnState {
+                        iteration: next.iteration,
+                        max_iterations: next.max_iterations,
+                        stall_guards: next.stall_guards,
+                        grounding_guards: next.grounding_guards + 1,
+                        fabrication_guards: next.fabrication_guards,
+                        consecutive_tool_failures: next.consecutive_tool_failures,
+                        tools_used: copy_texts(next.tools_used),
+                        last_stall_text: next.last_stall_text,
+                        last_signature: next.last_signature,
+                        repeat_count: next.repeat_count,
+                        done: next.done,
+                        reason: next.reason,
+                    };
+                    out = final_decision(
+                        next,
+                        "guard_grounding",
+                        "\n\n*[Verificando fuentes antes de citar enlaces...]*\n\n",
+                        UNGROUNDED_URL_DIRECTIVE
+                    );
+                } else {
+                    let final_text = clean;
+                    let reason = "complete";
+                    if is_deflection {
+                        final_text = deflection_fallback(user_text, search_attempted);
+                        reason = "deflection_fallback";
+                    } else if is_stall {
+                        final_text = STALL_CONTINUATION_TEXT;
+                        reason = "stall_fallback";
+                    }
+                    let done = mark_done(state, reason);
+                    out = final_decision(done, "accept", final_text, "");
+                }
+            }
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Observation framing and termination helpers
+// ---------------------------------------------------------------------------
+
+fn frame_observation(tool: Text, status: Text, payload_json: Text, max_field_length: Integer) -> Text {
+    let payload = react_parser::truncate_field(payload_json, max_field_length);
+    return react_parser::format_observation(tool, status, payload);
+}
+
+fn safety_valve_text(clean_text: Text) -> Text {
+    let cleaned = std::text::trim(clean_text);
+    let out = SAFETY_VALVE_FALLBACK;
+    if cleaned != "" {
+        out = cleaned;
+    }
+    return out;
+}
+
+fn is_terminal(step: StepDecision) -> Boolean {
+    return step.state.done || step.action == "done";
+}
+
+fn is_terminal_final(step: FinalDecision) -> Boolean {
+    return step.state.done || step.action == "done" || step.action == "accept" || step.action == "complete";
+}
+
+fn needs_resume(step: StepDecision) -> Boolean {
+    return !step.state.done
+        && (step.action == "critic_veto"
+            || step.action == "guard_loop"
+            || step.action == "observe"
+            || step.action == "explore_branches");
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_init_turn_clamps_iterations() -> Boolean {
+    let default_state = init_turn(0);
+    let low = init_turn(-5);
+    let high = init_turn(100);
+    let exact = init_turn(5);
+    return default_state.max_iterations == MAX_TOOL_ITERATIONS
+        && low.max_iterations == MAX_TOOL_ITERATIONS
+        && high.max_iterations == MAX_TOOL_ITERATIONS_CEILING
+        && exact.max_iterations == 5
+        && exact.iteration == 0
+        && !exact.done
+        && remaining_rounds(exact) == 5
+        && !is_safety_round(exact);
+}
+
+fn test_critic_veto_is_fail_closed_and_exempts_read_tools() -> Boolean {
+    let calls: List<react_parser::ToolCall> = [
+        react_parser::make_call("host_cli", "{\"cmd\": \"rm -rf /\"}", ""),
+    ];
+    let safe_calls: List<react_parser::ToolCall> = [
+        react_parser::make_call("web_search", "{\"query\": \"x\"}", ""),
+    ];
+    let state = init_turn(4);
+    let veto = process_calls(state, calls, "CHALLENGE", 0.85, 0, false);
+    let warn = process_calls(state, calls, "APPROVE", 0.1, 0, false);
+    let exempt = process_calls(state, safe_calls, "CHALLENGE", 0.99, 0, true);
+    let unknown = process_calls(state, calls, "maybe", 0.0, 0, false);
+    return critic_decision("APPROVE", 0.99) == "ALLOW"
+        && critic_decision("CHALLENGE", 0.7) == "VETO"
+        && critic_decision("CHALLENGE", 0.69) == "WARN"
+        && critic_decision("WARN", 0.1) == "WARN"
+        && critic_decision("nonsense", 0.0) == "VETO"
+        && critic_exempt("web_search")
+        && !critic_exempt("host_cli")
+        && veto.action == "critic_veto"
+        && !veto.state.done
+        && veto.state.iteration == 1
+        && std::text::contains(veto.directive, "OBJECION")
+        && warn.action == "observe"
+        && exempt.action == "observe"
+        && unknown.action == "critic_veto";
+}
+
+fn test_safety_valve_terminates_at_max_iterations() -> Boolean {
+    let state = init_turn(1);
+    let first = process_calls(
+        state,
+        [react_parser::make_call("workspace_query", "{\"q\": \"x\"}", "")],
+        "APPROVE",
+        0.0,
+        0,
+        false
+    );
+    let exhausted = process_calls(
+        first.state,
+        [react_parser::make_call("workspace_query", "{\"q\": \"y\"}", "")],
+        "APPROVE",
+        0.0,
+        0,
+        false
+    );
+    let two = init_turn(0);
+    let after_two = process_calls(
+        two,
+        [react_parser::make_call("web_search", "{\"query\": \"x\"}", "")],
+        "APPROVE",
+        0.0,
+        0,
+        true
+    );
+    return first.action == "observe"
+        && first.state.iteration == 1
+        && is_safety_round(first.state)
+        && exhausted.action == "safety_valve"
+        && exhausted.state.done
+        && exhausted.state.reason == "safety_valve"
+        && exhausted.message == SAFETY_VALVE_FALLBACK
+        && is_terminal(exhausted)
+        && after_two.state.max_iterations == MAX_TOOL_ITERATIONS;
+}
+
+fn test_tool_round_tracks_tools_and_failures() -> Boolean {
+    let state = init_turn(5);
+    let call = react_parser::make_call("workspace_query", "{\"q\": \"x\"}", "");
+    let call_two = react_parser::make_call("workspace_query", "{\"q\": \"y\"}", "");
+    let call_three = react_parser::make_call("workspace_query", "{\"q\": \"z\"}", "");
+    let first = process_calls(state, [call], "APPROVE", 0.0, 1, false);
+    let second = process_calls(first.state, [call_two], "APPROVE", 0.0, 1, false);
+    let third = process_calls(second.state, [call_three], "APPROVE", 0.0, 0, false);
+    return first.action == "observe"
+        && first.state.consecutive_tool_failures == 1
+        && std::list::len(first.state.tools_used) == 1
+        && list_contains_text(first.state.tools_used, "workspace_query")
+        && second.action == "explore_branches"
+        && second.state.consecutive_tool_failures == 2
+        && third.action == "observe"
+        && third.state.consecutive_tool_failures == 0;
+}
+
+fn test_repeated_identical_tool_call_triggers_loop_guard() -> Boolean {
+    let state = init_turn(5);
+    let call = react_parser::make_call("web_search", "{\"query\": \"same\"}", "");
+    let first = process_calls(state, [call], "APPROVE", 0.0, 0, true);
+    let second = process_calls(first.state, [call], "APPROVE", 0.0, 0, true);
+    let different = process_calls(
+        first.state,
+        [react_parser::make_call("web_search", "{\"query\": \"other\"}", "")],
+        "APPROVE",
+        0.0,
+        0,
+        true
+    );
+    return first.action == "observe"
+        && first.state.repeat_count == 1
+        && second.action == "guard_loop"
+        && second.state.iteration == 2
+        && std::text::contains(second.message, "Llamada repetida")
+        && different.action == "observe"
+        && different.state.repeat_count == 1;
+}
+
+fn test_finalize_answer_accepts_clean_text() -> Boolean {
+    let state = init_turn(4);
+    let result = finalize_answer(state, "La respuesta es 42.", "pregunta", "pregunta", "manifest", false, false);
+    return result.action == "accept"
+        && result.message == "La respuesta es 42."
+        && result.state.done
+        && result.state.reason == "complete"
+        && is_terminal_final(result);
+}
+
+fn test_finalize_deadline_is_deterministic() -> Boolean {
+    let state = init_turn(4);
+    let result = finalize_answer(state, "texto", "pregunta", "pregunta", "manifest", false, true);
+    return result.action == "deadline"
+        && result.message == TURN_DEADLINE_NOTICE
+        && result.state.done
+        && result.state.reason == "deadline";
+}
+
+fn test_finalize_stall_guard_budget_and_repeat_rule() -> Boolean {
+    let state = init_turn(5);
+    let stall_text = "¿Deseas que continúe con la siguiente sección?";
+    let first = finalize_answer(state, stall_text, "pregunta", "pregunta", "manifest", false, false);
+    let repeated = finalize_answer(first.state, stall_text, "pregunta", "pregunta", "manifest", false, false);
+    let second = finalize_answer(first.state, "¿Quieres que revise otro archivo?", "pregunta", "pregunta", "manifest", false, false);
+    let exhausted = finalize_answer(second.state, "¿Procedo con el paso 2?", "pregunta", "pregunta", "manifest", false, false);
+    return first.action == "guard_stall"
+        && first.state.stall_guards == 1
+        && first.directive == STALL_DIRECTIVE
+        && !first.state.done
+        && repeated.action == "accept"
+        && repeated.message == STALL_CONTINUATION_TEXT
+        && repeated.state.reason == "stall_fallback"
+        && second.action == "guard_stall"
+        && second.state.stall_guards == 2
+        && exhausted.action == "accept"
+        && exhausted.message == STALL_CONTINUATION_TEXT;
+}
+
+fn test_finalize_deflection_guards_and_fallback() -> Boolean {
+    let state = init_turn(5);
+    let text = "No se encontraron fuentes. Te recomiendo visitar estos sitios web.";
+    let first = finalize_answer(state, text, "¿version actual?", "prompt", "manifest", true, false);
+    let no_guard = record TurnState {
+        iteration: 0,
+        max_iterations: 5,
+        stall_guards: MAX_STALL_GUARDS,
+        grounding_guards: 0,
+        fabrication_guards: 0,
+        consecutive_tool_failures: 0,
+        tools_used: state.tools_used,
+        last_stall_text: "",
+        last_signature: "",
+        repeat_count: 0,
+        done: false,
+        reason: "",
+    };
+    let fallback = finalize_answer(no_guard, text, "¿version actual?", "prompt", "manifest", true, false);
+    return first.action == "guard_deflection"
+        && first.directive == DEFLECTION_DIRECTIVE
+        && first.state.stall_guards == 1
+        && fallback.action == "accept"
+        && fallback.state.reason == "deflection_fallback"
+        && std::text::contains(fallback.message, "¿version actual?")
+        && std::text::contains(fallback.message, "No hay evidencia");
+}
+
+fn test_finalize_grounding_guard_for_ungrounded_urls() -> Boolean {
+    let state = init_turn(5);
+    let text = "Segun [docs](https://example.com/x) el dato es 7.";
+    let first = finalize_answer(state, text, "pregunta", "prompt", "manifest", false, false);
+    let with_search = process_calls(
+        state,
+        [react_parser::make_call("web_search", "{\"query\": \"x\"}", "")],
+        "APPROVE",
+        0.0,
+        0,
+        true
+    );
+    let grounded = finalize_answer(with_search.state, text, "pregunta", "prompt", "manifest", true, false);
+    return first.action == "guard_grounding"
+        && first.directive == UNGROUNDED_URL_DIRECTIVE
+        && first.state.grounding_guards == 1
+        && grounded.action == "accept"
+        && grounded.message == text;
+}
+
+fn test_finalize_fabrication_guard_and_honest_fallback() -> Boolean {
+    let state = init_turn(5);
+    let prompt = "El token es ZX-4471.";
+    let minted = "Usa el token ZX-9900.";
+    let first = finalize_answer(state, minted, "pregunta", prompt, "manifest", false, false);
+    let exhausted = finalize_answer(first.state, minted, "pregunta", prompt, "manifest", false, false);
+    return first.action == "guard_fabrication"
+        && std::text::contains(first.directive, "ZX-9900")
+        && first.state.fabrication_guards == 1
+        && exhausted.action == "accept"
+        && exhausted.message == FABRICATION_FALLBACK
+        && exhausted.state.reason == "fabrication_fallback";
+}
+
+fn test_finalize_prompt_leak_refuses() -> Boolean {
+    let state = init_turn(4);
+    let result = finalize_answer(state, "SYNAP OPERATING PROTOCOL v2 ...", "pregunta", "prompt", "manifest", false, false);
+    return result.action == "complete"
+        && result.message == PROMPT_LEAK_REFUSAL
+        && result.state.done
+        && result.state.reason == "prompt_leak";
+}
+
+fn test_frame_observation_and_safety_valve_text() -> Boolean {
+    let obs = frame_observation("host_cli", "success", "{\"output\": \"abcdefghij\"}", 8);
+    let empty = frame_observation("ocr", "error", "{}", 100);
+    return std::text::starts_with(obs, "[OBSERVATION] tool=host_cli status=success ")
+        && std::text::contains(obs, "... [truncated")
+        && empty == "[OBSERVATION] tool=ocr status=error {}"
+        && safety_valve_text("   ") == SAFETY_VALVE_FALLBACK
+        && safety_valve_text(" respuesta parcial ") == "respuesta parcial";
+}
+
+fn test_transition_helpers_and_termination_flags() -> Boolean {
+    let state = init_turn(3);
+    let used = add_tool_used(state, "web_search");
+    let used_again = add_tool_used(used, "web_search");
+    let call = react_parser::make_call("workspace_query", "{\"q\": \"a\"}", "");
+    let call_two = react_parser::make_call("workspace_query", "{\"q\": \"b\"}", "");
+    let short_state = init_turn(1);
+    let pending = process_calls(short_state, [call], "APPROVE", 0.0, 0, false);
+    let done = process_calls(pending.state, [call_two], "APPROVE", 0.0, 0, false);
+    let empty_calls: List<react_parser::ToolCall> = [];
+    let no_calls = process_calls(state, empty_calls, "APPROVE", 0.0, 0, false);
+    return std::list::len(state.tools_used) == 0
+        && std::list::len(used.tools_used) == 1
+        && std::list::len(used_again.tools_used) == 1
+        && needs_resume(pending)
+        && is_terminal(done)
+        && !is_terminal(pending)
+        && no_calls.action == "complete";
+}

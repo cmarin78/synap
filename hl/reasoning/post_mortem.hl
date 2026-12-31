@@ -1,0 +1,1035 @@
+// post_mortem.hl — failure-to-heuristic consolidation schema,
+// deduplication rules and dead-end extraction hooks.
+//
+// Mirrors src/reasoning/post_mortem_consolidator.py: Heuristic shape,
+// deterministic extraction (rectified errors, success patterns, user
+// corrections), synthesis parsing, merge/dedup by (trigger, action) and
+// periodic consolidation scheduling.
+
+const DEFAULT_PERIODIC_EVICTIONS: Integer = 16;
+const MAX_SYNTHESIS_HEURISTICS: Integer = 64;
+const MAX_ERROR_CHARS: Integer = 180;
+const DEFAULT_CONFIDENCE: Real = 0.5;
+
+const EXPERIENCE_DIRECTIVE_PREFIX: Text = "[EXPERIENCIA PREVIA CONSOLIDADA:";
+
+struct Heuristic {
+    trigger: Text,
+    lesson: Text,
+    avoid: Text,
+    action: Text,
+    confidence: Real,
+}
+
+struct TurnEvent {
+    turn_role: Text,
+    content: Text,
+}
+
+struct ObservationFields {
+    tool: Text,
+    status: Text,
+}
+
+struct DeadEndHook {
+    concept_name: Text,
+    rationale: Text,
+    penalty_weight: Real,
+    domain: Text,
+}
+
+struct ExtractedObject {
+    found: Boolean,
+    body: Text,
+    end_index: Integer,
+}
+
+// ---------------------------------------------------------------------------
+// Normalization helpers
+// ---------------------------------------------------------------------------
+
+fn fold_accents(text: Text) -> Text {
+    let out = text;
+    out = std::text::replace(out, "á", "a");
+    out = std::text::replace(out, "é", "e");
+    out = std::text::replace(out, "í", "i");
+    out = std::text::replace(out, "ó", "o");
+    out = std::text::replace(out, "ú", "u");
+    out = std::text::replace(out, "ü", "u");
+    out = std::text::replace(out, "ñ", "n");
+    return out;
+}
+
+fn normalize(text: Text) -> Text {
+    return fold_accents(std::text::to_lower(text));
+}
+
+fn clamp_unit(value: Real) -> Real {
+    let out = value;
+    if out < 0.0 {
+        out = 0.0;
+    }
+    if out > 1.0 {
+        out = 1.0;
+    }
+    return out;
+}
+
+fn clamp_conf(value: Real) -> Real {
+    return std::math::round(clamp_unit(value) * 10000.0) / 10000.0;
+}
+
+fn slice_chars(text: Text, limit: Integer) -> Text {
+    let out = text;
+    if std::text::length(out) > limit {
+        out = std::text::slice(out, 0, limit);
+    }
+    return out;
+}
+
+fn list_contains_text(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    let i = 0;
+    let count = std::list::len(items);
+    while i < count {
+        if std::list::get(items, i) == wanted {
+            found = true;
+        }
+        i = i + 1;
+    }
+    return found;
+}
+
+fn remove_first(items: List<Text>, wanted: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let removed = false;
+    for item in items {
+        if !removed && item == wanted {
+            removed = true;
+        } else {
+            std::list::push(out, item);
+        }
+    }
+    return out;
+}
+
+fn strip_fence(text: Text) -> Text {
+    let out = std::text::trim(text);
+    if std::text::starts_with(out, "```") {
+        match std::text::index_of(out, "\n") {
+            case Ok(line_end): {
+                out = std::text::trim(std::text::slice(out, line_end + 1, std::text::length(out)));
+            }
+            case Error(_): {
+                out = "";
+            }
+        }
+    }
+    if std::text::ends_with(out, "```") {
+        let n = std::text::length(out);
+        if n >= 3 {
+            out = std::text::trim(std::text::slice(out, 0, n - 3));
+        }
+    }
+    return out;
+}
+
+fn extract_balanced_json(text: Text) -> ExtractedObject {
+    let empty = record ExtractedObject {
+        found: false,
+        body: "",
+        end_index: 0,
+    };
+    match std::text::index_of(text, "{") {
+        case Ok(start): {
+            let n = std::text::length(text);
+            let depth = 0;
+            let in_string = false;
+            let escaped = false;
+            let i = start;
+            while i < n {
+                let ch = std::text::slice(text, i, i + 1);
+                if escaped {
+                    escaped = false;
+                } else if ch == "\\" {
+                    escaped = true;
+                } else if ch == "\"" {
+                    in_string = !in_string;
+                } else if !in_string {
+                    if ch == "{" {
+                        depth = depth + 1;
+                    } else if ch == "}" {
+                        depth = depth - 1;
+                        if depth == 0 {
+                            return record ExtractedObject {
+                                found: true,
+                                body: std::text::slice(text, start, i + 1),
+                                end_index: i + 1,
+                            };
+                        }
+                    }
+                }
+                i = i + 1;
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return empty;
+}
+
+// ---------------------------------------------------------------------------
+// Markers and heuristic schema
+// ---------------------------------------------------------------------------
+
+fn correction_markers() -> List<Text> {
+    return [
+        "no, ",
+        "no ",
+        "incorrect",
+        "mal ",
+        "equivoc",
+        "en realidad",
+        "realmente",
+        "eso no",
+        "eso es",
+        "no es ",
+        "no era",
+        "usa ",
+        "usa el ",
+        "usa la ",
+        "deberia",
+        "deberias",
+        "cambia ",
+        "corrige",
+        "corregir",
+        "another",
+        "actually",
+        "wrong",
+        "instead",
+        "not that",
+        "you should",
+        "the path is",
+        "it is in",
+        "look in",
+        "try again",
+        "fix that",
+    ];
+}
+
+fn error_markers() -> List<Text> {
+    return [
+        "error",
+        "failed",
+        "failure",
+        "traceback",
+        "exception",
+        "not found",
+        "no such file",
+        "permission denied",
+        "timeout",
+        "timed out",
+        "refused",
+        "veto",
+        "vetado",
+        "objeta",
+        "rejected",
+    ];
+}
+
+fn dead_end_markers() -> List<Text> {
+    return [
+        "no existe",
+        "incompatible",
+        "bloquea",
+        "does not exist",
+        "not found",
+        "cannot run",
+        "failed",
+        "rejected",
+    ];
+}
+
+fn is_correction(text: Text) -> Boolean {
+    let lowered = normalize(text);
+    let found = false;
+    if lowered != "" {
+        for marker in correction_markers() {
+            if std::text::contains(lowered, marker) {
+                found = true;
+            }
+        }
+    }
+    return found;
+}
+
+fn looks_like_error(content: Text) -> Boolean {
+    let lowered = normalize(content);
+    let found = false;
+    for marker in error_markers() {
+        if std::text::contains(lowered, marker) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn looks_like_dead_end(text: Text) -> Boolean {
+    let lowered = normalize(text);
+    let found = false;
+    for marker in dead_end_markers() {
+        if std::text::contains(lowered, marker) {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn is_substantive(heuristic: Heuristic) -> Boolean {
+    return std::text::trim(heuristic.action) != "" || std::text::trim(heuristic.lesson) != "";
+}
+
+fn normalize_heuristic(heuristic: Heuristic) -> Heuristic {
+    return record Heuristic {
+        trigger: std::text::trim(heuristic.trigger),
+        lesson: std::text::trim(heuristic.lesson),
+        avoid: std::text::trim(heuristic.avoid),
+        action: std::text::trim(heuristic.action),
+        confidence: clamp_conf(heuristic.confidence),
+    };
+}
+
+fn heuristic_key(heuristic: Heuristic) -> Text {
+    let digest = std::crypto::sha256(std::text::trim(heuristic.trigger) + "|" + std::text::trim(heuristic.action));
+    return std::text::slice(digest, 0, 16);
+}
+
+// ---------------------------------------------------------------------------
+// Turn observation parsing and deterministic extraction
+// ---------------------------------------------------------------------------
+
+fn token_after(text: Text, marker: Text) -> Text {
+    let out = "";
+    match std::text::index_of(text, marker) {
+        case Ok(pos): {
+            let start = pos + std::text::length(marker);
+            let n = std::text::length(text);
+            let i = start;
+            let scanning = true;
+            while i < n && scanning {
+                let ch = std::text::slice(text, i, i + 1);
+                if ch == " " || ch == "\n" || ch == "\t" || ch == "}" || ch == "," {
+                    scanning = false;
+                } else {
+                    i = i + 1;
+                }
+            }
+            out = std::text::slice(text, start, i);
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn observation_fields(content: Text) -> ObservationFields {
+    let tool = token_after(content, "tool=");
+    let status = token_after(content, "status=");
+    let trimmed = std::text::trim(content);
+    if tool == "" && std::text::starts_with(trimmed, "{") {
+        match std::serde::json_decode(trimmed) {
+            case Ok(value): {
+                match std::serde::get(value, "tool") {
+                    case Ok(member): {
+                        match std::serde::as_text(member) {
+                            case Ok(text): {
+                                tool = text;
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+                match std::serde::get(value, "status") {
+                    case Ok(member): {
+                        match std::serde::as_text(member) {
+                            case Ok(text): {
+                                status = text;
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return record ObservationFields {
+        tool: tool,
+        status: status,
+    };
+}
+
+fn summarise_error(observation: Text) -> Text {
+    let out = "";
+    match std::text::index_of(observation, "\"error\"") {
+        case Ok(pos): {
+            match std::text::index_of_from(observation, ":", pos) {
+                case Ok(colon): {
+                    match std::text::index_of_from(observation, "\"", colon + 1) {
+                        case Ok(open_quote): {
+                            match std::text::index_of_from(observation, "\"", open_quote + 1) {
+                                case Ok(close_quote): {
+                                    out = std::text::slice(observation, open_quote + 1, close_quote);
+                                }
+                                case Error(_): {
+                                }
+                            }
+                        }
+                        case Error(_): {
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    out = std::text::trim(out);
+    if out == "" {
+        out = std::text::trim(slice_chars(observation, MAX_ERROR_CHARS));
+    }
+    if out == "" {
+        out = "la llamada fallo";
+    }
+    return slice_chars(out, MAX_ERROR_CHARS);
+}
+
+fn success_pattern(tools: List<Text>) -> Heuristic {
+    let unique: List<Text> = [];
+    for tool in tools {
+        if !list_contains_text(unique, tool) {
+            std::list::push(unique, tool);
+        }
+    }
+    let sequence = std::text::join(unique, " -> ");
+    return record Heuristic {
+        trigger: "cuando hay que resolver una tarea con las herramientas " + sequence,
+        lesson: "la secuencia " + sequence + " resolvio la tarea sin intervencion",
+        avoid: "cambiar el orden de las herramientas sin motivo",
+        action: "ejecutar " + sequence + " en ese orden",
+        confidence: 0.55,
+    };
+}
+
+fn rectified_error_heuristic(tool: Text, error_text: Text) -> Heuristic {
+    return record Heuristic {
+        trigger: "cuando la herramienta '" + tool + "' falla y hay que reintentarla",
+        lesson: "el error de '" + tool + "' se corrigio reintentando la llamada con la referencia correcta",
+        avoid: summarise_error(error_text),
+        action: "reintentar '" + tool + "' con los argumentos corregidos antes de abandonar la via",
+        confidence: 0.65,
+    };
+}
+
+fn correction_heuristic(content: Text) -> Heuristic {
+    let trimmed = std::text::trim(content);
+    return record Heuristic {
+        trigger: slice_chars(trimmed, 160),
+        lesson: "el usuario corrigio la ruta o el dato: su correccion prevalece sobre la suposicion del asistente",
+        avoid: "seguir la suposicion que el usuario corrigio",
+        action: slice_chars(trimmed, 400),
+        confidence: 0.8,
+    };
+}
+
+// Deterministic extraction: rectified failures, success runs and user
+// corrections. The output order is stable for a fixed event list.
+fn extract_heuristics(events: List<TurnEvent>) -> List<Heuristic> {
+    let heuristics: List<Heuristic> = [];
+
+    // 1. Rectified errors: a failure followed by a success of the same tool.
+    let failed_tools: List<Text> = [];
+    let failed_errors: List<Text> = [];
+    for event in events {
+        if std::text::to_upper(std::text::trim(event.turn_role)) != "TOOL" {
+        } else {
+            let fields = observation_fields(event.content);
+            if fields.tool != "" {
+                if fields.status != "" && fields.status != "success" {
+                    if !list_contains_text(failed_tools, fields.tool) {
+                        std::list::push(failed_tools, fields.tool);
+                        std::list::push(failed_errors, event.content);
+                    }
+                } else if fields.status == "success" && list_contains_text(failed_tools, fields.tool) {
+                    let error_text = "";
+                    let i = 0;
+                    let count = std::list::len(failed_tools);
+                    while i < count {
+                        if std::list::get(failed_tools, i) == fields.tool && error_text == "" {
+                            error_text = std::list::get(failed_errors, i);
+                        }
+                        i = i + 1;
+                    }
+                    std::list::push(heuristics, rectified_error_heuristic(fields.tool, error_text));
+                    failed_tools = remove_first(failed_tools, fields.tool);
+                }
+            }
+        }
+    }
+
+    // 2. Success patterns: consecutive successful tool calls.
+    let run: List<Text> = [];
+    for event in events {
+        let role_name = std::text::to_upper(std::text::trim(event.turn_role));
+        let flush = role_name != "TOOL";
+        let tool = "";
+        let status = "";
+        if !flush {
+            let fields = observation_fields(event.content);
+            tool = fields.tool;
+            status = fields.status;
+            if tool == "" {
+                flush = true;
+            }
+        }
+        if flush {
+            if std::list::len(run) > 0 {
+                std::list::push(heuristics, success_pattern(run));
+            }
+            run = [];
+        } else if status == "success" {
+            std::list::push(run, tool);
+        } else {
+            if std::list::len(run) > 0 {
+                std::list::push(heuristics, success_pattern(run));
+            }
+            run = [];
+        }
+    }
+    if std::list::len(run) > 0 {
+        std::list::push(heuristics, success_pattern(run));
+    }
+
+    // 3. User corrections: the human said what was wrong.
+    for event in events {
+        if std::text::to_upper(std::text::trim(event.turn_role)) == "USER" {
+            let content = std::text::trim(event.content);
+            if content != "" && is_correction(content) {
+                std::list::push(heuristics, correction_heuristic(content));
+            }
+        }
+    }
+
+    return heuristics;
+}
+
+// ---------------------------------------------------------------------------
+// Synthesis parsing and deduplication/merge
+// ---------------------------------------------------------------------------
+
+fn member_text(value: Text, key: Text) -> Text {
+    let out = "";
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::as_text(member) {
+                case Ok(text): {
+                    out = text;
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn member_confidence(value: Text, key: Text) -> Real {
+    let out = DEFAULT_CONFIDENCE;
+    match std::serde::get(value, key) {
+        case Ok(member): {
+            match std::serde::kind(member) {
+                case Ok(kind): {
+                    if kind == "integer" {
+                        match std::serde::as_integer(member) {
+                            case Ok(number): {
+                                out = clamp_conf(std::math::to_real(number));
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    } else if kind == "real" {
+                        match std::serde::as_real(member) {
+                            case Ok(number): {
+                                out = clamp_conf(number);
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    } else if kind == "text" {
+                        match std::serde::as_text(member) {
+                            case Ok(text): {
+                                match std::text::parse_real(std::text::trim(text)) {
+                                    case Ok(number): {
+                                        out = clamp_conf(number);
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                }
+                case Error(_): {
+                }
+            }
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn parse_heuristic_item(item: Text) -> Heuristic {
+    return normalize_heuristic(record Heuristic {
+        trigger: member_text(item, "trigger"),
+        lesson: member_text(item, "lesson"),
+        avoid: member_text(item, "avoid"),
+        action: member_text(item, "action"),
+        confidence: member_confidence(item, "confidence"),
+    });
+}
+
+fn parse_synthesis(raw: Text) -> List<Heuristic> {
+    let out: List<Heuristic> = [];
+    let cleaned = strip_fence(raw);
+    let payload = "";
+    let decoded = false;
+    if cleaned != "" {
+        match std::serde::json_decode(cleaned) {
+            case Ok(value): {
+                match std::serde::kind(value) {
+                    case Ok(kind): {
+                        if kind == "object" {
+                            payload = value;
+                            decoded = true;
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+        if !decoded {
+            let extracted = extract_balanced_json(cleaned);
+            if extracted.found {
+                match std::serde::json_decode(extracted.body) {
+                    case Ok(value): {
+                        match std::serde::kind(value) {
+                            case Ok(kind): {
+                                if kind == "object" {
+                                    payload = value;
+                                    decoded = true;
+                                }
+                            }
+                            case Error(_): {
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+        }
+    }
+    if decoded {
+        match std::serde::get(payload, "heuristics") {
+            case Ok(list_value): {
+                match std::serde::kind(list_value) {
+                    case Ok(kind): {
+                        if kind == "list" {
+                            let count = match std::serde::len(list_value) {
+                                case Ok(number): number;
+                                case Error(_): 0;
+                            };
+                            let limit = count;
+                            if limit > MAX_SYNTHESIS_HEURISTICS {
+                                limit = MAX_SYNTHESIS_HEURISTICS;
+                            }
+                            let i = 0;
+                            while i < limit {
+                                match std::serde::at(list_value, i) {
+                                    case Ok(item): {
+                                        match std::serde::kind(item) {
+                                            case Ok(item_kind): {
+                                                if item_kind == "object" {
+                                                    std::list::push(out, parse_heuristic_item(item));
+                                                }
+                                            }
+                                            case Error(_): {
+                                            }
+                                        }
+                                    }
+                                    case Error(_): {
+                                    }
+                                }
+                                i = i + 1;
+                            }
+                        }
+                    }
+                    case Error(_): {
+                    }
+                }
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+fn merge_pair(previous: Heuristic, refined: Heuristic) -> Heuristic {
+    let trigger = previous.trigger;
+    if refined.trigger != "" {
+        trigger = refined.trigger;
+    }
+    let lesson = previous.lesson;
+    if refined.lesson != "" {
+        lesson = refined.lesson;
+    }
+    let avoid = previous.avoid;
+    if refined.avoid != "" {
+        avoid = refined.avoid;
+    }
+    let action = previous.action;
+    if refined.action != "" {
+        action = refined.action;
+    }
+    let confidence = previous.confidence;
+    if refined.confidence > confidence {
+        confidence = refined.confidence;
+    }
+    return record Heuristic {
+        trigger: trigger,
+        lesson: lesson,
+        avoid: avoid,
+        action: action,
+        confidence: clamp_conf(confidence),
+    };
+}
+
+// Deduplicate by (trigger, action): the first extracted occurrence wins on
+// wording, a refined duplicate fills empties and raises confidence.
+fn merge_heuristics(extracted: List<Heuristic>, refined: List<Heuristic>) -> List<Heuristic> {
+    let keys: List<Text> = [];
+    let values: List<Heuristic> = [];
+    for item in extracted {
+        let normalized = normalize_heuristic(item);
+        let key = heuristic_key(normalized);
+        let index = -1;
+        let i = 0;
+        let count = std::list::len(keys);
+        while i < count {
+            if std::list::get(keys, i) == key {
+                index = i;
+            }
+            i = i + 1;
+        }
+        if index >= 0 {
+            std::list::set(values, index, normalized);
+        } else {
+            std::list::push(keys, key);
+            std::list::push(values, normalized);
+        }
+    }
+    for item in refined {
+        let normalized = normalize_heuristic(item);
+        let key = heuristic_key(normalized);
+        let index = -1;
+        let i = 0;
+        let count = std::list::len(keys);
+        while i < count {
+            if std::list::get(keys, i) == key {
+                index = i;
+            }
+            i = i + 1;
+        }
+        if index >= 0 {
+            std::list::set(values, index, merge_pair(std::list::get(values, index), normalized));
+        } else {
+            std::list::push(keys, key);
+            std::list::push(values, normalized);
+        }
+    }
+    let out: List<Heuristic> = [];
+    for value in values {
+        std::list::push(out, value);
+    }
+    return out;
+}
+
+fn merge_substantive(extracted: List<Heuristic>, refined: List<Heuristic>) -> List<Heuristic> {
+    let merged = merge_heuristics(extracted, refined);
+    let out: List<Heuristic> = [];
+    for item in merged {
+        if is_substantive(item) {
+            std::list::push(out, item);
+        }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Dead-end extraction hooks and periodic scheduling
+// ---------------------------------------------------------------------------
+
+fn dead_end_from_objection(objection: Text, rationale_prefix: Text) -> Result<DeadEndHook, Text> {
+    let out: Result<DeadEndHook, Text> = Error("objection is not a dead end");
+    let cleaned = std::text::trim(objection);
+    if std::text::length(cleaned) > 0 && looks_like_dead_end(cleaned) {
+        let prefix = std::text::trim(rationale_prefix);
+        let rationale = cleaned;
+        if prefix != "" {
+            rationale = prefix + " " + cleaned;
+        }
+        out = Ok(record DeadEndHook {
+            concept_name: slice_chars(cleaned, 500),
+            rationale: slice_chars(rationale, 1000),
+            penalty_weight: 1.0,
+            domain: "dead_end",
+        });
+    }
+    return out;
+}
+
+fn dead_end_from_heuristic(heuristic: Heuristic) -> Result<DeadEndHook, Text> {
+    let out: Result<DeadEndHook, Text> = Error("heuristic is not a dead end");
+    let candidate = std::text::trim(heuristic.avoid);
+    let text = "";
+    if candidate != "" {
+        text = candidate;
+    } else {
+        text = std::text::trim(heuristic.lesson);
+    }
+    if looks_like_dead_end(text) {
+        match dead_end_from_objection(text, "Post-mortem dead end:") {
+            case Ok(hook): {
+                out = Ok(hook);
+            }
+            case Error(_): {
+            }
+        }
+    }
+    return out;
+}
+
+fn periodic_due(evicted_turns: Integer, last_consolidated: Integer, interval_evictions: Integer) -> Boolean {
+    let due = false;
+    if interval_evictions > 0 && evicted_turns - last_consolidated >= interval_evictions {
+        due = true;
+    }
+    return due;
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+fn test_heuristic_substantive_and_normalization() -> Boolean {
+    let raw = record Heuristic {
+        trigger: "  trigger ",
+        lesson: "",
+        avoid: " avoid ",
+        action: "  ",
+        confidence: 1.5,
+    };
+    let normalized = normalize_heuristic(raw);
+    let actionable = normalize_heuristic(record Heuristic { trigger: "", lesson: "", avoid: "", action: "  do it ", confidence: 0.5 });
+    let empty = normalize_heuristic(record Heuristic { trigger: "", lesson: " ", avoid: "", action: "", confidence: -0.2 });
+    return !is_substantive(raw)
+        && !is_substantive(normalized)
+        && is_substantive(actionable)
+        && normalized.trigger == "trigger"
+        && normalized.avoid == "avoid"
+        && normalized.confidence == 1.0
+        && actionable.action == "do it"
+        && !is_substantive(empty)
+        && empty.confidence == 0.0;
+}
+
+fn test_heuristic_key_is_deterministic_and_content_bound() -> Boolean {
+    let a = record Heuristic { trigger: "t", lesson: "", avoid: "", action: "a", confidence: 0.5 };
+    let b = record Heuristic { trigger: "t", lesson: "otra", avoid: "", action: "a", confidence: 0.9 };
+    let c = record Heuristic { trigger: "t", lesson: "", avoid: "", action: "b", confidence: 0.5 };
+    return heuristic_key(a) == heuristic_key(b)
+        && heuristic_key(a) != heuristic_key(c)
+        && std::text::length(heuristic_key(a)) == 16;
+}
+
+fn test_parse_synthesis_valid_fenced_and_bounds() -> Boolean {
+    let raw = "```json\n{\"heuristics\": [{\"trigger\": \"t1\", \"lesson\": \"l1\", \"avoid\": \"a1\", \"action\": \"do\", \"confidence\": 0.7}, {\"trigger\": \"t2\", \"lesson\": \"l2\", \"avoid\": \"\", \"action\": \"other\", \"confidence\": 3}]}\n```";
+    let parsed = parse_synthesis(raw);
+    let bad = parse_synthesis("no json");
+    let wrong = parse_synthesis("{\"heuristics\": \"nope\"}");
+    return std::list::len(parsed) == 2
+        && parsed[0].trigger == "t1"
+        && parsed[0].confidence == 0.7
+        && parsed[1].confidence == 1.0
+        && std::list::len(bad) == 0
+        && std::list::len(wrong) == 0;
+}
+
+fn test_parse_synthesis_defaults_confidence_and_skips_non_objects() -> Boolean {
+    let raw = "{\"heuristics\": [\"x\", {\"trigger\": \"t\", \"action\": \"a\"}]}";
+    let parsed = parse_synthesis(raw);
+    return std::list::len(parsed) == 1
+        && parsed[0].confidence == DEFAULT_CONFIDENCE
+        && parsed[0].lesson == "";
+}
+
+fn test_merge_deduplicates_and_keeps_max_confidence() -> Boolean {
+    let extracted: List<Heuristic> = [
+        record Heuristic { trigger: "t", lesson: "", avoid: "old", action: "a", confidence: 0.6 },
+        record Heuristic { trigger: "t", lesson: "dup", avoid: "x", action: "a", confidence: 0.4 },
+    ];
+    let refined: List<Heuristic> = [
+        record Heuristic { trigger: "t", lesson: "refined lesson", avoid: "", action: "a", confidence: 0.9 },
+        record Heuristic { trigger: "t2", lesson: "new", avoid: "", action: "b", confidence: 0.5 },
+    ];
+    let merged = merge_heuristics(extracted, refined);
+    let empty_refined: List<Heuristic> = [];
+    let only_substantive = merge_substantive(
+        [record Heuristic { trigger: "empty", lesson: "", avoid: "", action: "", confidence: 0.5 }],
+        empty_refined
+    );
+    return std::list::len(merged) == 2
+        && merged[0].trigger == "t"
+        && merged[0].lesson == "refined lesson"
+        && merged[0].avoid == "x"
+        && merged[0].confidence == 0.9
+        && merged[1].trigger == "t2"
+        && std::list::len(only_substantive) == 0;
+}
+
+fn test_observation_fields_from_text_and_json() -> Boolean {
+    let prefixed = observation_fields("[OBSERVATION] tool=host_cli status=error {\"error\": \"boom\"}");
+    let json_body = observation_fields("{\"tool\": \"web_search\", \"status\": \"success\"}");
+    let empty = observation_fields("nada");
+    return prefixed.tool == "host_cli"
+        && prefixed.status == "error"
+        && json_body.tool == "web_search"
+        && json_body.status == "success"
+        && empty.tool == ""
+        && empty.status == "";
+}
+
+fn test_is_correction_and_error_markers() -> Boolean {
+    return is_correction("No, la ruta es otra")
+        && is_correction("Actually you should use the other file")
+        && is_correction("Deberías corregir la ruta")
+        && !is_correction("explica el algoritmo")
+        && looks_like_error("Traceback: permission denied")
+        && looks_like_error("status=error")
+        && !looks_like_error("todo correcto");
+}
+
+fn test_summarise_error_extracts_json_error_or_truncates() -> Boolean {
+    let from_json = summarise_error("{\"error\": \"boom\", \"tool\": \"x\"}");
+    let plain = summarise_error("fallo de conexion");
+    return from_json == "boom"
+        && plain == "fallo de conexion"
+        && summarise_error("") == "la llamada fallo";
+}
+
+fn test_extract_rectified_error_from_turns() -> Boolean {
+    let events: List<TurnEvent> = [
+        record TurnEvent { turn_role: "TOOL", content: "[OBSERVATION] tool=host_cli status=error {\"error\": \"permission denied\"}" },
+        record TurnEvent { turn_role: "TOOL", content: "[OBSERVATION] tool=host_cli status=success {\"output\": \"ok\"}" },
+    ];
+    let extracted = extract_heuristics(events);
+    let rectified_found = false;
+    for item in extracted {
+        if std::text::contains(item.avoid, "permission denied") && item.confidence == 0.65 {
+            rectified_found = true;
+        }
+    }
+    return rectified_found && std::list::len(extracted) == 2;
+}
+
+fn test_extract_success_pattern_dedupes_tool_order() -> Boolean {
+    let events: List<TurnEvent> = [
+        record TurnEvent { turn_role: "TOOL", content: "tool=alpha status=success {}" },
+        record TurnEvent { turn_role: "TOOL", content: "tool=beta status=success {}" },
+        record TurnEvent { turn_role: "TOOL", content: "tool=alpha status=success {}" },
+    ];
+    let extracted = extract_heuristics(events);
+    let pattern = success_pattern(["alpha", "beta", "alpha"]);
+    return std::list::len(extracted) == 1
+        && std::text::contains(extracted[0].action, "alpha -> beta")
+        && pattern.confidence == 0.55
+        && std::text::contains(pattern.lesson, "alpha -> beta");
+}
+
+fn test_extract_user_correction_heuristic() -> Boolean {
+    let events: List<TurnEvent> = [
+        record TurnEvent { turn_role: "USER", content: "No, la ruta correcta es src/main.py" },
+        record TurnEvent { turn_role: "USER", content: "cuentame el diseno" },
+    ];
+    let extracted = extract_heuristics(events);
+    return std::list::len(extracted) == 1
+        && extracted[0].confidence == 0.8
+        && std::text::contains(extracted[0].action, "src/main.py")
+        && extracted[0].trigger != "";
+}
+
+fn test_dead_end_hooks() -> Boolean {
+    let hook = dead_end_from_objection("la API no existe en esa version", "Dialectic skeptic objection:");
+    let ok_hook = match hook {
+        case Ok(value): {
+            value.concept_name == "la API no existe en esa version"
+                && value.domain == "dead_end"
+                && value.penalty_weight == 1.0
+                && std::text::contains(value.rationale, "Dialectic skeptic objection:");
+        }
+        case Error(_): false;
+    };
+    let not_hook = dead_end_from_objection("revisa el formato", "");
+    let not_ok = match not_hook {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let from_heuristic = dead_end_from_heuristic(record Heuristic {
+        trigger: "t",
+        lesson: "fails because incompatible",
+        avoid: "incompatible con GPU",
+        action: "evitar",
+        confidence: 0.5,
+    });
+    let heuristic_ok = match from_heuristic {
+        case Ok(value): value.domain == "dead_end";
+        case Error(_): false;
+    };
+    return ok_hook && !not_ok && heuristic_ok;
+}
+
+fn test_periodic_due_schedules_and_disables() -> Boolean {
+    return !periodic_due(15, 0, DEFAULT_PERIODIC_EVICTIONS)
+        && periodic_due(16, 0, DEFAULT_PERIODIC_EVICTIONS)
+        && periodic_due(32, 16, DEFAULT_PERIODIC_EVICTIONS)
+        && !periodic_due(100, 0, 0)
+        && !periodic_due(100, 0, -5);
+}
