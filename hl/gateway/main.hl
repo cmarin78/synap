@@ -11,6 +11,8 @@
 //   GET /health              -> gateway liveness
 //   GET /api/cluster/status  -> live GPU/CPU probe, same JSON shape as FastAPI
 //                               plus the six CLI components and online_count
+//   GET /ui and /console     -> hardened Zero-JS HTML5/SVG console (std::ui)
+//   GET /ui/stream           -> finite SSE stream with an initial ui_sse_patch
 //   GET /v1/models           -> served model list from the GPU master
 //   /api/sensory/* and the audio/vision/presence routes
 //                            -> honest 503 readiness (no inference weights)
@@ -33,6 +35,7 @@ import config;
 import probes;
 import proxy;
 import static;
+import ui;
 
 fn route(cfg: config::Config, req: Text) -> config::Reply with net, fs {
     let method = json_util::map_text(req, "method");
@@ -46,6 +49,12 @@ fn route(cfg: config::Config, req: Text) -> config::Reply with net, fs {
         out = probes::sensory_reply(method, path);
     } else if method == "GET" && path == "/v1/models" {
         out = proxy::models_reply(cfg, req);
+    } else if method == "GET" && (path == "/ui" || path == "/console") {
+        let status_json = probes::cluster_status_body(cfg);
+        out = ui::html_reply(ui::render_console_page(status_json, cfg.backend, cfg.main_model, 0));
+    } else if method == "GET" && path == "/ui/stream" {
+        let status_json = probes::cluster_status_body(cfg);
+        out = ui::sse_reply(ui::render_status_sse_patch(status_json) + "\n");
     } else if method == "GET" && (path == "/" || path == "/voice" || path == "/static" || std::text::starts_with(path, "/static/")) {
         out = static::static_route(cfg, path);
     } else if proxy::is_inference_route(method, path) {
