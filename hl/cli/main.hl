@@ -8,6 +8,7 @@ import "./args.hl";
 import "./status.hl";
 import "./tui.hl";
 import "./chat.hl";
+import "./supervisor.hl";
 
 fn env_or(name: Text, fallback: Text) -> Text with sys {
     let raw = std::text::trim(std::env::get_or(name, fallback));
@@ -564,6 +565,21 @@ fn main() with net, sys, fs, io {
                 }
             } else if parsed.command == "chat" {
                 let code = chat::run_chat(parsed.simulated, parsed.message, parsed.universe);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            } else if parsed.command == "start" {
+                let code = supervisor::run_start(parsed.target);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            } else if parsed.command == "stop" {
+                let code = supervisor::run_stop(parsed.target);
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            } else if parsed.command == "restart" {
+                let code = supervisor::run_restart(parsed.target);
                 if code != 0 {
                     std::process::exit(code);
                 }

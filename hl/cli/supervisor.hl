@@ -1,0 +1,1155 @@
+// supervisor.hl — process supervision for the pure-Helios Synap stack.
+//
+// Resolves the state directory (SYNAP_STATE_DIR -> $XDG_STATE_HOME/synap ->
+// $HOME/.local/state/synap), binary/model paths and exact launch argv for
+// `server` (hl-server / helios-infernus), `worker` (hl-server on the worker
+// port) and `gateway` (synap-gateway). Lifecycle helpers read and write PID
+// files under the state directory and send signals only to the validated PID
+// recorded in our own PID file. There is no pkill/killall and no process
+// outside that PID file is ever signalled.
+//
+// Pure resolution/argv/PID helpers are covered by test_* with zero process
+// spawning or filesystem effects.
+
+fn text_list_eq(left: List<Text>, right: List<Text>) -> Boolean {
+    let out = std::list::len(left) == std::list::len(right);
+    let i = 0;
+    while out && i < std::list::len(left) {
+        if std::list::get(left, i) != std::list::get(right, i) {
+            out = false;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+// -- state dir ---------------------------------------------------------------
+
+fn resolve_state_dir_values(synap_state_dir: Text, xdg_state_home: Text, home: Text) -> Text {
+    let out = "";
+    let explicit = std::text::trim(synap_state_dir);
+    if explicit != "" {
+        out = explicit;
+    } else {
+        let xdg = std::text::trim(xdg_state_home);
+        if xdg != "" {
+            out = xdg + "/synap";
+        } else {
+            let base = std::text::trim(home);
+            if base != "" {
+                out = base + "/.local/state/synap";
+            } else {
+                out = "/tmp/synap";
+            }
+        }
+    }
+    return out;
+}
+
+fn resolve_state_dir() -> Text with sys {
+    return resolve_state_dir_values(
+        std::env::get_or("SYNAP_STATE_DIR", ""),
+        std::env::get_or("XDG_STATE_HOME", ""),
+        std::env::get_or("HOME", "")
+    );
+}
+
+fn join_path(dir: Text, name: Text) -> Text {
+    let out = name;
+    let base = std::text::trim(dir);
+    if base != "" {
+        if std::text::ends_with(base, "/") {
+            out = base + name;
+        } else {
+            out = base + "/" + name;
+        }
+    }
+    return out;
+}
+
+fn pid_file_name(component: Text) -> Text {
+    let out = "";
+    if component == "gateway" {
+        out = "gateway.pid";
+    } else if component == "server" {
+        out = "server.pid";
+    } else if component == "worker" {
+        out = "worker.pid";
+    }
+    return out;
+}
+
+fn log_file_name(component: Text) -> Text {
+    let out = "";
+    if component == "gateway" {
+        out = "gateway.log";
+    } else if component == "server" {
+        out = "server.log";
+    } else if component == "worker" {
+        out = "worker.log";
+    }
+    return out;
+}
+
+fn pid_path(state_dir: Text, component: Text) -> Text {
+    let out = "";
+    let name = pid_file_name(component);
+    if name != "" {
+        out = join_path(state_dir, name);
+    }
+    return out;
+}
+
+fn log_path(state_dir: Text, component: Text) -> Text {
+    let out = "";
+    let name = log_file_name(component);
+    if name != "" {
+        out = join_path(state_dir, name);
+    }
+    return out;
+}
+
+// -- targets -----------------------------------------------------------------
+
+fn expand_target(target: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let value = std::text::to_lower(std::text::trim(target));
+    if value == "all" {
+        std::list::push(out, "server");
+        std::list::push(out, "worker");
+        std::list::push(out, "gateway");
+    } else if value == "gateway" || value == "server" || value == "worker" {
+        std::list::push(out, value);
+    }
+    return out;
+}
+
+// -- PID parsing/validation --------------------------------------------------
+
+fn parse_pid(raw: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("invalid pid: empty");
+    let cleaned = std::text::trim(raw);
+    if cleaned == "" {
+        out = Error("invalid pid: empty");
+    } else {
+        match std::text::parse_int(cleaned) {
+            case Ok(value): {
+                if value > 0 {
+                    out = Ok(value);
+                } else {
+                    out = Error("invalid pid: must be positive: " + cleaned);
+                }
+            }
+            case Error(_): {
+                out = Error("invalid pid: not a number: " + cleaned);
+            }
+        }
+    }
+    return out;
+}
+
+fn format_pid(pid: Integer) -> Text {
+    return std::text::from_int(pid) + "\n";
+}
+
+// -- URL parsing -------------------------------------------------------------
+
+fn strip_scheme(url: Text) -> Text {
+    let out = std::text::trim(url);
+    let count = std::text::length(out);
+    match std::text::index_of(out, "://") {
+        case Ok(index): {
+            out = std::text::slice(out, index + 3, count);
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn host_port_part(url: Text) -> Text {
+    let out = strip_scheme(url);
+    match std::text::index_of(out, "/") {
+        case Ok(index): {
+            out = std::text::slice(out, 0, index);
+        }
+        case Error(_): {
+        }
+    }
+    return out;
+}
+
+fn host_from_url(url: Text, fallback: Text) -> Text {
+    let out = fallback;
+    let part = host_port_part(url);
+    let candidate = part;
+    match std::text::index_of(part, ":") {
+        case Ok(index): {
+            candidate = std::text::slice(part, 0, index);
+        }
+        case Error(_): {
+            candidate = part;
+        }
+    }
+    let trimmed = std::text::trim(candidate);
+    if trimmed != "" {
+        out = trimmed;
+    }
+    return out;
+}
+
+fn port_from_url(url: Text) -> Integer {
+    let out = 0;
+    let part = host_port_part(url);
+    match std::text::index_of(part, ":") {
+        case Ok(index): {
+            let tail = std::text::slice(part, index + 1, std::text::length(part));
+            match std::text::parse_int(std::text::trim(tail)) {
+                case Ok(value): {
+                    if value > 0 && value <= 65535 {
+                        out = value;
+                    }
+                }
+                case Error(_): {
+                    out = 0;
+                }
+            }
+        }
+        case Error(_): {
+            out = 0;
+        }
+    }
+    return out;
+}
+
+// -- binary/model resolution -------------------------------------------------
+
+fn gateway_bin_candidates(override_bin: Text, home: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let override = std::text::trim(override_bin);
+    if override != "" {
+        std::list::push(out, override);
+    } else {
+        let base = std::text::trim(home);
+        if base != "" {
+            std::list::push(out, base + "/.local/bin/synap-gateway");
+        }
+        std::list::push(out, "target/synap-gateway");
+    }
+    return out;
+}
+
+fn infernus_bin_candidates(override_bin: Text, home: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let override = std::text::trim(override_bin);
+    if override != "" {
+        std::list::push(out, override);
+    } else {
+        let base = std::text::trim(home);
+        if base != "" {
+            std::list::push(out, base + "/.local/bin/hl-server");
+        }
+        std::list::push(out, "/home/cmarin78/Documents/Projects/pi/helios-infer/target/hl-server");
+    }
+    return out;
+}
+
+fn kronos_bin_candidates(override_bin: Text, home: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let override = std::text::trim(override_bin);
+    if override != "" {
+        std::list::push(out, override);
+    } else {
+        let base = std::text::trim(home);
+        if base != "" {
+            std::list::push(out, base + "/.local/bin/kronos");
+        }
+        std::list::push(out, "/home/cmarin78/Documents/Projects/pi/kronos/bin/kronos");
+    }
+    return out;
+}
+
+fn server_model_candidates(env_model: Text, env_main_model: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let primary = std::text::trim(env_model);
+    let legacy = std::text::trim(env_main_model);
+    if primary != "" {
+        std::list::push(out, primary);
+    }
+    if legacy != "" {
+        std::list::push(out, legacy);
+    }
+    if std::list::len(out) == 0 {
+        std::list::push(out, "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+        std::list::push(out, "/home/cmarin78/Documents/Projects/Antigravity/synap/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf");
+    }
+    return out;
+}
+
+fn worker_model_candidates(env_worker_model: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let primary = std::text::trim(env_worker_model);
+    if primary != "" {
+        std::list::push(out, primary);
+    } else {
+        std::list::push(out, "models/qwen2.5-3b-instruct-q8_0.gguf");
+        std::list::push(out, "/home/cmarin78/Documents/Projects/Antigravity/synap/models/qwen2.5-3b-instruct-q8_0.gguf");
+    }
+    return out;
+}
+
+fn is_executable_file(path: Text) -> Boolean with fs {
+    let out = false;
+    if std::filesystem::exists(path) {
+        match std::filesystem::mode(path) {
+            case Ok(value): {
+                if (value / 64) % 2 == 1 || (value / 8) % 2 == 1 || value % 2 == 1 {
+                    out = true;
+                }
+            }
+            case Error(_): {
+                out = false;
+            }
+        }
+    }
+    return out;
+}
+
+fn resolve_first_executable(candidates: List<Text>) -> Text with fs {
+    let out = "";
+    for candidate in candidates {
+        if out == "" && is_executable_file(candidate) {
+            out = candidate;
+        }
+    }
+    return out;
+}
+
+fn resolve_first_existing(candidates: List<Text>) -> Text with fs {
+    let out = "";
+    for candidate in candidates {
+        if out == "" && std::filesystem::exists(candidate) {
+            out = candidate;
+        }
+    }
+    return out;
+}
+
+fn resolve_gateway_bin() -> Text with fs, sys {
+    return resolve_first_executable(gateway_bin_candidates(
+        std::env::get_or("SYNAP_GATEWAY_BIN", ""),
+        std::env::get_or("HOME", "")
+    ));
+}
+
+fn resolve_infernus_bin() -> Text with fs, sys {
+    return resolve_first_executable(infernus_bin_candidates(
+        std::env::get_or("SYNAP_INFERNUS_BIN", ""),
+        std::env::get_or("HOME", "")
+    ));
+}
+
+fn resolve_kronos_bin() -> Text with fs, sys {
+    return resolve_first_executable(kronos_bin_candidates(
+        std::env::get_or("SYNAP_KRONOS_BIN", ""),
+        std::env::get_or("HOME", "")
+    ));
+}
+
+// -- argv builders -----------------------------------------------------------
+
+fn build_gateway_argv(
+    gateway_bin: Text,
+    host: Text,
+    port: Integer,
+    gpu_url: Text,
+    cpu_url: Text
+) -> List<Text> {
+    let advertised = "http://" + host + ":" + std::text::from_int(port);
+    return [
+        "env",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        "SYNAP_GATEWAY_URL=" + advertised,
+        gateway_bin,
+        "--host",
+        host,
+        "--port",
+        std::text::from_int(port),
+        "--gpu-url",
+        gpu_url,
+        "--cpu-url",
+        cpu_url,
+    ];
+}
+
+fn build_infernus_argv(
+    server_bin: Text,
+    model: Text,
+    ctx: Integer,
+    max_tokens: Integer,
+    port: Integer
+) -> List<Text> {
+    return [
+        "env",
+        "HELIOS_GPU_BACKEND=vulkan",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        server_bin,
+        "--model",
+        model,
+        "--kv-dtype",
+        "f16",
+        "--ctx",
+        std::text::from_int(ctx),
+        "--max-tokens",
+        std::text::from_int(max_tokens),
+        "--port",
+        std::text::from_int(port),
+    ];
+}
+
+fn append_runner_argv(argv: List<Text>, runner: Text) -> List<Text> {
+    let out: List<Text> = [];
+    for part in argv {
+        std::list::push(out, part);
+    }
+    if runner != "" {
+        std::list::push(out, "--runner");
+        std::list::push(out, runner);
+    }
+    return out;
+}
+
+fn build_server_argv(
+    server_bin: Text,
+    model: Text,
+    ctx: Integer,
+    max_tokens: Integer,
+    port: Integer
+) -> List<Text> {
+    return build_infernus_argv(server_bin, model, ctx, max_tokens, port);
+}
+
+fn build_worker_argv(
+    worker_bin: Text,
+    model: Text,
+    ctx: Integer,
+    max_tokens: Integer,
+    port: Integer
+) -> List<Text> {
+    return build_infernus_argv(worker_bin, model, ctx, max_tokens, port);
+}
+
+// -- env + launch resolution -------------------------------------------------
+
+fn env_text(name: Text, fallback: Text) -> Text with sys {
+    let raw = std::text::trim(std::env::get_or(name, fallback));
+    let out = fallback;
+    if raw != "" {
+        out = raw;
+    }
+    return out;
+}
+
+fn env_int(name: Text, fallback: Integer) -> Integer with sys {
+    let raw = std::text::trim(std::env::get_or(name, ""));
+    let out = fallback;
+    if raw != "" {
+        match std::text::parse_int(raw) {
+            case Ok(value): {
+                out = value;
+            }
+            case Error(_): {
+                out = fallback;
+            }
+        }
+    }
+    return out;
+}
+
+fn gpu_url_from_env() -> Text with sys {
+    let out = "http://127.0.0.1:8081";
+    let legacy = env_text("SYNAP_GPU_MASTER_URL", "");
+    let primary = env_text("SYNAP_INFERNUS_URL", "");
+    if legacy != "" {
+        out = legacy;
+    }
+    if primary != "" {
+        out = primary;
+    }
+    return out;
+}
+
+fn cpu_url_from_env() -> Text with sys {
+    return env_text("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082");
+}
+
+fn gateway_port_from_env(gateway_url: Text) -> Integer with sys {
+    let out = port_from_url(gateway_url);
+    let explicit = env_int("SYNAP_GATEWAY_PORT", 0);
+    if explicit > 0 {
+        out = explicit;
+    }
+    if out <= 0 {
+        out = 8000;
+    }
+    return out;
+}
+
+fn server_port_from_env(gpu_url: Text) -> Integer with sys {
+    let out = port_from_url(gpu_url);
+    let explicit = env_int("SYNAP_INFERNUS_PORT", 0);
+    if explicit > 0 {
+        out = explicit;
+    } else {
+        let legacy = env_int("SYNAP_SERVER_PORT", 0);
+        if legacy > 0 {
+            out = legacy;
+        }
+    }
+    if out <= 0 {
+        out = 8081;
+    }
+    return out;
+}
+
+fn worker_port_from_env(cpu_url: Text) -> Integer with sys {
+    let out = port_from_url(cpu_url);
+    let explicit = env_int("SYNAP_WORKER_PORT", 0);
+    if explicit > 0 {
+        out = explicit;
+    }
+    if out <= 0 {
+        out = 8082;
+    }
+    return out;
+}
+
+fn dirname_no_slash(path: Text) -> Text {
+    let out = "";
+    let count = std::text::length(path);
+    let last = 0;
+    let i = 0;
+    while i < count {
+        if std::text::slice(path, i, i + 1) == "/" {
+            last = i;
+        }
+        i = i + 1;
+    }
+    if last > 0 {
+        out = std::text::slice(path, 0, last);
+    }
+    return out;
+}
+
+// hl-server defaults to `target/hl-runner` relative to the process cwd, and
+// hl-runner loads `shaders/*.spv` relative to that same cwd. spawn_daemon
+// takes no cwd, so resolve the checkout root beside the binary and pass it
+// through `env -C <dir>`.
+fn server_workdir(server_bin: Text) -> Text with fs {
+    let out = "";
+    let bin_dir = dirname_no_slash(server_bin);
+    let candidates: List<Text> = [];
+    if bin_dir != "" {
+        std::list::push(candidates, bin_dir);
+        let parent = dirname_no_slash(bin_dir);
+        if parent != "" {
+            std::list::push(candidates, parent);
+        }
+    }
+    for candidate in candidates {
+        let has_shaders = std::filesystem::exists(candidate + "/shaders");
+        let has_runner = std::filesystem::exists(candidate + "/target/hl-runner")
+            || std::filesystem::exists(candidate + "/hl-runner");
+        if out == "" && has_shaders && has_runner {
+            out = candidate;
+        }
+    }
+    return out;
+}
+
+fn with_workdir_argv(argv: List<Text>, workdir: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let count = std::list::len(argv);
+    let i = 0;
+    while i < count {
+        if i == 1 && workdir != "" {
+            std::list::push(out, "-C");
+            std::list::push(out, workdir);
+        }
+        std::list::push(out, std::list::get(argv, i));
+        i = i + 1;
+    }
+    return out;
+}
+
+// When the runner sits beside the resolved binary we pass it explicitly
+// through `--runner` as well.
+fn sibling_runner_path(server_bin: Text) -> Text with fs {
+    let out = "";
+    let count = std::text::length(server_bin);
+    let last = 0;
+    let i = 0;
+    while i < count {
+        if std::text::slice(server_bin, i, i + 1) == "/" {
+            last = i + 1;
+        }
+        i = i + 1;
+    }
+    let dir = "";
+    if last > 0 {
+        dir = std::text::slice(server_bin, 0, last);
+    }
+    let candidate = dir + "hl-runner";
+    if is_executable_file(candidate) {
+        out = candidate;
+    }
+    return out;
+}
+
+fn resolve_gateway_argv() -> Result<List<Text>, Text> with fs, sys {
+    let out: Result<List<Text>, Text> = Error(
+        "gateway binary not found (set SYNAP_GATEWAY_BIN, install ~/.local/bin/synap-gateway or build target/synap-gateway)"
+    );
+    let bin = resolve_gateway_bin();
+    if bin != "" {
+        let gateway_url = env_text("SYNAP_GATEWAY_URL", "http://127.0.0.1:8000");
+        let explicit_host = env_text("SYNAP_GATEWAY_HOST", "");
+        let host = host_from_url(gateway_url, "127.0.0.1");
+        if explicit_host != "" {
+            host = explicit_host;
+        }
+        let port = gateway_port_from_env(gateway_url);
+        let gpu_url = gpu_url_from_env();
+        let cpu_url = cpu_url_from_env();
+        out = Ok(build_gateway_argv(bin, host, port, gpu_url, cpu_url));
+    }
+    return out;
+}
+
+fn resolve_server_argv() -> Result<List<Text>, Text> with fs, sys {
+    let out: Result<List<Text>, Text> = Error(
+        "server binary not found (set SYNAP_INFERNUS_BIN, install ~/.local/bin/hl-server or build pi/helios-infer/target/hl-server)"
+    );
+    let bin = resolve_infernus_bin();
+    if bin != "" {
+        let gpu_url = gpu_url_from_env();
+        let port = server_port_from_env(gpu_url);
+        let ctx = env_int("SYNAP_CTX_SIZE", env_int("SYNAP_CTX", 32768));
+        let max_tokens = env_int("SYNAP_MAX_TOKENS", 2048);
+        let candidates = server_model_candidates(
+            std::env::get_or("SYNAP_MODEL", ""),
+            std::env::get_or("SYNAP_MAIN_MODEL", "")
+        );
+        let model = resolve_first_existing(candidates);
+        if model == "" {
+            let first = std::list::get(candidates, 0);
+            out = Error("server model not found: " + first);
+        } else {
+            let base_argv = build_server_argv(bin, model, ctx, max_tokens, port);
+            let workdir = server_workdir(bin);
+            let runner = sibling_runner_path(bin);
+            out = Ok(append_runner_argv(with_workdir_argv(base_argv, workdir), runner));
+        }
+    }
+    return out;
+}
+
+fn resolve_worker_argv() -> Result<List<Text>, Text> with fs, sys {
+    let out: Result<List<Text>, Text> = Error(
+        "worker binary not found (set SYNAP_INFERNUS_BIN, install ~/.local/bin/hl-server or build pi/helios-infer/target/hl-server)"
+    );
+    let bin = resolve_infernus_bin();
+    if bin != "" {
+        let cpu_url = cpu_url_from_env();
+        let port = worker_port_from_env(cpu_url);
+        let ctx = env_int("SYNAP_CTX_SIZE", env_int("SYNAP_CTX", 32768));
+        let max_tokens = env_int("SYNAP_WORKER_MAX_TOKENS", env_int("SYNAP_MAX_TOKENS", 2048));
+        let candidates = worker_model_candidates(std::env::get_or("SYNAP_WORKER_MODEL", ""));
+        let model = resolve_first_existing(candidates);
+        if model == "" {
+            let first = std::list::get(candidates, 0);
+            out = Error("worker model not found: " + first);
+        } else {
+            let base_argv = build_worker_argv(bin, model, ctx, max_tokens, port);
+            let workdir = server_workdir(bin);
+            let runner = sibling_runner_path(bin);
+            out = Ok(append_runner_argv(with_workdir_argv(base_argv, workdir), runner));
+        }
+    }
+    return out;
+}
+
+// -- PID file helpers --------------------------------------------------------
+
+fn read_pid_file(path: Text) -> Integer with fs {
+    let out = 0;
+    match std::filesystem::read_text(path) {
+        case Ok(raw): {
+            match parse_pid(raw) {
+                case Ok(pid): {
+                    out = pid;
+                }
+                case Error(_): {
+                    out = 0;
+                }
+            }
+        }
+        case Error(_): {
+            out = 0;
+        }
+    }
+    return out;
+}
+
+fn process_alive(pid: Integer) -> Boolean with sys {
+    let out = false;
+    if pid > 0 {
+        match std::process::is_alive(pid) {
+            case Ok(value): {
+                out = value;
+            }
+            case Error(_): {
+                out = false;
+            }
+        }
+    }
+    return out;
+}
+
+fn sleep_tick() with sys {
+    match std::process::run("sleep 0.1") {
+        case Ok(_): {
+        }
+        case Error(_): {
+        }
+    }
+}
+
+fn wait_for_exit(pid: Integer, attempts: Integer) -> Boolean with sys {
+    let alive = process_alive(pid);
+    let tries = 0;
+    while alive && tries < attempts {
+        sleep_tick();
+        alive = process_alive(pid);
+        tries = tries + 1;
+    }
+    return !alive;
+}
+
+fn remove_pid_file(path: Text) with fs {
+    if std::filesystem::exists(path) {
+        match std::filesystem::remove_file(path) {
+            case Ok(_): {
+            }
+            case Error(_): {
+            }
+        }
+    }
+}
+
+// -- lifecycle ---------------------------------------------------------------
+
+fn spawn_component(
+    component: Text,
+    argv: List<Text>,
+    state_dir: Text
+) -> Integer with fs, sys {
+    let out = 0;
+    let pid_file = pid_path(state_dir, component);
+    let log_file = log_path(state_dir, component);
+    let existing = 0;
+    if std::filesystem::exists(pid_file) {
+        existing = read_pid_file(pid_file);
+        if existing > 0 && process_alive(existing) {
+            print(component + " already running (pid " + std::text::from_int(existing) + ", log " + log_file + ")");
+        } else {
+            remove_pid_file(pid_file);
+            existing = 0;
+        }
+    }
+    if existing == 0 {
+        match std::filesystem::mkdir_all(state_dir) {
+            case Ok(_): {
+            }
+            case Error(reason): {
+                print("synap-cli: cannot create state dir " + state_dir + ": " + reason);
+                out = 1;
+            }
+        }
+        if out == 0 {
+            let command = std::list::get(argv, 0);
+            let args = std::list::slice(argv, 1, std::list::len(argv));
+            match std::process::spawn_daemon(command, args, log_file, log_file) {
+                case Ok(pid): {
+                    if pid > 0 {
+                        match std::filesystem::write_text(pid_file, format_pid(pid)) {
+                            case Ok(_): {
+                                print(component + " started (pid " + std::text::from_int(pid) + ", log " + log_file + ")");
+                            }
+                            case Error(reason): {
+                                print("synap-cli: started " + component + " (pid " + std::text::from_int(pid) + ") but cannot write " + pid_file + ": " + reason);
+                                out = 1;
+                            }
+                        }
+                    } else {
+                        print("synap-cli: " + component + " spawn returned invalid pid: " + std::text::from_int(pid));
+                        out = 1;
+                    }
+                }
+                case Error(reason): {
+                    print("synap-cli: failed to start " + component + ": " + reason);
+                    out = 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn start_component(component: Text, state_dir: Text) -> Integer with fs, sys {
+    let out = 0;
+    let resolved: Result<List<Text>, Text> = Error("unknown component: " + component);
+    if component == "gateway" {
+        resolved = resolve_gateway_argv();
+    } else if component == "server" {
+        resolved = resolve_server_argv();
+    } else if component == "worker" {
+        resolved = resolve_worker_argv();
+    }
+    match resolved {
+        case Ok(argv): {
+            out = spawn_component(component, argv, state_dir);
+        }
+        case Error(reason): {
+            print("synap-cli: cannot start " + component + ": " + reason);
+            out = 1;
+        }
+    }
+    return out;
+}
+
+fn stop_component(component: Text, state_dir: Text) -> Integer with fs, sys {
+    let out = 0;
+    let pid_file = pid_path(state_dir, component);
+    if !std::filesystem::exists(pid_file) {
+        print(component + ": not running (no pid file " + pid_file + ")");
+    } else {
+        let pid = read_pid_file(pid_file);
+        if pid <= 0 {
+            remove_pid_file(pid_file);
+            print(component + ": removed invalid pid file " + pid_file);
+        } else if !process_alive(pid) {
+            remove_pid_file(pid_file);
+            print(component + ": not running (removed stale pid " + std::text::from_int(pid) + ")");
+        } else {
+            match std::process::send_signal(pid, 15) {
+                case Ok(_): {
+                    let exited = wait_for_exit(pid, 30);
+                    if !exited {
+                        match std::process::send_signal(pid, 9) {
+                            case Ok(_): {
+                            }
+                            case Error(_): {
+                            }
+                        }
+                        exited = wait_for_exit(pid, 10);
+                    }
+                    if exited {
+                        remove_pid_file(pid_file);
+                        print(component + ": stopped (pid " + std::text::from_int(pid) + ")");
+                    } else {
+                        print(component + ": pid " + std::text::from_int(pid) + " did not exit after SIGTERM/SIGKILL");
+                        out = 1;
+                    }
+                }
+                case Error(reason): {
+                    print(component + ": failed to signal pid " + std::text::from_int(pid) + ": " + reason);
+                    out = 1;
+                }
+            }
+        }
+    }
+    return out;
+}
+
+fn run_start(target: Text) -> Integer with fs, sys {
+    let out = 0;
+    let targets = expand_target(target);
+    if std::list::len(targets) == 0 {
+        print("synap-cli: unknown target: " + target + " (valid: all | gateway | server | worker)");
+        out = 2;
+    } else {
+        let state_dir = resolve_state_dir();
+        for component in targets {
+            let rc = start_component(component, state_dir);
+            if rc != 0 {
+                out = rc;
+            }
+        }
+    }
+    return out;
+}
+
+fn run_stop(target: Text) -> Integer with fs, sys {
+    let out = 0;
+    let targets = expand_target(target);
+    if std::list::len(targets) == 0 {
+        print("synap-cli: unknown target: " + target + " (valid: all | gateway | server | worker)");
+        out = 2;
+    } else {
+        let state_dir = resolve_state_dir();
+        for component in targets {
+            let rc = stop_component(component, state_dir);
+            if rc != 0 {
+                out = rc;
+            }
+        }
+    }
+    return out;
+}
+
+fn run_restart(target: Text) -> Integer with fs, sys {
+    let out = run_stop(target);
+    if out == 2 {
+        // invalid target already reported by run_stop
+    } else {
+        out = run_start(target);
+    }
+    return out;
+}
+
+// -- pure tests --------------------------------------------------------------
+
+fn parse_pid_is_value(result: Result<Integer, Text>, expected: Integer) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): {
+            out = value == expected;
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn parse_pid_is_error(result: Result<Integer, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): {
+            out = false;
+        }
+        case Error(_): {
+            out = true;
+        }
+    }
+    return out;
+}
+
+fn test_expand_target_all_orders_components() -> Boolean {
+    let all = expand_target("all");
+    let upper = expand_target(" ALL ");
+    let gateway = expand_target("Gateway");
+    let invalid = expand_target("database");
+    let expected: List<Text> = ["server", "worker", "gateway"];
+    let single: List<Text> = ["gateway"];
+    return text_list_eq(all, expected)
+        && text_list_eq(upper, expected)
+        && text_list_eq(gateway, single)
+        && std::list::len(invalid) == 0;
+}
+
+fn test_state_dir_precedence() -> Boolean {
+    let explicit = resolve_state_dir_values(" /tmp/custom-state ", "/tmp/xdg", "/tmp/home");
+    let xdg = resolve_state_dir_values("", "/tmp/xdg", "/tmp/home");
+    let home = resolve_state_dir_values("  ", "", "/tmp/home");
+    let empty = resolve_state_dir_values("", "", "");
+    return explicit == "/tmp/custom-state"
+        && xdg == "/tmp/xdg/synap"
+        && home == "/tmp/home/.local/state/synap"
+        && empty == "/tmp/synap";
+}
+
+fn test_parse_pid_validation() -> Boolean {
+    return parse_pid_is_value(parse_pid(" 4321\n"), 4321)
+        && parse_pid_is_value(parse_pid("1"), 1)
+        && parse_pid_is_error(parse_pid(""))
+        && parse_pid_is_error(parse_pid("   "))
+        && parse_pid_is_error(parse_pid("0"))
+        && parse_pid_is_error(parse_pid("-7"))
+        && parse_pid_is_error(parse_pid("abc"))
+        && parse_pid_is_error(parse_pid("12 34"))
+        && parse_pid_is_error(parse_pid("12.5"));
+}
+
+fn test_pid_and_log_paths() -> Boolean {
+    return pid_path("/tmp/state", "gateway") == "/tmp/state/gateway.pid"
+        && pid_path("/tmp/state/", "server") == "/tmp/state/server.pid"
+        && pid_path("/tmp/state", "worker") == "/tmp/state/worker.pid"
+        && log_path("/tmp/state", "gateway") == "/tmp/state/gateway.log"
+        && log_path("/tmp/state", "server") == "/tmp/state/server.log"
+        && log_path("/tmp/state", "worker") == "/tmp/state/worker.log"
+        && pid_path("/tmp/state", "unknown") == ""
+        && log_path("/tmp/state", "unknown") == "";
+}
+
+fn test_url_host_and_port_parsing() -> Boolean {
+    return port_from_url("http://127.0.0.1:8081") == 8081
+        && port_from_url("http://127.0.0.1:18180/v1/health") == 18180
+        && port_from_url("127.0.0.1:9000") == 9000
+        && port_from_url("http://127.0.0.1") == 0
+        && port_from_url("not a url") == 0
+        && host_from_url("http://127.0.0.1:8081", "fallback") == "127.0.0.1"
+        && host_from_url("http://localhost:8000/api", "fallback") == "localhost"
+        && host_from_url("http://example.test", "fallback") == "example.test"
+        && host_from_url("", "fallback") == "fallback";
+}
+
+fn test_binary_candidate_order() -> Boolean {
+    let gateway_override: List<Text> = ["/opt/synap-gateway"];
+    let gateway_default: List<Text> = ["/home/u/.local/bin/synap-gateway", "target/synap-gateway"];
+    let infernus_default: List<Text> = [
+        "/home/u/.local/bin/hl-server",
+        "/home/cmarin78/Documents/Projects/pi/helios-infer/target/hl-server",
+    ];
+    let kronos_default: List<Text> = [
+        "/home/u/.local/bin/kronos",
+        "/home/cmarin78/Documents/Projects/pi/kronos/bin/kronos",
+    ];
+    return text_list_eq(gateway_bin_candidates(" /opt/synap-gateway ", "/home/u"), gateway_override)
+        && text_list_eq(gateway_bin_candidates("", "/home/u"), gateway_default)
+        && text_list_eq(infernus_bin_candidates("", "/home/u"), infernus_default)
+        && text_list_eq(kronos_bin_candidates("", "/home/u"), kronos_default)
+        && text_list_eq(infernus_bin_candidates(" /opt/hl-server ", "/home/u"), ["/opt/hl-server"])
+        && text_list_eq(kronos_bin_candidates(" /opt/kronos ", "/home/u"), ["/opt/kronos"]);
+}
+
+fn test_model_candidates() -> Boolean {
+    let server_default: List<Text> = [
+        "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+        "/home/cmarin78/Documents/Projects/Antigravity/synap/models/Qwen2.5-7B-Instruct-Q4_K_M.gguf",
+    ];
+    let server_override: List<Text> = ["/models/custom.gguf"];
+    let worker_default: List<Text> = [
+        "models/qwen2.5-3b-instruct-q8_0.gguf",
+        "/home/cmarin78/Documents/Projects/Antigravity/synap/models/qwen2.5-3b-instruct-q8_0.gguf",
+    ];
+    let worker_override: List<Text> = ["/models/worker.gguf"];
+    return text_list_eq(server_model_candidates("", ""), server_default)
+        && text_list_eq(server_model_candidates(" /models/custom.gguf ", ""), server_override)
+        && text_list_eq(server_model_candidates("", " /models/legacy.gguf "), ["/models/legacy.gguf"])
+        && text_list_eq(server_model_candidates(" /a.gguf ", " /b.gguf "), ["/a.gguf", "/b.gguf"])
+        && text_list_eq(worker_model_candidates(""), worker_default)
+        && text_list_eq(worker_model_candidates(" /models/worker.gguf "), worker_override);
+}
+
+fn test_gateway_argv_builder() -> Boolean {
+    let argv = build_gateway_argv(
+        "/opt/synap-gateway",
+        "127.0.0.1",
+        8100,
+        "http://127.0.0.1:18181",
+        "http://127.0.0.1:18182"
+    );
+    let expected: List<Text> = [
+        "env",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        "SYNAP_GATEWAY_URL=http://127.0.0.1:8100",
+        "/opt/synap-gateway",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "8100",
+        "--gpu-url",
+        "http://127.0.0.1:18181",
+        "--cpu-url",
+        "http://127.0.0.1:18182",
+    ];
+    return text_list_eq(argv, expected);
+}
+
+fn test_server_argv_builder() -> Boolean {
+    let argv = build_server_argv(
+        "/opt/hl-server",
+        "/models/qwen2.5-0.5b-instruct-q8_0.gguf",
+        4096,
+        512,
+        18181
+    );
+    let expected: List<Text> = [
+        "env",
+        "HELIOS_GPU_BACKEND=vulkan",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        "/opt/hl-server",
+        "--model",
+        "/models/qwen2.5-0.5b-instruct-q8_0.gguf",
+        "--kv-dtype",
+        "f16",
+        "--ctx",
+        "4096",
+        "--max-tokens",
+        "512",
+        "--port",
+        "18181",
+    ];
+    return text_list_eq(argv, expected);
+}
+
+fn test_append_runner_argv() -> Boolean {
+    let base: List<Text> = ["env", "HELIOS_GPU_BACKEND=vulkan", "/opt/hl-server", "--port", "8081"];
+    let with_runner = append_runner_argv(base, "/opt/hl-runner");
+    let without_runner = append_runner_argv(base, "");
+    let expected_with: List<Text> = [
+        "env",
+        "HELIOS_GPU_BACKEND=vulkan",
+        "/opt/hl-server",
+        "--port",
+        "8081",
+        "--runner",
+        "/opt/hl-runner",
+    ];
+    return text_list_eq(with_runner, expected_with) && text_list_eq(without_runner, base);
+}
+
+fn test_with_workdir_argv() -> Boolean {
+    let base: List<Text> = ["env", "HELIOS_HTTP_ALLOW_LIVE=1", "/bin/tool", "--port", "1"];
+    let unchanged = with_workdir_argv(base, "");
+    let changed = with_workdir_argv(base, "/repo/helios-infer");
+    let expected: List<Text> = [
+        "env",
+        "-C",
+        "/repo/helios-infer",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        "/bin/tool",
+        "--port",
+        "1",
+    ];
+    return text_list_eq(unchanged, base) && text_list_eq(changed, expected);
+}
+
+fn test_worker_argv_builder() -> Boolean {
+    let argv = build_worker_argv(
+        "/opt/hl-server",
+        "/models/qwen2.5-3b-instruct-q8_0.gguf",
+        32768,
+        2048,
+        8082
+    );
+    let expected: List<Text> = [
+        "env",
+        "HELIOS_GPU_BACKEND=vulkan",
+        "HELIOS_HTTP_ALLOW_LIVE=1",
+        "/opt/hl-server",
+        "--model",
+        "/models/qwen2.5-3b-instruct-q8_0.gguf",
+        "--kv-dtype",
+        "f16",
+        "--ctx",
+        "32768",
+        "--max-tokens",
+        "2048",
+        "--port",
+        "8082",
+    ];
+    return text_list_eq(argv, expected);
+}

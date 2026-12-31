@@ -154,12 +154,44 @@ Recorded timings (from the script's `E2E_TIMING` lines):
 
 ## 4. Remaining blockers
 
-1. **Live GPU inference cutover** — run `synap-gateway` against a real
-   `helios-infernus` (`hl-server`) process with a supported GGUF, verify
-   `/props`, `/slots`, `/metrics`, `/v1/models`, non-stream and SSE generation,
-   and record real timings. Unsupported architectures (`gemma3`, `phi3`,
-   `mistral3`, `deepseek2`, non-GPT-2 `gemma4` tokenizer) stay fail-closed in
-   `hl-server`.
+1. **Live GPU inference cutover — VERIFIED (2026-12-31)** — ran
+   `target/synap-gateway` against a real GPU `hl-server`
+   (`/home/cmarin78/Documents/Projects/pi/helios-infer/target/hl-server`,
+   `HELIOS_GPU_BACKEND=vulkan`, NVIDIA GeForce RTX 4060 Ti, `gpu_adapter:
+   helios-vulkan`) with `qwen2.5-0.5b-instruct-q8_0.gguf`
+   (`675,710,816` B, `--kv-dtype f16 --ctx 4096 --max-tokens 512`) on
+   ephemeral localhost ports. Commands used:
+   `env HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 <hl-server> --model
+   <gguf> --kv-dtype f16 --ctx 4096 --max-tokens 512 --port <ephemeral>` and
+   `env HELIOS_HTTP_ALLOW_LIVE=1 target/synap-gateway --host 127.0.0.1 --port
+   <ephemeral> --gpu-url http://127.0.0.1:<hl-server-port> ...`.
+   Results:
+   - Startup: `hl-server` ready in **1,839 ms** (resident runner, `/health`
+     200); `synap-gateway` ready in **6 ms**.
+   - Endpoints: `/health` `{"status":"ok","engine":"helios-infernus",
+     "resident":true,"model":"qwen2.5-0.5b-instruct-q8_0.gguf"}`; `/props`
+     `model_alias=qwen2.5-0.5b-instruct-q8_0.gguf`, `n_ctx=4096`,
+     `n_predict=512`, `total_slots=1`; `/slots` one idle slot (`n_ctx=4096`);
+     `/v1/models` served `qwen2.5-0.5b-instruct-q8_0.gguf` directly and through
+     the gateway; `/metrics` exposes `llamacpp:prompt_tokens_cached_total`
+     (`0` before generation, `14` after).
+   - Non-stream `POST /v1/chat/completions` (`max_tokens=24`, `temperature=0`):
+     HTTP 200, **131.4 ms** client wall, `prompt_tokens=15`,
+     `completion_tokens=9`, server `timings`: `load_ms=1.351`,
+     `prefill_ms=31.502` (`476.16 tok/s`), `cached_tokens=0`,
+     `decode_ms=60.959` (`147.64 tok/s`); content `"Hello! How can I assist
+     you today?"`.
+   - SSE `POST /v1/chat/completions` (`stream=true`): `text/event-stream;
+     charset=utf-8`, 9 content chunks, **TTFT 14.3 ms**, **total 42.6 ms**
+     (~247.2 tok/s whitespace-token estimate after TTFT), same content,
+     ended with `data: [DONE]`.
+   - Teardown: `synap-cli stop server` sent SIGTERM (stopped pid cleanly) and
+     the gateway was terminated by trap; zero new `hl-server`,
+     `hl-runner` or `synap-gateway` processes remained after cleanup. An
+     unrelated pre-existing `hl-runner` from another project was left
+     untouched.
+   - Unsupported architectures (`gemma3`, `phi3`, `mistral3`, `deepseek2`,
+     non-GPT-2 `gemma4` tokenizer) stay fail-closed in `hl-server`.
 2. **Kronos live PG E2E** — re-verify `live_init_schema`, insert/query/upsert
    and latency with `KRONOS_ROOT_PASSWORD` + `HELIOS_HTTP_ALLOW_LIVE=1`; keep
    the DuckDB WAL adapter Python-side until a pure Helios DuckDB path exists.
@@ -194,7 +226,10 @@ Recorded timings (from the script's `E2E_TIMING` lines):
 
 ### Before deleting or retiring `src/` Python runtime
 
-- [ ] Blocker 1 — live GPU `helios-infernus` E2E with supported GGUF and SSE
+- [x] Blocker 1 — live GPU `helios-infernus` E2E with supported GGUF and SSE
+      (verified 2026-12-31: `qwen2.5-0.5b-instruct-q8_0.gguf` + Vulkan on RTX
+      4060 Ti; 1,839 ms startup, 131.4 ms non-stream, SSE TTFT 14.3 ms /
+      total 42.6 ms; see section 4)
 - [ ] Blocker 2 — live Kronos PG E2E with credentials and live-socket gate
 - [ ] Blocker 3 — production graph decision (`libkuzu` FFI or Kronos graph)
 - [ ] Blocker 4 — sensory weights + effectful ONNX/audio bridge

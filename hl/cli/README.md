@@ -24,8 +24,15 @@ the directory is self-contained.
 - `chat.hl` — interactive chat REPL plus `--simulated` offline simulator,
   live `POST /v1/chat/completions` and slash-command dispatch through
   `slash.hl`. Pure request/response/slash helpers covered by `test_*`.
+- `supervisor.hl` — process lifecycle for the pure-Helios stack: state
+  directory resolution, binary/model resolution, exact launch argv for
+  `gateway`, `server` (`hl-server`) and `worker`, PID-file helpers and
+  `start`/`stop`/`restart` (SIGTERM only to the validated PID in our own PID
+  file; no `pkill`/`killall`). Pure resolution/argv/PID helpers covered by
+  `test_*` without spawning processes.
 - `main.hl` — binary entry dispatching `help`, `status`, `status --tui`,
-  `tui` (interactive loop or `--once` preview), `chat` and `graph stats`.
+  `tui` (interactive loop or `--once` preview), `chat`, `graph stats`,
+  `start`, `stop` and `restart`.
 
 ## Commands
 
@@ -44,8 +51,9 @@ Flags: `--simulated` (chat), `-m`/`--message <text>` (chat), `--universe <id>`
 
 The pure-Helios binary implements `help`, `status` (text, `--json` or
 `--tui`), `tui` (interactive loop, or `--once` one-shot preview), `chat`
-(live gateway, `--simulated`, `-m` single-shot) and `graph stats`
-(gateway-backed, read-only, or `--json`). `status` probes are read-only and
+(live gateway, `--simulated`, `-m` single-shot), `graph stats`
+(gateway-backed, read-only, or `--json`) and `start`/`stop`/`restart`
+(process supervision). `status` probes are read-only and
 degrade to `OFFLINE` when a service does not answer. The sandbox component
 probes the `Helios-Orchestra` binary in order: `SYNAP_ORCHESTRA_BIN` override,
 `~/.local/bin/helios-orchestra`, then
@@ -56,6 +64,41 @@ binary path, otherwise `orchestra://rootless-oci`), and only notes the legacy
 component keeps the `field` value `docker` for backward compatibility; the
 gateway `/api/cluster/status` resolves the same fixed paths so component
 parity is preserved. No process is started, stopped or killed.
+
+## Process supervision
+
+`synap-cli start|stop|restart [all|gateway|server|worker]` manages the
+pure-Helios stack with PID files and logs under the state directory:
+
+- State dir: `SYNAP_STATE_DIR`, else `$XDG_STATE_HOME/synap`, else
+  `$HOME/.local/state/synap`. Files are `gateway.pid`/`gateway.log`,
+  `server.pid`/`server.log` and `worker.pid`/`worker.log`.
+- `all` expands to `server`, `worker`, `gateway` in that order.
+- Binary resolution (env override first, then fallbacks):
+  - `SYNAP_GATEWAY_BIN` -> `~/.local/bin/synap-gateway` -> `target/synap-gateway`
+  - `SYNAP_INFERNUS_BIN` -> `~/.local/bin/hl-server` -> `/home/cmarin78/Documents/Projects/pi/helios-infer/target/hl-server`
+  - `SYNAP_KRONOS_BIN` -> `~/.local/bin/kronos` -> `/home/cmarin78/Documents/Projects/pi/kronos/bin/kronos` (optional)
+- Launch commands:
+  - `gateway`: `env HELIOS_HTTP_ALLOW_LIVE=1 SYNAP_GATEWAY_URL=http://<host>:<port> <bin> --host <host> --port <port> --gpu-url <url> --cpu-url <url>`
+    (host/port from `SYNAP_GATEWAY_HOST`/`SYNAP_GATEWAY_PORT` and
+    `SYNAP_GATEWAY_URL`; GPU URL from `SYNAP_INFERNUS_URL` ->
+    `SYNAP_GPU_MASTER_URL` -> `http://127.0.0.1:8081`; CPU URL from
+    `SYNAP_CPU_WORKER_URL` -> `http://127.0.0.1:8082`).
+  - `server`/`worker`: `env -C <helios-infer root> HELIOS_GPU_BACKEND=vulkan HELIOS_HTTP_ALLOW_LIVE=1 <hl-server> --model <path> --kv-dtype f16 --ctx <ctx> --max-tokens <max> --port <port> [--runner <hl-runner>]`.
+    Ports default to `8081`/`8082` (or `SYNAP_INFERNUS_PORT`/`SYNAP_SERVER_PORT`
+    and `SYNAP_WORKER_PORT`/URL-derived ports); `SYNAP_MODEL`/`SYNAP_MAIN_MODEL`
+    and `SYNAP_WORKER_MODEL` override the model paths; `SYNAP_CTX_SIZE`
+    (default `32768`) and `SYNAP_MAX_TOKENS` (default `2048`,
+    `SYNAP_WORKER_MAX_TOKENS` for worker) tune generation. Missing binaries or
+    models fail closed with a clear message and never spawn a process.
+  - When `hl-server` is resolved beside `target/hl-runner` (the helios-infer
+    checkout), the supervisor passes `env -C <checkout>` and `--runner
+    <hl-runner>` so both the resident runner and `shaders/*.spv` resolve from
+    any working directory.
+- `stop` reads only the component's PID file, validates it is a positive
+  parsed PID that is still alive, sends SIGTERM (SIGKILL only if it survives
+  the grace loop), and removes the PID file. Stale or invalid PID files are
+  removed without signalling anything. No `pkill`/`killall` is ever used.
 
 ## Agent TUI
 
@@ -132,6 +175,7 @@ helios test hl/cli/slash.hl
 helios test hl/cli/status.hl
 helios test hl/cli/tui.hl
 helios test hl/cli/chat.hl
+helios test hl/cli/supervisor.hl
 helios build hl/cli/main.hl -o target/synap-cli
 ./target/synap-cli --help
 ./target/synap-cli status --json
@@ -143,10 +187,10 @@ helios build hl/cli/main.hl -o target/synap-cli
 
 ## Gaps
 
-- `start`, `stop`, `restart`, `session`, `server`, and non-`stats` graph
-  actions are parsed and validated, but not executed by the pure-Helios
-  binary; they exit non-zero with a clear message. Process supervision remains
-  in the Python CLI.
+- `session`, `server`, and non-`stats` graph actions are parsed and validated,
+  but not executed by the pure-Helios binary; they exit non-zero with a clear
+  message. Process supervision for `start`, `stop` and `restart` lives in
+  `supervisor.hl`.
 - Chat REPL handles slash commands locally (validated through `slash.hl`);
   most cognitive slash handlers (`/goal`, `/think`, `/dialectic`, ...) do not
   execute the Python backend pipeline from pure-Helios yet.
@@ -165,3 +209,13 @@ helios build hl/cli/main.hl -o target/synap-cli
 - `term_theme_style` rejects the role names `success`, `warning`, `info`,
   `dim` and `bold` (they return plain text); `ok`, `warn`, `title`, `accent`,
   `muted`, `border`, `error` and `selected` are accepted.
+
+## Live Infernus smoke
+
+`supervisor.hl` was exercised against the real GPU `hl-server`
+(`pi/helios-infer/target/hl-server`, Vulkan) with
+`qwen2.5-0.5b-instruct-q8_0.gguf` and `target/synap-gateway` on ephemeral
+ports: `/health`, `/props`, `/slots`, `/metrics`
+(`llamacpp:prompt_tokens_cached_total`), `/v1/models`, non-stream and SSE
+`/v1/chat/completions` all passed; timings are recorded in
+`docs/architecture/HELIOS_CUTOVER_GATE.md` (Blocker 1).
