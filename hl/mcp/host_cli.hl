@@ -5,8 +5,9 @@
 // the src binary whitelist and blocked patterns and adds strict rejection of
 // shell metacharacters, path traversal, quotes and known-dangerous flags
 // (python -c/-m, git -c/--exec*, curl output/upload/POST, docker mutations,
-// ip mutations, env with arguments). Commands are tokenized on whitespace and
-// are meant to be executed with argv semantics, never through a shell.
+// helios-orchestra mutations, ip mutations, env with arguments). Commands are
+// tokenized on whitespace and are meant to be executed with argv semantics,
+// never through a shell.
 
 struct CommandPlan {
     command: Text,
@@ -27,6 +28,7 @@ fn allowed_binaries() -> List<Text> {
         "git",
         "grep",
         "head",
+        "helios-orchestra",
         "ip",
         "ls",
         "nvidia-smi",
@@ -215,6 +217,60 @@ fn validate_docker_args(args: List<Text>) -> Text {
     return out;
 }
 
+fn orchestra_readonly_subcommands() -> List<Text> {
+    return [
+        "ps",
+        "inspect",
+        "logs",
+        "logs-view",
+        "validate",
+        "plan",
+        "volume-ls",
+        "volume-inspect",
+        "net-ifaces",
+        "image-parse",
+        "ui-status",
+    ];
+}
+
+fn orchestra_mutating_subcommands() -> List<Text> {
+    return [
+        "up",
+        "down",
+        "create",
+        "start",
+        "stop",
+        "rm",
+        "exec",
+        "pull",
+        "volume-create",
+        "volume-rm",
+        "docker-sock",
+        "ui-start",
+        "ui-stop",
+    ];
+}
+
+fn validate_orchestra_args(args: List<Text>) -> Text {
+    let out = "";
+    if std::list::len(args) == 0 {
+        out = "helios-orchestra requires a read-only subcommand ("
+            + std::text::join(orchestra_readonly_subcommands(), ", ") + ")";
+    } else {
+        let first = std::list::get(args, 0);
+        if first == "--version" || first == "-v" || first == "--help" || first == "-h" {
+            if std::list::len(args) > 1 {
+                out = "helios-orchestra " + first + " takes no arguments";
+            }
+        } else if list_contains(orchestra_mutating_subcommands(), first) {
+            out = "helios-orchestra mutating subcommand is not allowed: " + first;
+        } else if !list_contains(orchestra_readonly_subcommands(), first) {
+            out = "helios-orchestra subcommand is not allowed: " + first;
+        }
+    }
+    return out;
+}
+
 fn curl_forbidden_long_flags() -> List<Text> {
     return [
         "--output", "--output-document", "--remote-name", "--upload-file",
@@ -288,6 +344,8 @@ fn validate_args(binary: Text, args: List<Text>) -> Text {
         out = validate_python_args(args);
     } else if binary == "docker" {
         out = validate_docker_args(args);
+    } else if binary == "helios-orchestra" {
+        out = validate_orchestra_args(args);
     } else if binary == "curl" {
         out = validate_curl_args(args);
     } else if binary == "ip" {
@@ -395,10 +453,11 @@ fn output_truncated(text: Text) -> Boolean {
 
 fn test_allowlist_contract() -> Boolean {
     let allowed = allowed_binaries();
-    return std::list::len(allowed) == 26
+    return std::list::len(allowed) == 27
         && list_contains(allowed, "git")
         && list_contains(allowed, "nvidia-smi")
         && list_contains(allowed, "python3")
+        && list_contains(allowed, "helios-orchestra")
         && !list_contains(allowed, "find")
         && !list_contains(allowed, "sh")
         && list_contains(blocked_patterns(), "rm ")
@@ -561,6 +620,85 @@ fn test_rejects_traversal_message() -> Boolean {
         && timeout_zero == "timeout must be positive"
         && std::text::contains(timeout_high, "timeout exceeds maximum")
         && timeout_ok;
+}
+
+fn test_orchestra_allowlist_read_only_and_rejects_mutations() -> Boolean {
+    let accepted = true;
+    for command in [
+        "helios-orchestra ps",
+        "helios-orchestra inspect box",
+        "helios-orchestra logs box",
+        "helios-orchestra logs-view box",
+        "helios-orchestra validate stack.toml",
+        "helios-orchestra plan stack.toml",
+        "helios-orchestra volume-ls",
+        "helios-orchestra volume-inspect data",
+        "helios-orchestra net-ifaces",
+        "helios-orchestra image-parse img",
+        "helios-orchestra ui-status",
+        "helios-orchestra --version",
+        "/home/cmarin78/.local/bin/helios-orchestra ps",
+    ] {
+        match validate_command(command) {
+            case Ok(plan): {
+                if plan.binary != "helios-orchestra" {
+                    accepted = false;
+                }
+            }
+            case Error(_): { accepted = false; }
+        }
+    }
+    let rejected = true;
+    for command in [
+        "helios-orchestra up stack.toml",
+        "helios-orchestra down stack.toml",
+        "helios-orchestra create box bundle",
+        "helios-orchestra start box",
+        "helios-orchestra stop box",
+        "helios-orchestra rm",
+        "helios-orchestra rm box",
+        "helios-orchestra exec box state cmd",
+        "helios-orchestra pull img",
+        "helios-orchestra volume-create vol",
+        "helios-orchestra volume-rm vol",
+        "helios-orchestra docker-sock",
+        "helios-orchestra ui-start",
+        "helios-orchestra ui-stop",
+        "helios-orchestra build-image stack.toml svc",
+        "helios-orchestra",
+    ] {
+        match validate_command(command) {
+            case Ok(_): { rejected = false; }
+            case Error(_): { }
+        }
+    }
+    let up_reason = match validate_command("helios-orchestra up stack.toml") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let no_sub_reason = match validate_command("helios-orchestra") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let unknown_reason = match validate_command("helios-orchestra stats box") {
+        case Ok(_): "";
+        case Error(reason): reason;
+    };
+    let legacy_docker_ok = match validate_command("docker ps -a") {
+        case Ok(_): true;
+        case Error(_): false;
+    };
+    let legacy_docker_denied = match validate_command("docker run alpine") {
+        case Ok(_): false;
+        case Error(_): true;
+    };
+    return accepted
+        && rejected
+        && std::text::contains(up_reason, "mutating subcommand is not allowed: up")
+        && std::text::contains(no_sub_reason, "requires a read-only subcommand")
+        && std::text::contains(unknown_reason, "subcommand is not allowed: stats")
+        && legacy_docker_ok
+        && legacy_docker_denied;
 }
 
 fn test_output_truncation() -> Boolean {

@@ -19,15 +19,23 @@ Port of the Synap MCP server contracts (`src/mcp/registry.py`,
   gate (`distinctive_terms` / `has_distinctive_overlap`) and `providers_tried`
   observability (`empty`/`irrelevant`/`selected`/`error`/`skipped`). No
   network effects.
-- `host_cli.hl` — allowlist validator for the 26 diagnostic binaries and the
+- `host_cli.hl` — allowlist validator for the 27 diagnostic binaries and the
   blocked-pattern list of `src/mcp/tools/host_cli.py`, plus strict rejection of
   shell metacharacters, quotes, path traversal (`..`), non-whitelisted
   binaries and dangerous flags (`python -c/-m`, `git -c/--exec*/--output`,
   mutating git branch/tag/remote verbs, `curl` output/upload/POST/delete
   flags, mutating `docker`/`ip` verbs, `env` arguments, non-numeric `sleep`).
-  Zero execution in tests.
+  `helios-orchestra` is allowlisted for read-only subcommands only (`ps`,
+  `inspect`, `logs`, `logs-view`, `validate`, `plan`, `volume-ls`,
+  `volume-inspect`, `net-ifaces`, `image-parse`, `ui-status`); mutating
+  subcommands (`up`, `down`, `create`, `start`, `stop`, `rm`, `exec`, `pull`,
+  `volume-create`, `volume-rm`, `docker-sock`, `ui-start`, `ui-stop`) are
+  rejected with explicit fail-closed messages. Legacy `docker` read-only
+  validation stays intact. Zero execution in tests.
 - `registry.hl` — typed `ToolDescriptor` catalogue in the exact src order
-  (16 builtins), capability detection (same accent-free keyword vocabulary),
+  (16 builtins) plus the pure-Helios `orchestra_sandbox` descriptor (rootless
+  zero-daemon OCI via `Helios-Orchestra`) alongside the legacy
+  `docker_sandbox` alias (17 total), capability detection (same accent-free keyword vocabulary),
   deterministic `select_tools` scoring with core fallback
   (`web_search`, `workspace_query`, `record_dead_end`), pure `dispatch`
   returning `Result<Text, Text>` (canonical route JSON after required-argument,

@@ -2,7 +2,9 @@
 // router for src/mcp/registry.py.
 //
 // The catalogue order, capability tags, core fallback and keyword vocabulary
-// mirror the src registry exactly (16 builtins). Schemas are generated as
+// mirror the src registry exactly (16 builtins), plus the pure-Helios
+// `orchestra_sandbox` descriptor alongside the legacy `docker_sandbox` alias.
+// Schemas are generated as
 // object schemas carrying the required string fields; the full per-property
 // descriptions stay in the src schemas. Dispatch is pure: it validates the
 // tool name, the required arguments, the host_cli allowlist and the web_search
@@ -121,6 +123,12 @@ fn builtin_registry() -> List<ToolDescriptor> {
         "docker_sandbox",
         ["execute", "code"],
         "Run code inside an isolated Docker sandbox.",
+        ["code"]
+    ));
+    std::list::push(tools, make_descriptor(
+        "orchestra_sandbox",
+        ["execute", "code"],
+        "Run code in a rootless, zero-daemon OCI sandbox through Helios-Orchestra.",
         ["code"]
     ));
     std::list::push(tools, make_descriptor(
@@ -479,11 +487,38 @@ fn register_in_mcp(server_id: Integer, tools: List<ToolDescriptor>) -> Integer {
 fn test_builtin_registry_catalogue() -> Boolean {
     let tools = builtin_registry();
     let names = std::text::join(tool_names(tools), ",");
-    return std::list::len(tools) == 16
-        && std::text::starts_with(names, "web_search,verify_source,host_cli,docker_sandbox")
+    return std::list::len(tools) == 17
+        && std::text::starts_with(names, "web_search,verify_source,host_cli,docker_sandbox,orchestra_sandbox")
         && std::text::ends_with(names, "workspace_write,workspace_exec")
         && std::text::contains(std::list::get(tools, 0).schema_json, "\"required\":[\"query\"]")
-        && std::list::len(std::list::get(tools, 9).required_fields) == 0;
+        && std::list::len(std::list::get(tools, 10).required_fields) == 0;
+}
+
+fn test_orchestra_sandbox_descriptor_and_dispatch() -> Boolean {
+    let tools = builtin_registry();
+    let described = match find_tool(tools, "orchestra_sandbox") {
+        case Ok(tool): std::text::join(tool.capabilities, ",") == "execute,code"
+            && std::text::join(tool.required_fields, ",") == "code"
+            && std::text::contains(tool.description, "Helios-Orchestra")
+            && std::text::contains(tool.description, "rootless")
+            && std::text::contains(tool.schema_json, "\"required\":[\"code\"]");
+        case Error(_): false;
+    };
+    let legacy = match find_tool(tools, "docker_sandbox") {
+        case Ok(tool): tool.name == "docker_sandbox"
+            && std::text::join(tool.capabilities, ",") == "execute,code";
+        case Error(_): false;
+    };
+    let routed = match dispatch(tools, "orchestra_sandbox", "{\"code\":\"print(1)\"}") {
+        case Ok(route): std::text::contains(route, "orchestra_sandbox")
+            && std::text::contains(route, "print(1)");
+        case Error(_): false;
+    };
+    let missing = match dispatch(tools, "orchestra_sandbox", "{}") {
+        case Ok(_): false;
+        case Error(reason): std::text::contains(reason, "missing required argument 'code'");
+    };
+    return described && legacy && routed && missing;
 }
 
 fn test_find_tool() -> Boolean {
@@ -660,5 +695,5 @@ fn test_dispatch_rejects_invalid_calls() -> Boolean {
 fn test_register_in_mcp() -> Boolean {
     let server = std::mcp::server_create("registry-test", "1.0.0");
     let registered = register_in_mcp(server, builtin_registry());
-    return registered == 16;
+    return registered == 17;
 }

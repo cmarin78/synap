@@ -12,8 +12,11 @@ the directory is self-contained.
 - `slash.hl` — slash-command parsing/validation, aliases, dialectic
   `--approach`, and autocomplete candidate lookup. Pure; covered by `test_*`.
 - `status.hl` — structured `ClusterStatus` model for GPU Master / Infernus,
-  CPU Worker Pool, Gateway, SearXNG, Kronos Storage and Docker Sandbox, plus
-  deterministic text and JSON formatters. Pure; covered by `test_*`.
+  CPU Worker Pool, Gateway, SearXNG, Kronos Storage and Orchestra Sandbox
+  (zero-daemon rootless OCI via `Helios-Orchestra`), plus deterministic text
+  and JSON formatters. The struct and JSON field name `docker` is kept as a
+  backward-compatible alias while the displayed label is `Orchestra Sandbox`.
+  Pure; covered by `test_*`.
 - `tui.hl` — pure `std::term` frame builders for the agent TUI: banner,
   4-tab interactive view (`status`, `chat`, `graph`, `sessions`), status
   dashboard, chat turn, diff panel and critic modal. No raw-mode side effects;
@@ -43,8 +46,16 @@ The pure-Helios binary implements `help`, `status` (text, `--json` or
 `--tui`), `tui` (interactive loop, or `--once` one-shot preview), `chat`
 (live gateway, `--simulated`, `-m` single-shot) and `graph stats`
 (gateway-backed, read-only, or `--json`). `status` probes are read-only and
-degrade to `OFFLINE` when a service does not answer; Docker is detected by the
-presence of `/var/run/docker.sock`. No process is started, stopped or killed.
+degrade to `OFFLINE` when a service does not answer. The sandbox component
+probes the `Helios-Orchestra` binary in order: `SYNAP_ORCHESTRA_BIN` override,
+`~/.local/bin/helios-orchestra`, then
+`/home/cmarin78/Documents/Projects/Antigravity/Helios-Orchestra/target/helios-orchestra`.
+It reports `ONLINE` only when an executable file is found (endpoint = resolved
+binary path, otherwise `orchestra://rootless-oci`), and only notes the legacy
+`/var/run/docker.sock` when present without touching Docker. The JSON
+component keeps the `field` value `docker` for backward compatibility; the
+gateway `/api/cluster/status` resolves the same fixed paths so component
+parity is preserved. No process is started, stopped or killed.
 
 ## Agent TUI
 
@@ -141,8 +152,11 @@ helios build hl/cli/main.hl -o target/synap-cli
   execute the Python backend pipeline from pure-Helios yet.
 - `graph stats` does not open KùzuDB directly; it reads the gateway endpoint
   and reports `OFFLINE` when the gateway is unreachable.
-- Live status probes use the HTTP client without configurable timeouts and
-  Docker is probed through the socket path rather than `docker info`.
+- Live status probes use the HTTP client without configurable timeouts. The
+  gateway `/api/cluster/status` route is effect-checked as `net, fs`, so its
+  Orchestra probe resolves the two fixed filesystem candidates; the CLI also
+  honors `SYNAP_ORCHESTRA_BIN`. The legacy Docker socket is only reported as a
+  note, never probed or modified.
 - `term_read_event` returns the event map directly in Helios v4.23.0 rather
   than raw escape bytes; `term_parse_event` remains the pure parser for raw
   byte strings and `main.hl` accepts both shapes.

@@ -286,6 +286,68 @@ fn state_text(online: Boolean) -> Text {
     return out;
 }
 
+// -- Orchestra Sandbox probe (zero-daemon rootless OCI) --------------------
+//
+// The gateway route is effect-checked as `net, fs`, so this probe resolves the
+// Helios-Orchestra binary from filesystem candidates only (no sys/env): the
+// per-user install path and the project build output. The CLI additionally
+// honors the SYNAP_ORCHESTRA_BIN env override before the same candidates.
+
+fn orchestra_label() -> Text {
+    return "Orchestra Sandbox";
+}
+
+fn orchestra_fallback_endpoint() -> Text {
+    return "orchestra://rootless-oci";
+}
+
+fn orchestra_candidates() -> List<Text> {
+    return [
+        "/home/cmarin78/.local/bin/helios-orchestra",
+        "/home/cmarin78/Documents/Projects/Antigravity/Helios-Orchestra/target/helios-orchestra",
+    ];
+}
+
+fn orchestra_detail(online: Boolean, legacy_socket: Boolean) -> Text {
+    let out = "unavailable (helios-orchestra binary not found)";
+    if online {
+        out = "online (zero-daemon rootless OCI)";
+    }
+    if legacy_socket {
+        out = out + " | legacy /var/run/docker.sock present (unused)";
+    }
+    return out;
+}
+
+fn mode_has_exec_bit(value: Integer) -> Boolean {
+    return (value / 64) % 2 == 1 || (value / 8) % 2 == 1 || value % 2 == 1;
+}
+
+fn orchestra_executable(path: Text) -> Boolean with fs {
+    let out = false;
+    if std::filesystem::exists(path) {
+        match std::filesystem::mode(path) {
+            case Ok(value): {
+                out = mode_has_exec_bit(value);
+            }
+            case Error(_): {
+                out = false;
+            }
+        }
+    }
+    return out;
+}
+
+fn resolve_orchestra_bin() -> Text with fs {
+    let out = "";
+    for candidate in orchestra_candidates() {
+        if out == "" && orchestra_executable(candidate) {
+            out = candidate;
+        }
+    }
+    return out;
+}
+
 fn component_json(
     field: Text,
     label: Text,
@@ -426,11 +488,14 @@ fn cluster_status_body(cfg: config::Config) -> Text with net, fs {
         wal_text = "present";
     }
     let storage_detail = "KuzuDB: " + kuzu_text + " | DuckDB WAL: " + wal_text;
-    let docker_online = std::filesystem::exists("/var/run/docker.sock");
-    let docker_detail = "unavailable";
+    let legacy_socket = std::filesystem::exists("/var/run/docker.sock");
+    let orchestra_bin = resolve_orchestra_bin();
+    let docker_online = orchestra_bin != "";
+    let docker_endpoint = orchestra_fallback_endpoint();
     if docker_online {
-        docker_detail = "online (python, alpine, node)";
+        docker_endpoint = orchestra_bin;
     }
+    let docker_detail = orchestra_detail(docker_online, legacy_socket);
     let gateway_detail = "Dual-Memory + ReAct Loop (0 active universes)";
     let online_count = 0;
     if gpu_ok {
@@ -471,7 +536,7 @@ fn cluster_status_body(cfg: config::Config) -> Text with net, fs {
         storage_state, storage_detail
     ));
     std::list::push(components, component_json(
-        "docker", "Docker Sandbox", "unix:///var/run/docker.sock", docker_online,
+        "docker", orchestra_label(), docker_endpoint, docker_online,
         state_text(docker_online), docker_detail
     ));
     let components_json = "[" + std::text::join(components, ",") + "]";
@@ -533,4 +598,21 @@ fn test_sensory_routes_are_honest_503() -> Boolean {
         && std::text::contains(vision.body, "SCRFD")
         && std::text::contains(audio.body, "Kokoro")
         && std::text::contains(generic.body, "no model weights are shipped");
+}
+
+fn test_orchestra_sandbox_probe_contract() -> Boolean {
+    let candidates = orchestra_candidates();
+    let online = orchestra_detail(true, false);
+    let offline_legacy = orchestra_detail(false, true);
+    return orchestra_label() == "Orchestra Sandbox"
+        && orchestra_fallback_endpoint() == "orchestra://rootless-oci"
+        && std::list::len(candidates) == 2
+        && std::text::contains(std::list::get(candidates, 0), "/.local/bin/helios-orchestra")
+        && std::text::contains(std::list::get(candidates, 1), "/target/helios-orchestra")
+        && std::text::contains(online, "zero-daemon rootless OCI")
+        && !std::text::contains(online, "legacy")
+        && std::text::contains(offline_legacy, "helios-orchestra binary not found")
+        && std::text::contains(offline_legacy, "legacy /var/run/docker.sock present (unused)")
+        && mode_has_exec_bit(493)
+        && !mode_has_exec_bit(420);
 }

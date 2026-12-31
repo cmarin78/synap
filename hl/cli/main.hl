@@ -228,14 +228,60 @@ fn probe_storage(db_path: Text, wal_path: Text) -> status::ComponentStatus with 
     return status::make_storage(db_path, kuzu_present, wal_present);
 }
 
-fn probe_docker() -> status::ComponentStatus with fs {
-    let socket = "/var/run/docker.sock";
-    let online = std::filesystem::exists(socket);
-    let detail = "unavailable";
-    if online {
-        detail = "online (python, alpine, node)";
+fn is_executable_file(path: Text) -> Boolean with fs {
+    let out = false;
+    if std::filesystem::exists(path) {
+        match std::filesystem::mode(path) {
+            case Ok(value): {
+                if (value / 64) % 2 == 1 || (value / 8) % 2 == 1 || value % 2 == 1 {
+                    out = true;
+                }
+            }
+            case Error(_): {
+                out = false;
+            }
+        }
     }
-    return status::make_component("docker", "Docker Sandbox", "unix://" + socket, online, detail);
+    return out;
+}
+
+fn orchestra_candidates() -> List<Text> with sys {
+    let out: List<Text> = [];
+    let override = std::text::trim(std::env::get_or("SYNAP_ORCHESTRA_BIN", ""));
+    if override != "" {
+        std::list::push(out, override);
+    }
+    let home = std::text::trim(std::env::get_or("HOME", ""));
+    if home != "" {
+        std::list::push(out, home + "/.local/bin/helios-orchestra");
+    }
+    if home != "/home/cmarin78" {
+        std::list::push(out, "/home/cmarin78/.local/bin/helios-orchestra");
+    }
+    std::list::push(out, "/home/cmarin78/Documents/Projects/Antigravity/Helios-Orchestra/target/helios-orchestra");
+    return out;
+}
+
+fn resolve_orchestra_bin() -> Text with fs, sys {
+    let out = "";
+    for candidate in orchestra_candidates() {
+        if out == "" && is_executable_file(candidate) {
+            out = candidate;
+        }
+    }
+    return out;
+}
+
+fn probe_orchestra() -> status::ComponentStatus with fs, sys {
+    let socket_present = std::filesystem::exists("/var/run/docker.sock");
+    let binary = resolve_orchestra_bin();
+    let online = binary != "";
+    let endpoint = status::orchestra_fallback_endpoint();
+    if online {
+        endpoint = binary;
+    }
+    let detail = status::orchestra_detail(online, socket_present);
+    return status::make_component("docker", status::orchestra_label(), endpoint, online, detail);
 }
 
 fn collect_status() -> status::ClusterStatus with net, sys, fs {
@@ -256,7 +302,7 @@ fn collect_status() -> status::ClusterStatus with net, sys, fs {
     let gateway = probe_gateway(gateway_url);
     let searxng = probe_searxng(searxng_url);
     let storage = probe_storage(db_path, wal_path);
-    let docker = probe_docker();
+    let docker = probe_orchestra();
     return record status::ClusterStatus {
         gpu: gpu,
         cpu: cpu,

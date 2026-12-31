@@ -568,7 +568,7 @@ fn test_status_dashboard_renders_all_sections() -> Boolean {
     let has_table = std::text::contains(out, "Component")
         && std::text::contains(out, "GPU Master")
         && std::text::contains(out, "ONLINE")
-        && std::text::contains(out, "Docker Sandbox");
+        && std::text::contains(out, "Orchestra Sandbox");
     let has_gauge = std::text::contains(out, "Online")
         && std::text::contains(out, "100%");
     let has_spark = std::text::contains(out, "TTFT history (ms)")
@@ -603,7 +603,7 @@ fn test_status_dashboard_narrow_and_wide_widths() -> Boolean {
         && std::text::contains(narrow, "6/6 online")
         && std::text::contains(wide, "6/6 online")
         && std::text::contains(wide, "GPU Master / Infernus")
-        && std::text::contains(wide, "Docker Sandbox");
+        && std::text::contains(wide, "Orchestra Sandbox");
 }
 
 fn test_status_dashboard_themes_style_and_differ() -> Boolean {

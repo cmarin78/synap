@@ -2,9 +2,11 @@
 //
 // Mirrors the six components of src/cli/commands/status.py: the GPU master /
 // Infernus tier, the CPU worker pool, the Synap gateway, SearXNG, Kronos /
-// cognitive storage and the Docker sandbox. The model is pure data: probes
-// live in main.hl and feed this module, so both formatters can be tested
-// without network, filesystem or process effects.
+// cognitive storage and the Orchestra Sandbox (zero-daemon rootless OCI via
+// Helios-Orchestra). The `docker` struct field and JSON field name are kept
+// as a backward-compatible alias; the displayed label is "Orchestra Sandbox".
+// The model is pure data: probes live in main.hl and feed this module, so both
+// formatters can be tested without network, filesystem or process effects.
 
 struct ComponentStatus {
     field: Text,
@@ -46,6 +48,29 @@ fn default_db_path() -> Text {
 
 fn default_wal_path() -> Text {
     return "./data/episodic_wal.duckdb";
+}
+
+fn orchestra_label() -> Text {
+    return "Orchestra Sandbox";
+}
+
+fn orchestra_fallback_endpoint() -> Text {
+    return "orchestra://rootless-oci";
+}
+
+fn orchestra_default_bin() -> Text {
+    return "/home/cmarin78/.local/bin/helios-orchestra";
+}
+
+fn orchestra_detail(online: Boolean, legacy_socket: Boolean) -> Text {
+    let out = "unavailable (helios-orchestra binary not found)";
+    if online {
+        out = "online (zero-daemon rootless OCI)";
+    }
+    if legacy_socket {
+        out = out + " | legacy /var/run/docker.sock present (unused)";
+    }
+    return out;
 }
 
 fn bool_text(flag: Boolean) -> Text {
@@ -102,7 +127,7 @@ fn offline_status() -> ClusterStatus {
         gateway: make_component("gateway", "Synap API Gateway", default_gateway_url(), false, "-"),
         searxng: make_component("searxng", "SearXNG Web Search", default_searxng_url(), false, "SearXNG container not answering"),
         storage: make_storage(default_db_path(), false, false),
-        docker: make_component("docker", "Docker Sandbox", "unix:///var/run/docker.sock", false, "unavailable"),
+        docker: make_component("docker", orchestra_label(), orchestra_fallback_endpoint(), false, orchestra_detail(false, false)),
     };
 }
 
@@ -186,7 +211,7 @@ fn sample_online_status() -> ClusterStatus {
         gateway: make_component("gateway", "Synap API Gateway", default_gateway_url(), true, "Dual-Memory + ReAct Loop (2 active universes)"),
         searxng: make_component("searxng", "SearXNG Web Search", default_searxng_url(), true, "SearXNG + Cognitive Reranker (CPU Cross-Encoder)"),
         storage: make_storage(default_db_path(), true, true),
-        docker: make_component("docker", "Docker Sandbox", "unix:///var/run/docker.sock", true, "online (python, alpine, node)"),
+        docker: make_component("docker", orchestra_label(), orchestra_default_bin(), true, orchestra_detail(true, false)),
     };
 }
 
@@ -240,7 +265,7 @@ fn test_format_text_is_deterministic_and_ordered() -> Boolean {
     let cpu_at = std::text::index_of(a, "CPU Worker Pool");
     let gateway_at = std::text::index_of(a, "Synap API Gateway");
     let storage_at = std::text::index_of(a, "Kronos Storage");
-    let docker_at = std::text::index_of(a, "Docker Sandbox");
+    let docker_at = std::text::index_of(a, "Orchestra Sandbox");
     let ordered = false;
     match gpu_at {
         case Ok(g): {
@@ -288,7 +313,7 @@ fn test_format_text_shows_online_details() -> Boolean {
         && std::text::contains(text, "Dual-Memory + ReAct Loop")
         && std::text::contains(text, "SearXNG Web Search")
         && std::text::contains(text, "READY")
-        && std::text::contains(text, "online (python, alpine, node)");
+        && std::text::contains(text, "online (zero-daemon rootless OCI)");
 }
 
 fn test_format_json_is_valid_and_has_expected_fields() -> Boolean {
@@ -341,5 +366,24 @@ fn test_labels_cover_required_surfaces() -> Boolean {
         && std::text::contains(text, "Gateway")
         && std::text::contains(text, "SearXNG")
         && std::text::contains(text, "Kronos")
-        && std::text::contains(text, "Docker");
+        && std::text::contains(text, "Orchestra");
+}
+
+fn test_orchestra_component_contract() -> Boolean {
+    let offline = offline_status();
+    let online = sample_online_status();
+    let doc = format_json(offline);
+    return orchestra_label() == "Orchestra Sandbox"
+        && orchestra_fallback_endpoint() == "orchestra://rootless-oci"
+        && offline.docker.field == "docker"
+        && offline.docker.label == "Orchestra Sandbox"
+        && offline.docker.endpoint == "orchestra://rootless-oci"
+        && !offline.docker.online
+        && online.docker.online
+        && online.docker.endpoint == orchestra_default_bin()
+        && std::text::contains(orchestra_detail(true, false), "zero-daemon rootless OCI")
+        && std::text::contains(orchestra_detail(false, true), "legacy /var/run/docker.sock present (unused)")
+        && !std::text::contains(orchestra_detail(true, false), "legacy")
+        && std::text::contains(doc, "\"field\":\"docker\"")
+        && std::text::contains(doc, "\"label\":\"Orchestra Sandbox\"");
 }
