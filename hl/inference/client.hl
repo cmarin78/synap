@@ -1,0 +1,516 @@
+// hl/inference/client.hl — HTTP client helpers for the helios-infernus
+// OpenAI-compatible bridge.
+//
+// Every network helper returns Result<Text, Text> and fails closed: invalid
+// base URLs, unreachable endpoints, non-2xx answers, malformed answers and
+// missing metrics are typed errors, never silent fallbacks.
+
+import "./config.hl";
+
+fn endpoint(base: Text, path: Text) -> Text {
+    let root = config::normalize_url(base);
+    let rel = std::text::trim(path);
+    let out = root;
+    if rel != "" {
+        if std::text::starts_with(rel, "/") {
+            out = root + rel;
+        } else {
+            out = root + "/" + rel;
+        }
+    }
+    return out;
+}
+
+fn validate_base(base: Text) -> Result<Text, Text> {
+    let root = config::normalize_url(base);
+    let out: Result<Text, Text> = Error("infernus base URL must not be empty");
+    if root != "" {
+        if std::text::starts_with(root, "http://") || std::text::starts_with(root, "https://") {
+            out = Ok(root);
+        } else {
+            out = Error("infernus base URL must start with http:// or https://: " + root);
+        }
+    }
+    return out;
+}
+
+fn get_headers() -> Text {
+    return std::map::insert_text(std::map::new(), "Accept", "application/json");
+}
+
+fn post_headers() -> Text {
+    let headers = std::map::insert_text(std::map::new(), "Accept", "application/json");
+    return std::map::insert_text(headers, "Content-Type", "application/json");
+}
+
+fn json_string(value: Text) -> Result<Text, Text> {
+    return std::serde::json_encode(std::serde::text(value));
+}
+
+fn validate_request_inputs(kind: Text, model: Text, prompt: Text, max_tokens: Integer, temperature: Real) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(model) == "" {
+        out = Error(kind + " request model must not be empty");
+    } else if prompt == "" {
+        out = Error(kind + " request prompt must not be empty");
+    } else if max_tokens < 1 {
+        out = Error(kind + " request max_tokens must be >= 1");
+    } else if temperature < 0.0 || temperature > 2.0 {
+        out = Error(kind + " request temperature must be in 0..=2");
+    }
+    return out;
+}
+
+fn build_chat_request(model: Text, prompt: Text, max_tokens: Integer, temperature: Real, stream: Boolean) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("chat request failed");
+    match validate_request_inputs("chat", model, prompt, max_tokens, temperature) {
+        case Ok(_): {
+            match json_string(model) {
+                case Ok(quoted_model): {
+                    match json_string(prompt) {
+                        case Ok(quoted_prompt): {
+                            let stream_json = "false";
+                            if stream {
+                                stream_json = "true";
+                            }
+                            out = Ok("{\"model\":" + quoted_model
+                                + ",\"messages\":[{\"role\":\"user\",\"content\":" + quoted_prompt + "}]"
+                                + ",\"max_tokens\":" + std::text::from_int(max_tokens)
+                                + ",\"temperature\":" + std::text::from_real(temperature)
+                                + ",\"stream\":" + stream_json + "}");
+                        }
+                        case Error(reason): {
+                            out = Error(reason);
+                        }
+                    }
+                }
+                case Error(reason): {
+                    out = Error(reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn build_completion_request(model: Text, prompt: Text, max_tokens: Integer, temperature: Real, stream: Boolean) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("completion request failed");
+    match validate_request_inputs("completion", model, prompt, max_tokens, temperature) {
+        case Ok(_): {
+            match json_string(model) {
+                case Ok(quoted_model): {
+                    match json_string(prompt) {
+                        case Ok(quoted_prompt): {
+                            let stream_json = "false";
+                            if stream {
+                                stream_json = "true";
+                            }
+                            out = Ok("{\"model\":" + quoted_model
+                                + ",\"prompt\":" + quoted_prompt
+                                + ",\"max_tokens\":" + std::text::from_int(max_tokens)
+                                + ",\"temperature\":" + std::text::from_real(temperature)
+                                + ",\"stream\":" + stream_json + "}");
+                        }
+                        case Error(reason): {
+                            out = Error(reason);
+                        }
+                    }
+                }
+                case Error(reason): {
+                    out = Error(reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn parse_metric(body: Text, name: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("metric not found: " + name);
+    if name == "" {
+        out = Error("metric name must not be empty");
+    } else {
+        let lines = std::text::split(body, "\n");
+        let i = 0;
+        let searching = true;
+        while i < std::list::len(lines) && searching {
+            let raw = std::list::get(lines, i);
+            let line = std::text::trim(std::text::replace(std::text::replace(raw, "\r", ""), "\t", " "));
+            if line != "" && !std::text::starts_with(line, "#") {
+                let parts = std::text::split(line, " ");
+                let clean: List<Text> = [];
+                let pi = 0;
+                while pi < std::list::len(parts) {
+                    let token = std::text::trim(std::list::get(parts, pi));
+                    if token != "" {
+                        std::list::push(clean, token);
+                    }
+                    pi = pi + 1;
+                }
+                if std::list::len(clean) >= 2 && std::list::get(clean, 0) == name {
+                    let raw_value = std::list::get(clean, 1);
+                    match std::text::parse_int(raw_value) {
+                        case Ok(value): {
+                            out = Ok(value);
+                            searching = false;
+                        }
+                        case Error(reason): {
+                            out = Error("metric " + name + " has a non-integer value: " + raw_value + " (" + reason + ")");
+                            searching = false;
+                        }
+                    }
+                }
+            }
+            i = i + 1;
+        }
+    }
+    return out;
+}
+
+fn response_status(answer: Text) -> Result<Integer, Text> {
+    let out: Result<Integer, Text> = Error("missing status");
+    match std::map::get_text(answer, "status") {
+        case Ok(raw): {
+            match std::text::parse_int(std::text::trim(raw)) {
+                case Ok(code): { out = Ok(code); }
+                case Error(reason): { out = Error(reason); }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn request_json(method: Text, base: Text, path: Text, body: Text, headers: Text) -> Result<Text, Text> with net {
+    let out: Result<Text, Text> = Error("request failed");
+    match validate_base(base) {
+        case Ok(root): {
+            let url = endpoint(root, path);
+            match std::http::request(method, url, body, headers) {
+                case Ok(answer): {
+                    match response_status(answer) {
+                        case Ok(status): {
+                            match std::map::get_text(answer, "body") {
+                                case Ok(response_body): {
+                                    if status < 200 || status >= 300 {
+                                        out = Error("infernus " + method + " " + url + " answered HTTP "
+                                            + std::text::from_int(status) + ": " + response_body);
+                                    } else {
+                                        out = Ok(response_body);
+                                    }
+                                }
+                                case Error(reason): {
+                                    out = Error("infernus " + method + " " + url + " returned a response without a body: " + reason);
+                                }
+                            }
+                        }
+                        case Error(reason): {
+                            out = Error("infernus " + method + " " + url + " returned invalid status: " + reason);
+                        }
+                    }
+                }
+                case Error(reason): {
+                    out = Error("infernus " + method + " " + url + " failed: " + reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn post_stream(base: Text, path: Text, payload: Text) -> Result<Text, Text> with net {
+    let out: Result<Text, Text> = Error("stream failed");
+    match validate_base(base) {
+        case Ok(root): {
+            let url = endpoint(root, path);
+            match std::http::request_stream_open("POST", url, payload, post_headers()) {
+                case Ok(handle): {
+                    let body = "";
+                    let failure = "";
+                    let reading = true;
+                    let limit = 8388608;
+                    while reading {
+                        match std::http::request_stream_read(handle, 4096) {
+                            case Ok(chunk): {
+                                if chunk == "" {
+                                    reading = false;
+                                } else if std::text::length(body) + std::text::length(chunk) > limit {
+                                    failure = "stream exceeded " + std::text::from_int(limit) + " bytes";
+                                    reading = false;
+                                } else {
+                                    body = body + chunk;
+                                }
+                            }
+                            case Error(reason): {
+                                failure = reason;
+                                reading = false;
+                            }
+                        }
+                    }
+                    match std::http::request_stream_close(handle) {
+                        case Ok(_): {
+                        }
+                        case Error(reason): {
+                            if failure == "" {
+                                failure = reason;
+                            }
+                        }
+                    }
+                    if failure != "" {
+                        out = Error("infernus stream " + url + " failed: " + failure);
+                    } else {
+                        out = Ok(body);
+                    }
+                }
+                case Error(reason): {
+                    out = Error("infernus stream " + url + " open failed: " + reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn health_check(base: Text) -> Result<Text, Text> with net {
+    return request_json("GET", base, "/health", "", get_headers());
+}
+
+fn list_models(base: Text) -> Result<Text, Text> with net {
+    return request_json("GET", base, "/v1/models", "", get_headers());
+}
+
+fn get_slots(base: Text) -> Result<Text, Text> with net {
+    return request_json("GET", base, "/slots", "", get_headers());
+}
+
+fn get_props(base: Text) -> Result<Text, Text> with net {
+    return request_json("GET", base, "/props", "", get_headers());
+}
+
+fn get_stats(base: Text) -> Result<Text, Text> with net {
+    return request_json("GET", base, "/stats", "", get_headers());
+}
+
+fn get_cached_tokens_metric(base: Text) -> Result<Integer, Text> with net {
+    let out: Result<Integer, Text> = Error("metrics request failed");
+    match request_json("GET", base, "/metrics", "", get_headers()) {
+        case Ok(body): {
+            out = parse_metric(body, "llamacpp:prompt_tokens_cached_total");
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn chat_completion_json(base: Text, payload: Text) -> Result<Text, Text> with net {
+    return request_json("POST", base, "/v1/chat/completions", payload, post_headers());
+}
+
+fn completion_json(base: Text, payload: Text) -> Result<Text, Text> with net {
+    return request_json("POST", base, "/v1/completions", payload, post_headers());
+}
+
+fn chat_completion_stream(base: Text, payload: Text) -> Result<Text, Text> with net {
+    return post_stream(base, "/v1/chat/completions", payload);
+}
+
+fn completion_stream(base: Text, payload: Text) -> Result<Text, Text> with net {
+    return post_stream(base, "/v1/completions", payload);
+}
+
+fn text_result_is(result: Result<Text, Text>, wanted: Text) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn text_result_is_error(result: Result<Text, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn int_result_is(result: Result<Integer, Text>, wanted: Integer) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn int_result_is_error(result: Result<Integer, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn json_text_is(payload: Text, path: Text, wanted: Text) -> Boolean {
+    let out = false;
+    match std::json::get(payload, path) {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn json_bool_is(payload: Text, path: Text, wanted: Boolean) -> Boolean {
+    let out = false;
+    match std::json::get_bool(payload, path) {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn json_number_is(payload: Text, path: Text, wanted: Real) -> Boolean {
+    let out = false;
+    match std::json::get_number(payload, path) {
+        case Ok(value): { out = value == wanted; }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn test_endpoint_joins_base_and_path() -> Boolean {
+    return endpoint("http://127.0.0.1:8081", "/health") == "http://127.0.0.1:8081/health";
+}
+
+fn test_endpoint_normalizes_trailing_slashes() -> Boolean {
+    return endpoint("http://127.0.0.1:8081///", "/v1/models") == "http://127.0.0.1:8081/v1/models";
+}
+
+fn test_endpoint_adds_missing_leading_slash() -> Boolean {
+    return endpoint("http://127.0.0.1:8081/", "stats") == "http://127.0.0.1:8081/stats";
+}
+
+fn test_endpoint_empty_path_keeps_root() -> Boolean {
+    return endpoint("http://127.0.0.1:8081/", "") == "http://127.0.0.1:8081";
+}
+
+fn test_validate_base_accepts_http_and_https() -> Boolean {
+    return text_result_is(validate_base("http://127.0.0.1:8081/"), "http://127.0.0.1:8081")
+        && text_result_is(validate_base("https://infernus.local"), "https://infernus.local");
+}
+
+fn test_validate_base_rejects_empty() -> Boolean {
+    return text_result_is_error(validate_base("   "));
+}
+
+fn test_validate_base_rejects_other_schemes() -> Boolean {
+    return text_result_is_error(validate_base("ftp://127.0.0.1:8081"));
+}
+
+fn test_build_chat_request_assembles_json() -> Boolean {
+    let out = false;
+    match build_chat_request("qwen", "hello", 128, 1.5, true) {
+        case Ok(payload): {
+            out = json_text_is(payload, "model", "qwen")
+                && json_text_is(payload, "messages.0.role", "user")
+                && json_text_is(payload, "messages.0.content", "hello")
+                && json_text_is(payload, "max_tokens", "128")
+                && json_bool_is(payload, "stream", true)
+                && json_number_is(payload, "temperature", 1.5);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn test_build_chat_request_escapes_content() -> Boolean {
+    let out = false;
+    let prompt = "say \"hi\"\n";
+    match build_chat_request("qwen", prompt, 16, 0.0, false) {
+        case Ok(payload): {
+            out = json_text_is(payload, "messages.0.content", prompt)
+                && json_bool_is(payload, "stream", false);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn test_build_chat_request_rejects_bad_inputs() -> Boolean {
+    return text_result_is_error(build_chat_request("", "hello", 16, 1.0, false))
+        && text_result_is_error(build_chat_request("qwen", "", 16, 1.0, false))
+        && text_result_is_error(build_chat_request("qwen", "hello", 0, 1.0, false))
+        && text_result_is_error(build_chat_request("qwen", "hello", 16, 2.5, false));
+}
+
+fn test_build_completion_request_assembles_json() -> Boolean {
+    let out = false;
+    match build_completion_request("qwen", "once upon a time", 64, 1.5, false) {
+        case Ok(payload): {
+            out = json_text_is(payload, "model", "qwen")
+                && json_text_is(payload, "prompt", "once upon a time")
+                && json_text_is(payload, "max_tokens", "64")
+                && json_bool_is(payload, "stream", false);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
+
+fn test_parse_metric_returns_cached_counter() -> Boolean {
+    let body = "# HELP llamacpp:prompt_tokens_cached_total Total prompt tokens served from cache.\n"
+        + "# TYPE llamacpp:prompt_tokens_cached_total counter\n"
+        + "llamacpp:prompt_tokens_total 10\n"
+        + "llamacpp:prompt_tokens_cached_total 42\n";
+    return int_result_is(parse_metric(body, "llamacpp:prompt_tokens_cached_total"), 42);
+}
+
+fn test_parse_metric_handles_crlf_and_extra_spaces() -> Boolean {
+    let body = "llamacpp:prompt_tokens_cached_total   7\r\n";
+    return int_result_is(parse_metric(body, "llamacpp:prompt_tokens_cached_total"), 7);
+}
+
+fn test_parse_metric_parses_zero() -> Boolean {
+    let body = "llamacpp:prompt_tokens_cached_total 0\n";
+    return int_result_is(parse_metric(body, "llamacpp:prompt_tokens_cached_total"), 0);
+}
+
+fn test_parse_metric_rejects_missing_metric() -> Boolean {
+    let body = "llamacpp:prompt_tokens_total 10\n";
+    return int_result_is_error(parse_metric(body, "llamacpp:prompt_tokens_cached_total"));
+}
+
+fn test_parse_metric_rejects_non_integer_value() -> Boolean {
+    let body = "llamacpp:prompt_tokens_cached_total many\n";
+    return int_result_is_error(parse_metric(body, "llamacpp:prompt_tokens_cached_total"));
+}
+
+fn test_parse_metric_rejects_empty_name() -> Boolean {
+    let body = "llamacpp:prompt_tokens_cached_total 1\n";
+    return int_result_is_error(parse_metric(body, ""));
+}

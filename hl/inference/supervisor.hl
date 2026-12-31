@@ -1,0 +1,360 @@
+// hl/inference/supervisor.hl — argv construction and read-only readiness
+// probe for hl-server (the helios-infernus backend).
+//
+// This module never spawns processes and never kills existing ones. The
+// readiness probe only reads the environment and issues GET /health.
+
+import "./config.hl";
+import "./client.hl";
+
+struct LaunchConfig {
+    server_bin: Text,
+    model: Text,
+    draft: Text,
+    device: Integer,
+    draft_device: Integer,
+    draft_k: Integer,
+    kv_dtype: Text,
+    ctx: Integer,
+    max_tokens: Integer,
+    port: Integer,
+}
+
+fn validate_launch(spec: LaunchConfig) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    let has_draft = spec.draft != "";
+    if std::text::trim(spec.server_bin) == "" {
+        out = Error("server binary must not be empty");
+    } else if std::text::trim(spec.model) == "" {
+        out = Error("model path must not be empty");
+    } else if spec.device < 0 {
+        out = Error("device must be >= 0");
+    } else if spec.kv_dtype != "f32" && spec.kv_dtype != "f16" && spec.kv_dtype != "q8_0" {
+        out = Error("kv_dtype must be f32, f16 or q8_0: " + spec.kv_dtype);
+    } else if spec.ctx < 16 || spec.ctx > 65536 {
+        out = Error("ctx must be in 16..=65536");
+    } else if spec.max_tokens < 1 || spec.max_tokens > 8192 {
+        out = Error("max_tokens must be in 1..=8192");
+    } else if spec.port < 1 || spec.port > 65535 {
+        out = Error("port must be in 1..=65535");
+    } else if has_draft && spec.draft_device < 0 {
+        out = Error("draft_device must be >= 0");
+    } else if has_draft && (spec.draft_k < 1 || spec.draft_k > 12) {
+        out = Error("draft_k must be in 1..=12");
+    }
+    return out;
+}
+
+fn build_argv(spec: LaunchConfig) -> Result<List<Text>, Text> {
+    let out: Result<List<Text>, Text> = Error("invalid launch configuration");
+    match validate_launch(spec) {
+        case Ok(_): {
+            let has_draft = spec.draft != "";
+            let argv: List<Text> = [spec.server_bin, "--model", spec.model];
+            if has_draft {
+                std::list::push(argv, "--draft");
+                std::list::push(argv, spec.draft);
+            }
+            std::list::push(argv, "--device");
+            std::list::push(argv, std::text::from_int(spec.device));
+            if has_draft {
+                std::list::push(argv, "--draft-device");
+                std::list::push(argv, std::text::from_int(spec.draft_device));
+                std::list::push(argv, "--draft-k");
+                std::list::push(argv, std::text::from_int(spec.draft_k));
+            }
+            std::list::push(argv, "--kv-dtype");
+            std::list::push(argv, spec.kv_dtype);
+            std::list::push(argv, "--ctx");
+            std::list::push(argv, std::text::from_int(spec.ctx));
+            std::list::push(argv, "--max-tokens");
+            std::list::push(argv, std::text::from_int(spec.max_tokens));
+            std::list::push(argv, "--port");
+            std::list::push(argv, std::text::from_int(spec.port));
+            out = Ok(argv);
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn spec_from_config(cfg: config::InferenceConfig, port: Integer) -> LaunchConfig {
+    return record LaunchConfig {
+        server_bin: cfg.infernus_bin,
+        model: cfg.main_model,
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: cfg.ctx,
+        max_tokens: cfg.max_tokens,
+        port: port,
+    };
+}
+
+fn build_argv_for_config(cfg: config::InferenceConfig, port: Integer) -> Result<List<Text>, Text> {
+    return build_argv(spec_from_config(cfg, port));
+}
+
+fn resolve_base(base: Text) -> Text with sys {
+    let explicit = config::normalize_url(base);
+    let out = "";
+    if explicit != "" {
+        out = explicit;
+    } else {
+        let primary = std::text::trim(std::env::get_or("SYNAP_INFERNUS_URL", ""));
+        if primary != "" {
+            out = config::normalize_url(primary);
+        } else {
+            let legacy = std::text::trim(std::env::get_or("SYNAP_GPU_MASTER_URL", ""));
+            if legacy != "" {
+                out = config::normalize_url(legacy);
+            } else {
+                out = "http://127.0.0.1:8081";
+            }
+        }
+    }
+    return out;
+}
+
+fn readiness_probe(base: Text) -> Result<Text, Text> with net, sys {
+    let root = resolve_base(base);
+    let out: Result<Text, Text> = Error("infernus is not ready");
+    match client::health_check(root) {
+        case Ok(body): {
+            match std::json::get(body, "status") {
+                case Ok(status): {
+                    if status == "ok" {
+                        out = Ok(body);
+                    } else {
+                        out = Error("infernus is not ready: status=" + status);
+                    }
+                }
+                case Error(reason): {
+                    out = Error("infernus health response is not valid: " + reason);
+                }
+            }
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn text_list_eq(left: List<Text>, right: List<Text>) -> Boolean {
+    let out = std::list::len(left) == std::list::len(right);
+    let i = 0;
+    while out && i < std::list::len(left) {
+        if std::list::get(left, i) != std::list::get(right, i) {
+            out = false;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn argv_result_is(result: Result<List<Text>, Text>, expected: List<Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(argv): { out = text_list_eq(argv, expected); }
+        case Error(_): { out = false; }
+    }
+    return out;
+}
+
+fn argv_result_is_error(result: Result<List<Text>, Text>) -> Boolean {
+    let out = false;
+    match result {
+        case Ok(_): { out = false; }
+        case Error(_): { out = true; }
+    }
+    return out;
+}
+
+fn sample_spec() -> LaunchConfig {
+    return record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 1,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 16384,
+        max_tokens: 8192,
+        port: 8081,
+    };
+}
+
+fn test_build_argv_without_draft() -> Boolean {
+    let expected: List<Text> = [
+        "hl-server",
+        "--model", "models/main.gguf",
+        "--device", "0",
+        "--kv-dtype", "f32",
+        "--ctx", "16384",
+        "--max-tokens", "8192",
+        "--port", "8081",
+    ];
+    return argv_result_is(build_argv(sample_spec()), expected);
+}
+
+fn test_build_argv_with_draft() -> Boolean {
+    let spec = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "models/draft.gguf",
+        device: 0,
+        draft_device: 1,
+        draft_k: 5,
+        kv_dtype: "q8_0",
+        ctx: 8192,
+        max_tokens: 2048,
+        port: 18090,
+    };
+    let expected: List<Text> = [
+        "hl-server",
+        "--model", "models/main.gguf",
+        "--draft", "models/draft.gguf",
+        "--device", "0",
+        "--draft-device", "1",
+        "--draft-k", "5",
+        "--kv-dtype", "q8_0",
+        "--ctx", "8192",
+        "--max-tokens", "2048",
+        "--port", "18090",
+    ];
+    return argv_result_is(build_argv(spec), expected);
+}
+
+fn test_build_argv_rejects_empty_model() -> Boolean {
+    let spec = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "  ",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 16384,
+        max_tokens: 8192,
+        port: 8081,
+    };
+    return argv_result_is_error(build_argv(spec));
+}
+
+fn test_build_argv_rejects_bad_kv_dtype() -> Boolean {
+    let spec = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "bf16",
+        ctx: 16384,
+        max_tokens: 8192,
+        port: 8081,
+    };
+    return argv_result_is_error(build_argv(spec));
+}
+
+fn test_build_argv_rejects_out_of_range_fields() -> Boolean {
+    let bad_ctx = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 8,
+        max_tokens: 8192,
+        port: 8081,
+    };
+    let bad_tokens = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 16384,
+        max_tokens: 9000,
+        port: 8081,
+    };
+    let bad_port = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 16384,
+        max_tokens: 8192,
+        port: 70000,
+    };
+    let bad_draft_k = record LaunchConfig {
+        server_bin: "hl-server",
+        model: "models/main.gguf",
+        draft: "models/draft.gguf",
+        device: 0,
+        draft_device: 0,
+        draft_k: 13,
+        kv_dtype: "f32",
+        ctx: 16384,
+        max_tokens: 8192,
+        port: 8081,
+    };
+    return argv_result_is_error(build_argv(bad_ctx))
+        && argv_result_is_error(build_argv(bad_tokens))
+        && argv_result_is_error(build_argv(bad_port))
+        && argv_result_is_error(build_argv(bad_draft_k));
+}
+
+fn test_spec_from_config_uses_config_fields() -> Boolean {
+    let cfg = record config::InferenceConfig {
+        backend: "infernus",
+        infernus_url: "http://127.0.0.1:8081",
+        cpu_worker_url: "http://127.0.0.1:8082",
+        infernus_bin: "/opt/helios/bin/hl-server",
+        main_model: "models/qwen.gguf",
+        worker_model: "qwen2.5-3b-instruct-q8_0",
+        ctx: 4096,
+        max_tokens: 1024,
+    };
+    let spec = spec_from_config(cfg, 18090);
+    let expected_spec = record LaunchConfig {
+        server_bin: "/opt/helios/bin/hl-server",
+        model: "models/qwen.gguf",
+        draft: "",
+        device: 0,
+        draft_device: 0,
+        draft_k: 4,
+        kv_dtype: "f32",
+        ctx: 4096,
+        max_tokens: 1024,
+        port: 18090,
+    };
+    let expected: Result<List<Text>, Text> = build_argv(expected_spec);
+    let out = false;
+    match expected {
+        case Ok(expected_argv): {
+            out = spec.ctx == 4096
+                && spec.max_tokens == 1024
+                && spec.server_bin == "/opt/helios/bin/hl-server"
+                && spec.model == "models/qwen.gguf"
+                && argv_result_is(build_argv_for_config(cfg, 18090), expected_argv);
+        }
+        case Error(_): {
+            out = false;
+        }
+    }
+    return out;
+}
