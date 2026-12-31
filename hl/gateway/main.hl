@@ -10,7 +10,10 @@
 // Hot routes served in-process (zero subprocess spawn per probe):
 //   GET /health              -> gateway liveness
 //   GET /api/cluster/status  -> live GPU/CPU probe, same JSON shape as FastAPI
+//                               plus the six CLI components and online_count
 //   GET /v1/models           -> served model list from the GPU master
+//   /api/sensory/* and the audio/vision/presence routes
+//                            -> honest 503 readiness (no inference weights)
 //   POST /v1/chat/completions -> direct to --gpu-url (bypasses Python FastAPI)
 //   POST /v1/completions      -> direct to --gpu-url (bypasses Python FastAPI)
 //                                ("stream": true streams SSE chunks live)
@@ -39,6 +42,8 @@ fn route(cfg: config::Config, req: Text) -> config::Reply with net, fs {
         out = config::json_reply(200, probes::health_body(cfg));
     } else if method == "GET" && path == "/api/cluster/status" {
         out = config::json_reply(200, probes::cluster_status_body(cfg));
+    } else if probes::is_sensory_route(method, path) {
+        out = probes::sensory_reply(method, path);
     } else if method == "GET" && path == "/v1/models" {
         out = proxy::models_reply(cfg, req);
     } else if method == "GET" && (path == "/" || path == "/voice" || path == "/static" || std::text::starts_with(path, "/static/")) {

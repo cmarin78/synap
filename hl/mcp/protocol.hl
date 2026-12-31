@@ -436,6 +436,76 @@ fn mcp_handle_request(server_id: Integer, jail_id: Integer, request_json: Text) 
     return std::mcp::handle_request(server_id, jail_id, request_json);
 }
 
+// -- nano-jail lifecycle (std::sandbox, Helios v4.22.0) ----------------------
+//
+// std::mcp::handle_request refuses a request with -32001 when the jail handle
+// is closed or does not hold the required capability. The helpers below open
+// a real nano-jail, dispatch inside it, and always close it.
+
+struct McpJail {
+    tenant: Text,
+    handle: Integer,
+    max_bytes: Integer,
+    max_steps: Integer,
+    open: Boolean,
+}
+
+fn mcp_jail_open(tenant_id: Text, capabilities: Text, max_bytes: Integer, max_steps: Integer) -> Result<McpJail, Text> {
+    let out: Result<McpJail, Text> = Error("the MCP nano-jail failed to open");
+    match std::sandbox::jail_create(tenant_id, capabilities, max_bytes, max_steps) {
+        case Ok(handle): {
+            out = Ok(record McpJail {
+                tenant: tenant_id,
+                handle: handle,
+                max_bytes: max_bytes,
+                max_steps: max_steps,
+                open: true,
+            });
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn mcp_jail_close(jail: McpJail) -> Boolean {
+    let closed = false;
+    if jail.open {
+        closed = std::sandbox::jail_close(jail.handle);
+    }
+    return closed;
+}
+
+fn mcp_jail_dispatch(server_id: Integer, jail: McpJail, request_json: Text) -> Text {
+    let out = encode_error("the MCP nano-jail is closed");
+    if jail.open {
+        out = std::mcp::handle_request(server_id, jail.handle, request_json);
+    }
+    return out;
+}
+
+fn mcp_jail_handle_request(
+    server_id: Integer,
+    tenant_id: Text,
+    capabilities: Text,
+    max_bytes: Integer,
+    max_steps: Integer,
+    request_json: Text
+) -> Text {
+    let out = encode_error("the MCP nano-jail failed to open");
+    match std::sandbox::jail_create(tenant_id, capabilities, max_bytes, max_steps) {
+        case Ok(handle): {
+            out = std::mcp::handle_request(server_id, handle, request_json);
+            std::sandbox::jail_close(handle);
+        }
+        case Error(reason): {
+            out = encode_error("the MCP nano-jail failed to open: " + reason);
+        }
+    }
+    return out;
+}
+
 fn mcp_audit_log(server_id: Integer) -> Text {
     return std::mcp::audit_log(server_id);
 }
@@ -602,21 +672,93 @@ fn test_parse_response_rejects_malformed() -> Boolean {
 }
 
 fn test_std_mcp_envelope_parity() -> Boolean {
+    let jail = record McpJail {
+        tenant: "protocol-test",
+        handle: 0,
+        max_bytes: 0,
+        max_steps: 0,
+        open: false,
+    };
+    match mcp_jail_open("protocol-test", "pure", 65536, 1000) {
+        case Ok(opened): {
+            jail = opened;
+        }
+        case Error(_): {
+        }
+    }
     let server = mcp_server_create("protocol-test", "1.0.0");
-    let registered = mcp_tool_register(server, "ping", "ping tool", "core", "{\"type\":\"object\"}");
-    let parse_error = mcp_handle_request(server, 1, "not json");
-    let version_error = mcp_handle_request(server, 1, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}");
-    let batch_error = mcp_handle_request(server, 1, "[]");
-    let missing_method = mcp_handle_request(server, 1, "{\"jsonrpc\":\"2.0\",\"id\":1}");
-    let notification = mcp_handle_request(
+    let registered = mcp_tool_register(server, "ping", "ping tool", "pure", "{\"type\":\"object\"}");
+    let parse_error = mcp_jail_dispatch(server, jail, "not json");
+    let version_error = mcp_jail_dispatch(server, jail, "{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}");
+    let batch_error = mcp_jail_dispatch(server, jail, "[]");
+    let missing_method = mcp_jail_dispatch(server, jail, "{\"jsonrpc\":\"2.0\",\"id\":1}");
+    let notification = mcp_jail_dispatch(
         server,
-        1,
+        jail,
         build_notification("ping", "")
     );
-    return registered
+    let closed = mcp_jail_close(jail);
+    let after_close = mcp_jail_dispatch(server, jail, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}");
+    return jail.open
+        && closed
+        && registered
         && std::text::contains(parse_error, "-32700")
         && std::text::contains(version_error, "-32600")
         && std::text::contains(batch_error, "-32600")
         && std::text::contains(missing_method, "-32600")
-        && notification == "";
+        && notification == ""
+        && std::text::contains(after_close, "-32001");
+}
+
+fn test_jail_lifecycle_dispatches_tools_without_32001() -> Boolean {
+    let server = mcp_server_create("jail-dispatch-test", "1.0.0");
+    let registered = mcp_tool_register(server, "ping", "ping tool", "pure", "{\"type\":\"object\"}");
+    let opened = mcp_jail_open("jail-dispatch-test", "pure", 65536, 1000);
+    let dispatch_ok = false;
+    let close_ok = false;
+    let one_shot_ok = false;
+    match opened {
+        case Ok(jail): {
+            let list = mcp_jail_dispatch(server, jail, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}");
+            let call = mcp_jail_dispatch(
+                server,
+                jail,
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}"
+            );
+            dispatch_ok = std::text::contains(list, "\"name\":\"ping\"")
+                && std::text::contains(call, "ping")
+                && std::text::contains(call, "\"isError\":false")
+                && !std::text::contains(call, "-32001")
+                && !std::text::contains(list, "-32001");
+            close_ok = mcp_jail_close(jail);
+            let closed_reply = mcp_jail_dispatch(server, jail, "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/list\"}");
+            close_ok = close_ok && std::text::contains(closed_reply, "-32001");
+        }
+        case Error(_): {
+            dispatch_ok = false;
+            close_ok = false;
+        }
+    }
+    let one_shot = mcp_jail_handle_request(
+        server,
+        "jail-dispatch-test",
+        "pure",
+        65536,
+        1000,
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"ping\",\"arguments\":{}}}"
+    );
+    one_shot_ok = std::text::contains(one_shot, "ping")
+        && std::text::contains(one_shot, "\"isError\":false")
+        && !std::text::contains(one_shot, "-32001");
+    let bad_cap = mcp_jail_open("jail-dispatch-test", "core", 65536, 1000);
+    let rejected = false;
+    match bad_cap {
+        case Ok(_): {
+            rejected = false;
+        }
+        case Error(_): {
+            rejected = true;
+        }
+    }
+    return registered && dispatch_ok && close_ok && one_shot_ok && rejected;
 }

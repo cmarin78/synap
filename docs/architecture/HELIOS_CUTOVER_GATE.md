@@ -1,0 +1,206 @@
+# Helios Cutover Gate — Wave 6 E2E Integration
+
+Status: **GO for merge** — pure-Helios branch verified end-to-end against an
+isolated mock Infernus upstream; **NO-GO for retiring the Python runtime** until
+the live blockers below are closed.
+
+- Branch: `hl/06-e2e-integration` (base `51ab17c`, tracks
+  `feat/helios-migration`)
+- Target runtime: Helios v4.22.0 (`/home/cmarin78/.local/bin/helios`)
+- Report date: 2026-12-31
+- No merge to `main`, no git tag and no background daemon were left by this
+  branch; `v0.1-python` is an operator action in the pre-merge checklist.
+
+## 1. Cutover matrix
+
+| Surface | Implementation | Cutover status | Evidence / remaining condition |
+| :--- | :--- | :--- | :--- |
+| Pure contracts under `hl/` | 51 `.hl` files, 31,194 lines, sibling-only imports | **100% pure Helios** | `./scripts/check_helios.sh --build`: 0 diagnostics; 482/482 tests pass |
+| `synap-gateway` | `hl/gateway/main.hl` native binary (`std::http`, `std::fs`) | **Helios binary; mock E2E PASS** | Mock Infernus E2E: health, cluster status, proxy, SSE, traversal 403, sensory 503 |
+| `synap-cli` | `hl/cli/main.hl` native binary (`std::http`, `std::fs`) | **Helios binary; mock E2E PASS** | `status --json` parity with gateway, `graph stats --json`, `--help` |
+| `synap-probes` | `hl/probes.hl` native binary (`std::http`) | **Helios binary; mock E2E PASS** | `health`, `slots`, `model` against mock and gateway |
+| Live HTTP / PG sockets | `std::http`, `std::db` | **Gated by platform** | Requires `HELIOS_HTTP_ALLOW_LIVE=1` and native binaries; set in E2E script |
+| `src/` Python stack | FastAPI gateway, CLI, storage adapters, pipeline, workers | **Optional / transitional fallback** | Not removed in this wave; keep `v0.1-python` tag before merge |
+| Graph storage (`libkuzu`) | KùzuDB via Python `libkuzu` FFI; `hl/storage/graph.hl` is pure contracts | **Transitional FFI** | Pure `std::graph` is not production-scale: 2k nodes / 8k edges build took 22,934.72 ms (handoff benchmark); use `std::ffi libkuzu` or keep Kùzu behind `GraphStore` until Kronos adds graph traversal |
+| `helios-infernus` (`hl-server`) | External Helios inference server; gateway defaults to HTTP Infernus | **External runtime dependency** | Mock verified; real GPU GGUF + `hl-server` live run remains a post-merge gate |
+| TinyASR | `hl/sensory` spec + validation contracts; INT4 Zipformer packs 30–38 MiB/language | **Optional / not shipped** | No ONNX graph/tokenizer/feature extractor bridge in pure Helios; default stays `faster_whisper`; weights absent |
+| Sensory STT/TTS/vision | `hl/sensory/*.hl` contracts; gateway `/api/sensory/*` + audio/vision/presence routes | **Honest 503 readiness** | No fake transcript/voice/face output; `faster-whisper`, Kokoro and SCRFD/ArcFace weights are not installed |
+| Kronos / PG v3 | `hl/storage/kronos_wal.hl` SQL/DSN contracts + `std::db::pg_*` wrappers | **Verified by handoff, not re-run live in Wave 6** | Live requires `HELIOS_HTTP_ALLOW_LIVE=1` + `KRONOS_ROOT_PASSWORD`; DuckDB adapter remains Python-side (no DuckDB in `std::db`) |
+| MCP server | `hl/mcp/*.hl` pure contracts + `std::sandbox` jail lifecycle helpers | **Pure contract + jail lifecycle PASS** | `mcp_jail_open`/`mcp_jail_close`/`mcp_jail_dispatch`/`mcp_jail_handle_request` dispatch cleanly without `-32001`; live stdio loop not wired |
+| Workspace / core / retrieval | `hl/workspace`, `hl/core`, `hl/retrieval` pure contracts | **100% pure Helios** | 18 + 36 + 34 tests pass; ONNX reranker probe exists, cross-encoder inference needs tokenizer bridge |
+| Gateway ReAct/tool parser | `hl/gateway/react_parser.hl`, `react_runtime.hl` | **100% pure Helios** | 50 gateway tests pass; no network in pure parser/runtime |
+
+### 1.1 Pure-Helios test inventory (all 51 files)
+
+| Package | Files | Tests | Notes |
+| :--- | ---: | ---: | :--- |
+| `hl/core` | 4 | 36 | Prompt fragments, 4-zone context, micro-agents, session |
+| `hl/storage` | 4 | 50 | Types, text fold, Kronos WAL contracts, graph activation |
+| `hl/retrieval` | 5 | 34 | Text, lexical BM25, vector, reranker, RRF stack |
+| `hl/pipeline` | 5 | 50 | Unit of work, eviction, Hebbian decay, triples, async worker |
+| `hl/multiverse` | 2 | 25 | Branch forest and dead-end propagation |
+| `hl/reasoning` | 6 | 76 | Critic, MCTS, inner dialogue, curiosity, post-mortem, guards |
+| `hl/gateway` | 8 | 50 | Config, JSON util, probes, proxy, static, ReAct parser/runtime, main |
+| `hl/mcp` | 4 | 32 | Protocol/jail lifecycle, registry, host CLI, web search |
+| `hl/inference` | 3 | 36 | Infernus config, HTTP client, supervisor |
+| `hl/workspace` | 2 | 18 | Path filter and indexer |
+| `hl/sensory` | 3 | 40 | Audio, vision and registry readiness contracts |
+| `hl/cli` | 4 | 35 | Args, slash commands, status, main |
+| `hl/probes.hl` | 1 | 0 | Standalone binary entry |
+| **Total** | **51** | **482** | 482 passed, 0 failed |
+
+## 2. Wave 6 wiring (this branch)
+
+- `hl/gateway/config.hl` — Infernus defaults: `SYNAP_INFERENCE_BACKEND`
+  defaults to `infernus` (validated), GPU/Infernus URL precedence is
+  `SYNAP_INFERNUS_URL` -> `SYNAP_GPU_MASTER_URL` -> `http://127.0.0.1:8081`,
+  plus `SYNAP_HARDWARE_RAM_LABEL`, `SYNAP_GATEWAY_URL`, `SYNAP_SEARXNG_URL`,
+  `SYNAP_DB_PATH` and `SYNAP_WAL_PATH` defaults matching `hl/cli/status.hl`.
+- `hl/gateway/probes.hl` — `/api/cluster/status` now includes the same six
+  components and `online_count` as `synap-cli status` (`gpu`, `cpu`, `gateway`,
+  `searxng`, `storage`, `docker`), while retaining the FastAPI
+  `gpu_master`/`cpu_pool`/`routing`/`search` shape. `/health` reports
+  `inference_backend` and `active_universes: 0`. `/api/sensory/*` and the
+  audio/vision/presence routes return an honest `503` JSON readiness failure.
+- `hl/gateway/main.hl` — Routes sensory paths to the honest `503` readiness
+  response before static/proxy handling.
+- `hl/mcp/protocol.hl` — Adds `McpJail` and
+  `mcp_jail_open`/`mcp_jail_close`/`mcp_jail_dispatch`/
+  `mcp_jail_handle_request` around `std::sandbox::jail_create` /
+  `jail_close`; tool dispatch inside an open nano-jail no longer returns
+  `-32001`, while a closed jail still fails closed with `-32001`.
+- `scripts/verify_helios_e2e.sh` — Builds all three binaries, runs all Helios
+  test suites, starts an isolated mock Infernus on an ephemeral localhost port,
+  exercises gateway/CLI/probes/SSE/traversal/sensory/teardown, and traps
+  `EXIT`/`INT`/`TERM` to kill every child.
+
+## 3. Verification evidence
+
+### 3.1 Build and static checks
+
+```console
+$ ./scripts/check_helios.sh --build
+# 51 files checked, 0 diagnostics
+built: target/synap-cli      747072 bytes
+built: target/synap-gateway  1196592 bytes
+built: target/synap-probes   780312 bytes
+```
+
+### 3.2 Unit tests across `hl/`
+
+```console
+$ ./scripts/verify_helios_e2e.sh
+PASS: helios test suites (51 files, 482 tests, 482 passed, 0 failed, requirement >= 477)
+```
+
+Baseline before Wave 6 was 477 tests; Wave 6 adds 5 (`config.hl` 2,
+`probes.hl` 2, `protocol.hl` 1) for 482 total.
+
+### 3.3 Mock E2E run (recorded 2026-12-31)
+
+Environment: isolated ephemeral localhost ports, mock Infernus upstream,
+gateway `--gpu-url` pointing at the mock, CPU worker URL intentionally closed
+to verify fail-closed offline status, absent Kùzu/DuckDB paths, ambient search
+keys/settings unset.
+
+| Check | Result |
+| :--- | :--- |
+| Build all 3 binaries | PASS (`synap-cli` 747,072 B, `synap-gateway` 1,196,592 B, `synap-probes` 780,312 B) |
+| All `helios test` suites | PASS — 51 files, 482 tests, 482 passed, 0 failed |
+| `mock Infernus` ready | PASS — 60 ms |
+| `synap-gateway` ready | PASS — 0 ms (below 10 ms `/proc/uptime` tick) |
+| `synap-cli status --json` | PASS — exit 0 |
+| `synap-cli graph stats --json` | PASS — reads `/api/graph/stats` through gateway |
+| `synap-cli --help` | PASS — usage printed |
+| `synap-probes health/slots/model` | PASS — mock + gateway health, 2 slots, `mock-infernus` |
+| `GET /health` | PASS — `status: ok`, `engine: synap-gateway-hl`, `inference_backend: infernus`, `active_universes: 0` |
+| `GET /api/cluster/status` GPU probe | PASS — online, `model: mock-infernus`, `model_source: measured` |
+| `GET /api/cluster/status` CPU offline | PASS — offline, `model_source: configured` |
+| `GET /api/cluster/status` routing/search | PASS — weighted-fair-queueing, prefix cache `0.2308`, search `auto` -> `searxng` |
+| `GET /api/cluster/status` six components | PASS — `gpu,cpu,gateway,searxng,storage,docker`, `total: 6`, consistent `online_count` |
+| Cluster status parity with `synap-cli` | PASS — exact component JSON, `online_count`, `total` equality |
+| `GET /v1/models` | PASS — `mock-infernus` served |
+| `POST /v1/chat/completions` non-stream | PASS — `mock reply` passthrough |
+| `POST /v1/chat/completions` SSE | PASS — `text/event-stream`, `Hello` + `from Infernus` + `[DONE]` |
+| Sensory honest 503 (4 routes) | PASS — `/api/sensory/readiness`, `/api/vision/status`, `/api/audio/transcribe`, `/api/presence/briefing` |
+| Reverse proxy `/api/tools` | PASS — proxy passthrough to mock |
+| Static traversal guards (3 variants) | PASS — `403` for `/static/../README.md`, `/static/%2e%2e/README.md`, `/static/..%2f..%2fREADME.md` |
+| Teardown | PASS — zero orphan gateway/mock processes; trap covered `EXIT`/`INT`/`TERM` |
+
+Recorded timings (from the script's `E2E_TIMING` lines):
+
+| Phase | Measured |
+| :--- | ---: |
+| Mock Infernus startup | 60 ms |
+| Gateway startup | 0 ms (<10 ms tick) |
+| `synap-cli` checks | 30 ms |
+| `synap-probes` checks | 30 ms |
+| HTTP/E2E check block | 80 ms |
+| HTTP checks inside Python harness | 30 ms |
+| SSE first chunk | 0.4 ms |
+| SSE stream total | 15.7 ms |
+| Full script wall time (build + 482 tests + E2E) | ~4.3 s |
+
+### 3.4 What was **not** verified live in Wave 6
+
+- No GPU `helios-infernus`/`hl-server` GGUF run; the mock validates the wire and
+  streaming contract, not real model throughput or KV cache behavior.
+- No live Kronos PostgreSQL run; the earlier handoff numbers remain the
+  reference and require `KRONOS_ROOT_PASSWORD` + `HELIOS_HTTP_ALLOW_LIVE=1`.
+- No Kokoro / faster-whisper / TinyASR / SCRFD / ArcFace weights; sensory
+  routes correctly remain 503.
+- No live MCP stdio loop; only the pure registry/dispatch and nano-jail
+  lifecycle are tested.
+
+## 4. Remaining blockers
+
+1. **Live GPU inference cutover** — run `synap-gateway` against a real
+   `helios-infernus` (`hl-server`) process with a supported GGUF, verify
+   `/props`, `/slots`, `/metrics`, `/v1/models`, non-stream and SSE generation,
+   and record real timings. Unsupported architectures (`gemma3`, `phi3`,
+   `mistral3`, `deepseek2`, non-GPT-2 `gemma4` tokenizer) stay fail-closed in
+   `hl-server`.
+2. **Kronos live PG E2E** — re-verify `live_init_schema`, insert/query/upsert
+   and latency with `KRONOS_ROOT_PASSWORD` + `HELIOS_HTTP_ALLOW_LIVE=1`; keep
+   the DuckDB WAL adapter Python-side until a pure Helios DuckDB path exists.
+3. **Production graph storage** — pure `std::graph` is not viable at 2.04M
+   decisions (quadratic edge insertion); keep Kùzu behind `libkuzu` FFI or
+   adopt Kronos graph once `MATCH`/traversal/bitemporal support lands.
+4. **Sensory runtime** — install/verify Kokoro, faster-whisper and TinyASR
+   weights and build an effectful ONNX/audio bridge (tokenizer, mel/fbank
+   features); until then all sensory routes must stay honest 503.
+5. **MCP live driver** — wire a stdio server around `hl/mcp/protocol.hl` and
+   map `hl/mcp/registry.hl` capability tags (`core`, `search`, `workspace`,
+   …) to the platform nano-jail capabilities (`pure`, `fs`, `net`, `io`, …).
+   `std::sandbox` rejects unknown capability names, so live dispatch through
+   the registry needs that mapping before launch.
+6. **Python runtime retirement** — `src/` still owns FastAPI live routes,
+   graph mutations, web search keys, sensory engines and process supervision;
+   remove it only after blockers 1–5 close.
+
+## 5. GO / NO-GO checklist
+
+### Before merging `feat/helios-migration` into `main`
+
+- [x] `./scripts/check_helios.sh --build` — 0 diagnostics, all 3 binaries built
+- [x] `./scripts/verify_helios_e2e.sh` — exit 0, every assertion PASS
+- [x] `helios test` total — 482 passed, 0 failed (>= 477)
+- [x] No background gateway/mock process left after the script
+- [x] Only allowed edit surfaces touched (`hl/gateway/{config,probes,main}.hl`,
+      `hl/mcp/protocol.hl`, `scripts/verify_helios_e2e.sh`,
+      `docs/architecture/HELIOS_CUTOVER_GATE.md`)
+- [ ] Operator creates backup tag `v0.1-python` at the pre-merge Python baseline
+- [ ] Operator merges `feat/helios-migration` into `main` (not done here)
+
+### Before deleting or retiring `src/` Python runtime
+
+- [ ] Blocker 1 — live GPU `helios-infernus` E2E with supported GGUF and SSE
+- [ ] Blocker 2 — live Kronos PG E2E with credentials and live-socket gate
+- [ ] Blocker 3 — production graph decision (`libkuzu` FFI or Kronos graph)
+- [ ] Blocker 4 — sensory weights + effectful ONNX/audio bridge
+- [ ] Blocker 5 — live MCP stdio driver + capability mapping
+- [ ] Blocker 6 — Python fallback removal plan approved
+
+**Verdict:** GO to merge the pure-Helios integration branch into `main` with a
+`v0.1-python` backup tag. NO-GO to retire the Python runtime until the live
+blockers above are verified.

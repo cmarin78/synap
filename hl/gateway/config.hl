@@ -15,6 +15,12 @@ struct Config {
     worker_model: Text,
     gpu_label: Text,
     cpu_label: Text,
+    ram_label: Text,
+    backend: Text,
+    gateway_url: Text,
+    searxng_url: Text,
+    db_path: Text,
+    wal_path: Text,
     search_json: Text,
     static_dir: Text,
 }
@@ -47,6 +53,44 @@ fn env_or(name: Text, fallback: Text) -> Text with sys {
     let out = fallback;
     if raw != "" {
         out = raw;
+    }
+    return out;
+}
+
+fn normalize_backend(raw: Text) -> Result<Text, Text> {
+    let value = std::text::to_lower(std::text::trim(raw));
+    let out: Result<Text, Text> = Error("SYNAP_INFERENCE_BACKEND must be infernus or llamacpp: " + raw);
+    if value == "" || value == "infernus" {
+        out = Ok("infernus");
+    } else if value == "llamacpp" {
+        out = Ok("llamacpp");
+    }
+    return out;
+}
+
+fn resolve_infernus_url(primary: Text, legacy: Text, fallback: Text) -> Text {
+    let chosen = fallback;
+    let legacy_trimmed = std::text::trim(legacy);
+    if legacy_trimmed != "" {
+        chosen = legacy_trimmed;
+    }
+    let primary_trimmed = std::text::trim(primary);
+    if primary_trimmed != "" {
+        chosen = primary_trimmed;
+    }
+    return json_util::strip_trailing_slashes(chosen);
+}
+
+fn load_backend() -> Text with sys {
+    let raw = env_or("SYNAP_INFERENCE_BACKEND", "infernus");
+    let out = "infernus";
+    match normalize_backend(raw) {
+        case Ok(value): {
+            out = value;
+        }
+        case Error(reason): {
+            print("synap-gateway: " + reason + "; defaulting to infernus");
+        }
     }
     return out;
 }
@@ -118,8 +162,12 @@ fn parse_config(argv: List<Text>) -> Config with sys {
     let host = "127.0.0.1";
     let port = 8080;
     let upstream = "http://127.0.0.1:8000";
-    let gpu_url = env_or("SYNAP_GPU_MASTER_URL", "http://127.0.0.1:8081");
-    let cpu_url = env_or("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082");
+    let gpu_url = resolve_infernus_url(
+        env_or("SYNAP_INFERNUS_URL", ""),
+        env_or("SYNAP_GPU_MASTER_URL", ""),
+        "http://127.0.0.1:8081"
+    );
+    let cpu_url = json_util::strip_trailing_slashes(env_or("SYNAP_CPU_WORKER_URL", "http://127.0.0.1:8082"));
     let static_dir = "src/gateway/static";
     let count = std::list::len(argv);
     let i = 0;
@@ -162,6 +210,12 @@ fn parse_config(argv: List<Text>) -> Config with sys {
     let worker_model = env_or("SYNAP_WORKER_MODEL", "qwen2.5-3b-instruct-q8_0");
     let gpu_label = env_or("SYNAP_HARDWARE_GPU_LABEL", "GPU Master");
     let cpu_label = env_or("SYNAP_HARDWARE_CPU_LABEL", "CPU Worker Pool");
+    let ram_label = env_or("SYNAP_HARDWARE_RAM_LABEL", "System RAM");
+    let backend = load_backend();
+    let gateway_url = json_util::strip_trailing_slashes(env_or("SYNAP_GATEWAY_URL", "http://127.0.0.1:8000"));
+    let searxng_url = json_util::strip_trailing_slashes(env_or("SYNAP_SEARXNG_URL", "http://127.0.0.1:8088"));
+    let db_path = env_or("SYNAP_DB_PATH", "./data/kuzu_reasoning_graph");
+    let wal_path = env_or("SYNAP_WAL_PATH", "./data/episodic_wal.duckdb");
     let search_json = build_search_json();
     return record Config {
         host: host,
@@ -173,7 +227,68 @@ fn parse_config(argv: List<Text>) -> Config with sys {
         worker_model: worker_model,
         gpu_label: gpu_label,
         cpu_label: cpu_label,
+        ram_label: ram_label,
+        backend: backend,
+        gateway_url: gateway_url,
+        searxng_url: searxng_url,
+        db_path: db_path,
+        wal_path: wal_path,
         search_json: search_json,
         static_dir: static_dir,
     };
+}
+
+// -- pure configuration resolution tests ------------------------------------
+
+fn test_normalize_backend_defaults_to_infernus() -> Boolean {
+    let empty = normalize_backend("");
+    let explicit = normalize_backend("  Infernus ");
+    let legacy = normalize_backend("LlamaCPP");
+    let invalid = normalize_backend("vllm");
+    let ok_empty = false;
+    match empty {
+        case Ok(value): {
+            ok_empty = value == "infernus";
+        }
+        case Error(_): {
+            ok_empty = false;
+        }
+    }
+    let ok_explicit = false;
+    match explicit {
+        case Ok(value): {
+            ok_explicit = value == "infernus";
+        }
+        case Error(_): {
+            ok_explicit = false;
+        }
+    }
+    let ok_legacy = false;
+    match legacy {
+        case Ok(value): {
+            ok_legacy = value == "llamacpp";
+        }
+        case Error(_): {
+            ok_legacy = false;
+        }
+    }
+    let rejected = false;
+    match invalid {
+        case Ok(_): {
+            rejected = false;
+        }
+        case Error(_): {
+            rejected = true;
+        }
+    }
+    return ok_empty && ok_explicit && ok_legacy && rejected;
+}
+
+fn test_resolve_infernus_url_prefers_primary_then_legacy() -> Boolean {
+    let primary = resolve_infernus_url(" http://primary:9000/ ", "http://legacy:8081", "http://fallback:8081");
+    let legacy = resolve_infernus_url("", " http://legacy:8081/ ", "http://fallback:8081");
+    let fallback = resolve_infernus_url("", "", "http://fallback:8081/");
+    return primary == "http://primary:9000"
+        && legacy == "http://legacy:8081"
+        && fallback == "http://fallback:8081";
 }
