@@ -1,0 +1,503 @@
+// hebbian_decay.hl — pure batch Hebbian decay + prune runner.
+//
+// Mirrors src/pipeline/hebbian_decay.py and reuses the decay/prune law of
+// hl/storage/graph.hl (which in turn mirrors src/storage/graph/*):
+//
+//   W_ij(t) = W_ij(0) * exp(-lambda * dt) + alpha * ln(1 + co_occurrences)
+//
+// Reinforcement is gated per universe: the Hebbian bonus is granted only when
+// the pair co-activated since the previous cycle (co_occurrences strictly
+// greater than the persisted baseline). The runner returns the updated edges
+// and the pruned edges instead of mutating a graph, so it is deterministic and
+// pure.
+//
+// NOTE (Helios v4.22.0): cross-directory imports are rejected by the compiler
+// ("import path escapes the project root"), so the decay law of
+// hl/storage/graph.hl is mirrored verbatim in this module.
+
+const MS_PER_HOUR: Real = 3600000.0;
+const MIN_EDGE_WEIGHT: Real = 0.01;
+const MAX_EDGE_WEIGHT: Real = 1.0;
+const DEFAULT_DECAY_LAMBDA: Real = 0.015;
+const DEFAULT_HEBBIAN_ALPHA: Real = 0.12;
+const DEFAULT_PRUNE_THRESHOLD: Real = 0.01;
+
+struct HebbianConfig {
+    default_lambda: Real,
+    alpha: Real,
+    prune_threshold: Real,
+    min_weight: Real,
+    max_weight: Real,
+}
+
+struct CorrelationEdge {
+    source_id: Text,
+    target_id: Text,
+    weight: Real,
+    decay_lambda: Real,
+    last_co_activation: Integer,
+    co_occurrences: Integer,
+}
+
+struct EdgeDecay {
+    source_id: Text,
+    target_id: Text,
+    weight: Real,
+    raw_weight: Real,
+    last_co_activation: Integer,
+    prune: Boolean,
+    reinforced: Boolean,
+}
+
+struct BaselineEntry {
+    source_id: Text,
+    target_id: Text,
+    co_occurrences: Integer,
+}
+
+struct UniverseBaseline {
+    universe_id: Text,
+    entries: List<BaselineEntry>,
+}
+
+struct HebbianRunner {
+    config: HebbianConfig,
+    baselines: List<UniverseBaseline>,
+    cycles_run: Integer,
+    edges_updated: Integer,
+    edges_pruned: Integer,
+}
+
+struct DecayCycleOutcome {
+    runner: HebbianRunner,
+    universe_id: Text,
+    edges: List<EdgeDecay>,
+    baseline: List<BaselineEntry>,
+    updated_edges: Integer,
+    pruned_edges: Integer,
+}
+
+fn default_hebbian_config() -> HebbianConfig {
+    return record HebbianConfig {
+        default_lambda: DEFAULT_DECAY_LAMBDA,
+        alpha: DEFAULT_HEBBIAN_ALPHA,
+        prune_threshold: DEFAULT_PRUNE_THRESHOLD,
+        min_weight: MIN_EDGE_WEIGHT,
+        max_weight: MAX_EDGE_WEIGHT,
+    };
+}
+
+fn hebbian_config(default_lambda: Real, alpha: Real, prune_threshold: Real) -> Result<HebbianConfig, Text> {
+    let out: Result<HebbianConfig, Text> = Error("decay parameters must be non-negative");
+    if default_lambda < 0.0 {
+        out = Error("default_lambda must be non-negative");
+    } else if alpha < 0.0 {
+        out = Error("alpha must be non-negative");
+    } else if prune_threshold < 0.0 {
+        out = Error("prune_threshold must be non-negative");
+    } else {
+        out = Ok(record HebbianConfig {
+            default_lambda: default_lambda,
+            alpha: alpha,
+            prune_threshold: prune_threshold,
+            min_weight: MIN_EDGE_WEIGHT,
+            max_weight: MAX_EDGE_WEIGHT,
+        });
+    }
+    return out;
+}
+
+fn updated_weight(
+    weight: Real,
+    decay_lambda: Real,
+    co_occurrences: Integer,
+    delta_hours: Real,
+    alpha: Real,
+    reinforced: Boolean
+) -> Real {
+    let elapsed = delta_hours;
+    if elapsed < 0.0 {
+        elapsed = 0.0;
+    }
+    let decayed = weight * std::math::exp(-decay_lambda * elapsed);
+    let out = decayed;
+    if reinforced {
+        let occurrences = co_occurrences;
+        if occurrences < 0 {
+            occurrences = 0;
+        }
+        out = decayed + alpha * std::math::log(1.0 + std::math::to_real(occurrences));
+    }
+    return out;
+}
+
+fn clamp_edge_weight(value: Real, cfg: HebbianConfig) -> Real {
+    let out = value;
+    if out < cfg.min_weight {
+        out = cfg.min_weight;
+    }
+    if out > cfg.max_weight {
+        out = cfg.max_weight;
+    }
+    return out;
+}
+
+// Same transition as hl/storage/graph.hl::decay_edge.
+fn decay_edge(edge: CorrelationEdge, current_time: Integer, reinforced: Boolean, cfg: HebbianConfig) -> EdgeDecay {
+    let lambda = edge.decay_lambda;
+    if lambda <= 0.0 {
+        lambda = cfg.default_lambda;
+    }
+    let delta_hours = 0.0;
+    if edge.last_co_activation > 0 {
+        let delta_ms = current_time - edge.last_co_activation;
+        if delta_ms > 0 {
+            delta_hours = std::math::to_real(delta_ms) / MS_PER_HOUR;
+        }
+    }
+    let raw = updated_weight(
+        edge.weight,
+        lambda,
+        edge.co_occurrences,
+        delta_hours,
+        cfg.alpha,
+        reinforced,
+    );
+    let prune = raw < cfg.prune_threshold;
+    let bounded = clamp_edge_weight(raw, cfg);
+    return record EdgeDecay {
+        source_id: edge.source_id,
+        target_id: edge.target_id,
+        weight: bounded,
+        raw_weight: raw,
+        last_co_activation: current_time,
+        prune: prune,
+        reinforced: reinforced,
+    };
+}
+
+// -- per-universe baseline ------------------------------------------------
+
+fn empty_baseline_entries() -> List<BaselineEntry> {
+    let items: List<BaselineEntry> = [];
+    return items;
+}
+
+fn empty_universe_baselines() -> List<UniverseBaseline> {
+    let items: List<UniverseBaseline> = [];
+    return items;
+}
+
+fn empty_edge_decays() -> List<EdgeDecay> {
+    let items: List<EdgeDecay> = [];
+    return items;
+}
+
+fn baseline_lookup(entries: List<BaselineEntry>, source_id: Text, target_id: Text) -> Integer {
+    let out = -1;
+    for entry in entries {
+        if entry.source_id == source_id && entry.target_id == target_id {
+            out = entry.co_occurrences;
+        }
+    }
+    return out;
+}
+
+fn baseline_set(entries: List<BaselineEntry>, source_id: Text, target_id: Text, count: Integer) -> List<BaselineEntry> {
+    let out: List<BaselineEntry> = [];
+    let replaced = false;
+    for entry in entries {
+        if entry.source_id == source_id && entry.target_id == target_id {
+            std::list::push(out, record BaselineEntry {
+                source_id: source_id,
+                target_id: target_id,
+                co_occurrences: count,
+            });
+            replaced = true;
+        } else {
+            std::list::push(out, entry);
+        }
+    }
+    if !replaced {
+        std::list::push(out, record BaselineEntry {
+            source_id: source_id,
+            target_id: target_id,
+            co_occurrences: count,
+        });
+    }
+    return out;
+}
+
+fn runner_baseline(runner: HebbianRunner, universe_id: Text) -> List<BaselineEntry> {
+    let out = empty_baseline_entries();
+    for universe in runner.baselines {
+        if universe.universe_id == universe_id {
+            out = universe.entries;
+        }
+    }
+    return out;
+}
+
+fn runner_set_baseline(runner: HebbianRunner, universe_id: Text, entries: List<BaselineEntry>) -> List<UniverseBaseline> {
+    let out: List<UniverseBaseline> = [];
+    let replaced = false;
+    for universe in runner.baselines {
+        if universe.universe_id == universe_id {
+            std::list::push(out, record UniverseBaseline {
+                universe_id: universe_id,
+                entries: entries,
+            });
+            replaced = true;
+        } else {
+            std::list::push(out, universe);
+        }
+    }
+    if !replaced {
+        std::list::push(out, record UniverseBaseline {
+            universe_id: universe_id,
+            entries: entries,
+        });
+    }
+    return out;
+}
+
+fn runner_new(default_lambda: Real, alpha: Real, prune_threshold: Real) -> Result<HebbianRunner, Text> {
+    let out: Result<HebbianRunner, Text> = Error("invalid Hebbian decay configuration");
+    match hebbian_config(default_lambda, alpha, prune_threshold) {
+        case Ok(cfg): {
+            out = Ok(record HebbianRunner {
+                config: cfg,
+                baselines: empty_universe_baselines(),
+                cycles_run: 0,
+                edges_updated: 0,
+                edges_pruned: 0,
+            });
+        }
+        case Error(reason): {
+            out = Error(reason);
+        }
+    }
+    return out;
+}
+
+fn runner_default() -> HebbianRunner {
+    return record HebbianRunner {
+        config: default_hebbian_config(),
+        baselines: empty_universe_baselines(),
+        cycles_run: 0,
+        edges_updated: 0,
+        edges_pruned: 0,
+    };
+}
+
+// Runs one deterministic decay + compaction cycle over one universe's edges.
+fn run_decay_cycle(
+    runner: HebbianRunner,
+    universe_id: Text,
+    edges: List<CorrelationEdge>,
+    current_time: Integer
+) -> Result<DecayCycleOutcome, Text> {
+    let out: Result<DecayCycleOutcome, Text> = Error("universe_id must be a non-empty string");
+    if std::text::trim(universe_id) != "" {
+        let previous = runner_baseline(runner, universe_id);
+        let observed = empty_baseline_entries();
+        let decisions = empty_edge_decays();
+        let updated = 0;
+        let pruned = 0;
+        for edge in edges {
+            let occurrences = edge.co_occurrences;
+            if occurrences < 0 {
+                occurrences = 0;
+            }
+            let prior = baseline_lookup(previous, edge.source_id, edge.target_id);
+            let reinforced = prior >= 0 && occurrences > prior;
+            let decision = decay_edge(edge, current_time, reinforced, runner.config);
+            std::list::push(decisions, decision);
+            if decision.prune {
+                pruned = pruned + 1;
+            } else {
+                updated = updated + 1;
+            }
+            observed = baseline_set(observed, edge.source_id, edge.target_id, occurrences);
+        }
+        let baselines = runner_set_baseline(runner, universe_id, observed);
+        let next_runner = record HebbianRunner {
+            config: runner.config,
+            baselines: baselines,
+            cycles_run: runner.cycles_run + 1,
+            edges_updated: runner.edges_updated + updated,
+            edges_pruned: runner.edges_pruned + pruned,
+        };
+        out = Ok(record DecayCycleOutcome {
+            runner: next_runner,
+            universe_id: universe_id,
+            edges: decisions,
+            baseline: observed,
+            updated_edges: updated,
+            pruned_edges: pruned,
+        });
+    }
+    return out;
+}
+
+// -- test helpers ----------------------------------------------------------
+
+fn cycle_value(result: Result<DecayCycleOutcome, Text>) -> DecayCycleOutcome {
+    let out = record DecayCycleOutcome {
+        runner: runner_default(),
+        universe_id: "",
+        edges: empty_edge_decays(),
+        baseline: empty_baseline_entries(),
+        updated_edges: 0,
+        pruned_edges: 0,
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn runner_value(result: Result<HebbianRunner, Text>) -> HebbianRunner {
+    let out = runner_default();
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn runner_error(result: Result<HebbianRunner, Text>) -> Boolean {
+    let is_error = false;
+    match result {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error;
+}
+
+fn cycle_error(result: Result<DecayCycleOutcome, Text>) -> Boolean {
+    let is_error = false;
+    match result {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error;
+}
+
+fn sample_edge(source_id: Text, target_id: Text, weight: Real, lambda: Real, last: Integer, occurrences: Integer) -> CorrelationEdge {
+    return record CorrelationEdge {
+        source_id: source_id,
+        target_id: target_id,
+        weight: weight,
+        decay_lambda: lambda,
+        last_co_activation: last,
+        co_occurrences: occurrences,
+    };
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_hebbian_updated_weight_law_and_clamps() -> Boolean {
+    let alpha = 0.12;
+    let expected = 0.5 * std::math::exp(-0.015 * 1.0) + alpha * std::math::log(2.0);
+    let computed = updated_weight(0.5, 0.015, 1, 1.0, alpha, true);
+    let dormant = updated_weight(0.5, 0.015, 5, 1.0, alpha, false);
+    return std::math::fabs(computed - expected) < 0.0000001
+        && std::math::fabs(dormant - 0.5 * std::math::exp(-0.015)) < 0.0000001
+        && updated_weight(0.5, 0.015, 1, -5.0, alpha, true)
+            == updated_weight(0.5, 0.015, 1, 0.0, alpha, true)
+        && updated_weight(0.5, 0.015, -3, 1.0, alpha, true)
+            == updated_weight(0.5, 0.015, 0, 1.0, alpha, true)
+        && updated_weight(0.5, 0.015, 1, 10.0, alpha, true)
+            < updated_weight(0.5, 0.015, 1, 1.0, alpha, true);
+}
+
+fn test_decay_edge_prunes_and_clamps() -> Boolean {
+    let cfg = default_hebbian_config();
+    let decayed = decay_edge(sample_edge("a", "b", 0.5, 0.015, 0, 1), 3600000, false, cfg);
+    let pruned = decay_edge(sample_edge("a", "dead", 0.005, 0.015, 0, 0), 0, false, cfg);
+    let capped = decay_edge(sample_edge("a", "hot", 0.9, 0.015, 0, 100), 0, true, cfg);
+    return !decayed.prune
+        && std::math::fabs(decayed.weight - 0.5) < 0.0000001
+        && decayed.last_co_activation == 3600000
+        && pruned.prune
+        && pruned.weight == MIN_EDGE_WEIGHT
+        && pruned.raw_weight < MIN_EDGE_WEIGHT
+        && capped.weight == MAX_EDGE_WEIGHT
+        && !capped.prune;
+}
+
+fn test_decay_edge_default_lambda_fallback() -> Boolean {
+    let cfg = default_hebbian_config();
+    let fallback = decay_edge(sample_edge("a", "b", 0.5, 0.0, 0, 0), 0, false, cfg);
+    let explicit = decay_edge(sample_edge("a", "b", 0.5, cfg.default_lambda, 0, 0), 0, false, cfg);
+    return std::math::fabs(fallback.weight - explicit.weight) < 0.0000001;
+}
+
+fn test_run_decay_cycle_first_cycle_is_dormant_and_prunes() -> Boolean {
+    let runner = runner_value(runner_new(0.015, 0.12, 0.01));
+    let edges: List<CorrelationEdge> = [
+        sample_edge("a", "b", 0.5, 0.015, 3600000, 1),
+        sample_edge("a", "dead", 0.005, 0.015, 3600000, 0),
+    ];
+    // 10 hours elapsed => dormant weight 0.5 * exp(-0.15) ~= 0.4304.
+    let outcome = cycle_value(run_decay_cycle(runner, "u1", edges, 39600000));
+    let survivor = std::list::get(outcome.edges, 0);
+    let doomed = std::list::get(outcome.edges, 1);
+    let expected = 0.5 * std::math::exp(-0.015 * 10.0);
+    return outcome.updated_edges == 1
+        && outcome.pruned_edges == 1
+        && !survivor.reinforced
+        && !survivor.prune
+        && std::math::fabs(survivor.weight - expected) < 0.0000001
+        && doomed.prune
+        && doomed.weight == MIN_EDGE_WEIGHT
+        && outcome.runner.cycles_run == 1
+        && outcome.runner.edges_updated == 1
+        && outcome.runner.edges_pruned == 1
+        && baseline_lookup(outcome.baseline, "a", "b") == 1
+        && baseline_lookup(outcome.baseline, "a", "dead") == 0;
+}
+
+fn test_run_decay_cycle_reinforces_when_cooccurrences_grow() -> Boolean {
+    let runner = runner_value(runner_new(0.015, 0.12, 0.01));
+    let first_edges: List<CorrelationEdge> = [sample_edge("a", "b", 0.5, 0.015, 0, 1)];
+    let first = cycle_value(run_decay_cycle(runner, "u1", first_edges, 1000));
+    let second_edges: List<CorrelationEdge> = [sample_edge("a", "b", std::list::get(first.edges, 0).weight, 0.015, 1000, 2)];
+    let second = cycle_value(run_decay_cycle(first.runner, "u1", second_edges, 1000));
+    let decision = std::list::get(second.edges, 0);
+    let expected = std::list::get(first.edges, 0).weight * std::math::exp(0.0) + 0.12 * std::math::log(3.0);
+    return decision.reinforced
+        && !decision.prune
+        && std::math::fabs(decision.raw_weight - expected) < 0.0000001
+        && decision.weight <= MAX_EDGE_WEIGHT
+        && baseline_lookup(second.baseline, "a", "b") == 2
+        && second.runner.cycles_run == 2;
+}
+
+fn test_run_decay_cycle_baselines_are_per_universe() -> Boolean {
+    let runner = runner_value(runner_new(0.015, 0.12, 0.01));
+    let alpha_edges: List<CorrelationEdge> = [sample_edge("a_src", "a_dst", 0.5, 0.015, 0, 1)];
+    let beta_edges: List<CorrelationEdge> = [sample_edge("b_src", "b_dst", 0.5, 0.015, 0, 5)];
+    let alpha1 = cycle_value(run_decay_cycle(runner, "u-alpha", alpha_edges, 1000));
+    let beta1 = cycle_value(run_decay_cycle(alpha1.runner, "u-beta", beta_edges, 1000));
+    let alpha2_edges: List<CorrelationEdge> = [sample_edge("a_src", "a_dst", std::list::get(alpha1.edges, 0).weight, 0.015, 1000, 2)];
+    let alpha2 = cycle_value(run_decay_cycle(beta1.runner, "u-alpha", alpha2_edges, 2000));
+    let alpha_decision = std::list::get(alpha2.edges, 0);
+    return alpha_decision.reinforced
+        && !alpha_decision.prune
+        && alpha_decision.weight > std::list::get(alpha1.edges, 0).weight
+        && baseline_lookup(runner_baseline(alpha2.runner, "u-alpha"), "a_src", "a_dst") == 2
+        && baseline_lookup(runner_baseline(alpha2.runner, "u-beta"), "b_src", "b_dst") == 5;
+}
+
+fn test_run_decay_cycle_rejects_empty_universe() -> Boolean {
+    let runner = runner_value(runner_new(0.015, 0.12, 0.01));
+    let edges: List<CorrelationEdge> = [];
+    return cycle_error(run_decay_cycle(runner, "", edges, 1000))
+        && cycle_error(run_decay_cycle(runner, "   ", edges, 1000))
+        && runner_error(runner_new(-1.0, 0.12, 0.01))
+        && runner_error(runner_new(0.015, -0.1, 0.01))
+        && runner_error(runner_new(0.015, 0.12, -0.001));
+}

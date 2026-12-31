@@ -1,0 +1,817 @@
+// universe_branch.hl — pure branch lineage, fork snapshots and scratch ids.
+//
+// Mirrors src/multiverse/universe_branch.py:
+//   * branch metadata: parent_universe_id, created_at, forked_at;
+//   * fork copies the parent's historical decisions up to the fork point under
+//     child-scoped ids `{child}~{origin}`;
+//   * a retried fork into the same child is idempotent: duplicate decision
+//     keys are skipped cleanly instead of touching existing rows;
+//   * lineage walks parent links with cycle protection and never reports a
+//     universe as its own descendant.
+//
+// This wave also adds `scratch_universe_id`, which derives a deterministic
+// collision-free scratch id from a base label and the existing universe ids.
+
+const BRANCH_DECISION_PROPOSED: Text = "PROPOSED";
+const BRANCH_DECISION_COMMITTED: Text = "COMMITTED";
+const BRANCH_DECISION_SUPERSEDED: Text = "SUPERSEDED";
+const BRANCH_DECISION_REJECTED: Text = "REJECTED";
+
+struct BranchDecision {
+    id: Text,
+    universe_id: Text,
+    summary: Text,
+    rationale: Text,
+    state: Text,
+    confidence: Real,
+    timestamp: Integer,
+    origin_id: Text,
+}
+
+struct BranchNode {
+    universe_id: Text,
+    name: Text,
+    parent_universe_id: Text,
+    created_at: Integer,
+    decisions: List<BranchDecision>,
+    activated_concepts: List<Text>,
+}
+
+struct BranchForest {
+    universes: List<BranchNode>,
+}
+
+struct BranchMetadata {
+    created_at: Integer,
+    forked_at: Integer,
+    parent_universe_id: Text,
+}
+
+struct MergeResult {
+    decisions: List<BranchDecision>,
+    added: Integer,
+    skipped: Integer,
+}
+
+struct ForkResult {
+    forest: BranchForest,
+    child: BranchNode,
+    snapshot: List<BranchDecision>,
+    added: Integer,
+    skipped: Integer,
+}
+
+struct BranchSnapshot {
+    universe_id: Text,
+    name: Text,
+    parent_universe_id: Text,
+    created_at: Integer,
+    decision_count: Integer,
+    decisions: List<BranchDecision>,
+    activated_concepts: List<Text>,
+}
+
+fn empty_branch_decisions() -> List<BranchDecision> {
+    let items: List<BranchDecision> = [];
+    return items;
+}
+
+fn empty_branch_concepts() -> List<Text> {
+    let items: List<Text> = [];
+    return items;
+}
+
+fn empty_branch_universes() -> List<BranchNode> {
+    let items: List<BranchNode> = [];
+    return items;
+}
+
+fn forest_new() -> BranchForest {
+    return record BranchForest { universes: empty_branch_universes() };
+}
+
+fn decision_states() -> List<Text> {
+    return [
+        BRANCH_DECISION_PROPOSED,
+        BRANCH_DECISION_COMMITTED,
+        BRANCH_DECISION_SUPERSEDED,
+        BRANCH_DECISION_REJECTED,
+    ];
+}
+
+fn text_in_list(items: List<Text>, wanted: Text) -> Boolean {
+    let found = false;
+    for item in items {
+        if item == wanted {
+            found = true;
+        }
+    }
+    return found;
+}
+
+fn branch_decision(
+    id: Text,
+    universe_id: Text,
+    summary: Text,
+    rationale: Text,
+    state: Text,
+    confidence: Real,
+    timestamp: Integer
+) -> BranchDecision {
+    return record BranchDecision {
+        id: id,
+        universe_id: universe_id,
+        summary: summary,
+        rationale: rationale,
+        state: state,
+        confidence: confidence,
+        timestamp: timestamp,
+        origin_id: "",
+    };
+}
+
+fn validate_decision(decision: BranchDecision) -> Result<Boolean, Text> {
+    let out: Result<Boolean, Text> = Ok(true);
+    if std::text::trim(decision.id) == "" {
+        out = Error("decision id must not be empty");
+    } else if std::text::trim(decision.universe_id) == "" {
+        out = Error("decision universe_id must not be empty");
+    } else if std::text::trim(decision.summary) == "" {
+        out = Error("decision summary must not be empty");
+    } else if !text_in_list(decision_states(), decision.state) {
+        out = Error("unknown decision state: " + decision.state);
+    } else if decision.confidence < 0.0 || decision.confidence > 1.0 {
+        out = Error("decision confidence must be within [0.0, 1.0]");
+    } else if decision.timestamp < 0 {
+        out = Error("decision timestamp must be >= 0");
+    }
+    return out;
+}
+
+fn branch_new(
+    universe_id: Text,
+    name: Text,
+    parent_universe_id: Text,
+    created_at: Integer
+) -> Result<BranchNode, Text> {
+    let out: Result<BranchNode, Text> = Error("universe_id and name must be non-empty strings");
+    let id = std::text::trim(universe_id);
+    let parent = std::text::trim(parent_universe_id);
+    if id == "" || std::text::trim(name) == "" {
+        out = Error("universe_id and name must be non-empty strings");
+    } else if parent == id {
+        out = Error("a universe cannot be its own parent");
+    } else if created_at < 0 {
+        out = Error("created_at must be >= 0");
+    } else {
+        out = Ok(record BranchNode {
+            universe_id: id,
+            name: std::text::trim(name),
+            parent_universe_id: parent,
+            created_at: created_at,
+            decisions: empty_branch_decisions(),
+            activated_concepts: empty_branch_concepts(),
+        });
+    }
+    return out;
+}
+
+fn find_branch(forest: BranchForest, universe_id: Text) -> Integer {
+    let out = -1;
+    let i = 0;
+    let count = std::list::len(forest.universes);
+    while i < count && out < 0 {
+        if std::list::get(forest.universes, i).universe_id == universe_id {
+            out = i;
+        }
+        i = i + 1;
+    }
+    return out;
+}
+
+fn copy_universes(universes: List<BranchNode>) -> List<BranchNode> {
+    let out: List<BranchNode> = [];
+    for node in universes {
+        std::list::push(out, node);
+    }
+    return out;
+}
+
+fn replace_branch(forest: BranchForest, node: BranchNode) -> BranchForest {
+    let universes: List<BranchNode> = [];
+    let replaced = false;
+    for existing in forest.universes {
+        if existing.universe_id == node.universe_id {
+            std::list::push(universes, node);
+            replaced = true;
+        } else {
+            std::list::push(universes, existing);
+        }
+    }
+    if !replaced {
+        std::list::push(universes, node);
+    }
+    return record BranchForest { universes: universes };
+}
+
+fn forest_add_branch(
+    forest: BranchForest,
+    universe_id: Text,
+    name: Text,
+    parent_universe_id: Text,
+    created_at: Integer
+) -> Result<BranchForest, Text> {
+    let out: Result<BranchForest, Text> = Error("branch could not be created");
+    let id = std::text::trim(universe_id);
+    let parent = std::text::trim(parent_universe_id);
+    if std::text::trim(name) == "" || id == "" {
+        out = Error("universe_id and name must be non-empty strings");
+    } else if find_branch(forest, id) >= 0 {
+        out = Error("universe already exists: " + id);
+    } else if parent != "" && find_branch(forest, parent) < 0 {
+        out = Error("unknown parent universe: " + parent);
+    } else {
+        match branch_new(id, name, parent, created_at) {
+            case Ok(node): {
+                let universes = copy_universes(forest.universes);
+                std::list::push(universes, node);
+                out = Ok(record BranchForest { universes: universes });
+            }
+            case Error(reason): { out = Error(reason); }
+        }
+    }
+    return out;
+}
+
+fn branch_has_decision(decisions: List<BranchDecision>, decision_id: Text) -> Boolean {
+    let found = false;
+    for decision in decisions {
+        if decision.id == decision_id {
+            found = true;
+        }
+    }
+    return found;
+}
+
+// Appends a decision unless the target branch already owns that key.
+fn add_decision(forest: BranchForest, decision: BranchDecision) -> Result<BranchForest, Text> {
+    let out: Result<BranchForest, Text> = Error("decision could not be added");
+    match validate_decision(decision) {
+        case Ok(_): {
+            let index = find_branch(forest, decision.universe_id);
+            if index < 0 {
+                out = Error("unknown universe: " + decision.universe_id);
+            } else {
+                let node = std::list::get(forest.universes, index);
+                if branch_has_decision(node.decisions, decision.id) {
+                    out = Ok(forest);
+                } else {
+                    let decisions: List<BranchDecision> = [];
+                    for existing in node.decisions {
+                        std::list::push(decisions, existing);
+                    }
+                    std::list::push(decisions, decision);
+                    let updated = record BranchNode {
+                        universe_id: node.universe_id,
+                        name: node.name,
+                        parent_universe_id: node.parent_universe_id,
+                        created_at: node.created_at,
+                        decisions: decisions,
+                        activated_concepts: node.activated_concepts,
+                    };
+                    out = Ok(replace_branch(forest, updated));
+                }
+            }
+        }
+        case Error(reason): { out = Error(reason); }
+    }
+    return out;
+}
+
+fn activate_concept(forest: BranchForest, universe_id: Text, concept_id: Text) -> Result<BranchForest, Text> {
+    let out: Result<BranchForest, Text> = Error("unknown universe: " + universe_id);
+    let index = find_branch(forest, universe_id);
+    if index >= 0 && std::text::trim(concept_id) != "" {
+        let node = std::list::get(forest.universes, index);
+        if text_in_list(node.activated_concepts, concept_id) {
+            out = Ok(forest);
+        } else {
+            let concepts: List<Text> = [];
+            for existing in node.activated_concepts {
+                std::list::push(concepts, existing);
+            }
+            std::list::push(concepts, concept_id);
+            let updated = record BranchNode {
+                universe_id: node.universe_id,
+                name: node.name,
+                parent_universe_id: node.parent_universe_id,
+                created_at: node.created_at,
+                decisions: node.decisions,
+                activated_concepts: concepts,
+            };
+            out = Ok(replace_branch(forest, updated));
+        }
+    }
+    return out;
+}
+
+// Merges incoming decisions, skipping every key the target already owns.
+fn merge_decisions(
+    existing: List<BranchDecision>,
+    incoming: List<BranchDecision>
+) -> MergeResult {
+    let out: List<BranchDecision> = [];
+    for decision in existing {
+        std::list::push(out, decision);
+    }
+    let added = 0;
+    let skipped = 0;
+    for decision in incoming {
+        if branch_has_decision(out, decision.id) {
+            skipped = skipped + 1;
+        } else {
+            std::list::push(out, decision);
+            added = added + 1;
+        }
+    }
+    return record MergeResult {
+        decisions: out,
+        added: added,
+        skipped: skipped,
+    };
+}
+
+fn decisions_up_to(
+    decisions: List<BranchDecision>,
+    fork_point: Integer,
+    child_universe_id: Text
+) -> List<BranchDecision> {
+    let out: List<BranchDecision> = [];
+    for decision in decisions {
+        if decision.timestamp <= fork_point {
+            std::list::push(out, record BranchDecision {
+                id: child_universe_id + "~" + decision.id,
+                universe_id: child_universe_id,
+                summary: decision.summary,
+                rationale: decision.rationale,
+                state: decision.state,
+                confidence: decision.confidence,
+                timestamp: decision.timestamp,
+                origin_id: decision.id,
+            });
+        }
+    }
+    return out;
+}
+
+// Forks parent_id into child_id. Retrying an existing child with the same
+// parent is idempotent: existing decision keys are skipped cleanly.
+fn fork_branch(
+    forest: BranchForest,
+    parent_id: Text,
+    child_id: Text,
+    child_name: Text,
+    fork_point: Integer
+) -> Result<ForkResult, Text> {
+    let out: Result<ForkResult, Text> = Error("fork could not be created");
+    let p_id = std::text::trim(parent_id);
+    let c_id = std::text::trim(child_id);
+    let c_name = std::text::trim(child_name);
+    let parent_index = find_branch(forest, p_id);
+    if p_id == "" || c_id == "" || c_name == "" {
+        out = Error("parent_id, child_id and child_name must be non-empty strings");
+    } else if fork_point < 0 {
+        out = Error("fork_point must be >= 0");
+    } else if parent_index < 0 {
+        out = Error("unknown parent universe: " + p_id);
+    } else if c_id == p_id {
+        out = Error("a universe cannot be its own parent");
+    } else {
+        let parent = std::list::get(forest.universes, parent_index);
+        let snapshot = decisions_up_to(parent.decisions, fork_point, c_id);
+        let existing_index = find_branch(forest, c_id);
+        if existing_index >= 0 {
+            let found = std::list::get(forest.universes, existing_index);
+            if found.parent_universe_id != p_id {
+                out = Error("universe already exists with a different parent: " + c_id);
+            } else {
+                let merged = merge_decisions(found.decisions, snapshot);
+                let updated = record BranchNode {
+                    universe_id: found.universe_id,
+                    name: c_name,
+                    parent_universe_id: found.parent_universe_id,
+                    created_at: found.created_at,
+                    decisions: merged.decisions,
+                    activated_concepts: found.activated_concepts,
+                };
+                let next_forest = replace_branch(forest, updated);
+                out = Ok(record ForkResult {
+                    forest: next_forest,
+                    child: updated,
+                    snapshot: snapshot,
+                    added: merged.added,
+                    skipped: merged.skipped,
+                });
+            }
+        } else {
+            let seed = record BranchNode {
+                universe_id: c_id,
+                name: c_name,
+                parent_universe_id: p_id,
+                created_at: fork_point,
+                decisions: empty_branch_decisions(),
+                activated_concepts: empty_branch_concepts(),
+            };
+            let merged = merge_decisions(seed.decisions, snapshot);
+            let updated = record BranchNode {
+                universe_id: c_id,
+                name: c_name,
+                parent_universe_id: p_id,
+                created_at: fork_point,
+                decisions: merged.decisions,
+                activated_concepts: empty_branch_concepts(),
+            };
+            let next_forest = replace_branch(forest, updated);
+            out = Ok(record ForkResult {
+                forest: next_forest,
+                child: updated,
+                snapshot: snapshot,
+                added: merged.added,
+                skipped: merged.skipped,
+            });
+        }
+    }
+    return out;
+}
+
+// -- lineage ---------------------------------------------------------------
+
+fn parent_of(forest: BranchForest, universe_id: Text) -> Text {
+    let out = "";
+    let index = find_branch(forest, universe_id);
+    if index >= 0 {
+        out = std::list::get(forest.universes, index).parent_universe_id;
+    }
+    return out;
+}
+
+fn is_descendant_of(forest: BranchForest, universe_id: Text, ancestor_id: Text) -> Boolean {
+    let out = false;
+    let uid = std::text::trim(universe_id);
+    let aid = std::text::trim(ancestor_id);
+    if uid != "" && aid != "" && uid != aid {
+        let visited: List<Text> = [];
+        let current = parent_of(forest, uid);
+        while current != "" && !text_in_list(visited, current) && !out {
+            if current == aid {
+                out = true;
+            } else {
+                std::list::push(visited, current);
+                current = parent_of(forest, current);
+            }
+        }
+    }
+    return out;
+}
+
+fn lineage(forest: BranchForest, universe_id: Text) -> List<Text> {
+    let out: List<Text> = [];
+    let visited: List<Text> = [];
+    let current = parent_of(forest, universe_id);
+    while current != "" && !text_in_list(visited, current) {
+        std::list::push(out, current);
+        std::list::push(visited, current);
+        current = parent_of(forest, current);
+    }
+    return out;
+}
+
+fn branch_metadata(branch: BranchNode) -> BranchMetadata {
+    let forked_at = 0;
+    if branch.parent_universe_id != "" {
+        forked_at = branch.created_at;
+    }
+    return record BranchMetadata {
+        created_at: branch.created_at,
+        forked_at: forked_at,
+        parent_universe_id: branch.parent_universe_id,
+    };
+}
+
+// -- scratch universe ids --------------------------------------------------
+
+fn scratch_universe_id(base: Text, existing_ids: List<Text>) -> Result<Text, Text> {
+    let out: Result<Text, Text> = Error("base must be a non-empty string");
+    let stem = std::text::trim(base);
+    if stem == "" {
+        out = Error("base must be a non-empty string");
+    } else {
+        let candidate = stem + "-scratch";
+        let ordinal = 2;
+        while text_in_list(existing_ids, candidate) {
+            candidate = stem + "-scratch-" + std::text::from_int(ordinal);
+            ordinal = ordinal + 1;
+        }
+        out = Ok(candidate);
+    }
+    return out;
+}
+
+fn forest_universe_ids(forest: BranchForest) -> List<Text> {
+    let out: List<Text> = [];
+    for node in forest.universes {
+        std::list::push(out, node.universe_id);
+    }
+    return out;
+}
+
+fn forest_scratch_universe_id(forest: BranchForest, base: Text) -> Result<Text, Text> {
+    return scratch_universe_id(base, forest_universe_ids(forest));
+}
+
+// -- export ----------------------------------------------------------------
+
+fn copy_decisions(decisions: List<BranchDecision>) -> List<BranchDecision> {
+    let out: List<BranchDecision> = [];
+    for decision in decisions {
+        std::list::push(out, decision);
+    }
+    return out;
+}
+
+fn copy_concepts(concepts: List<Text>) -> List<Text> {
+    let out: List<Text> = [];
+    for concept in concepts {
+        std::list::push(out, concept);
+    }
+    return out;
+}
+
+fn export_snapshot(forest: BranchForest, universe_id: Text) -> Result<BranchSnapshot, Text> {
+    let out: Result<BranchSnapshot, Text> = Error("unknown universe: " + universe_id);
+    let index = find_branch(forest, universe_id);
+    if index >= 0 {
+        let node = std::list::get(forest.universes, index);
+        out = Ok(record BranchSnapshot {
+            universe_id: node.universe_id,
+            name: node.name,
+            parent_universe_id: node.parent_universe_id,
+            created_at: node.created_at,
+            decision_count: std::list::len(node.decisions),
+            decisions: copy_decisions(node.decisions),
+            activated_concepts: copy_concepts(node.activated_concepts),
+        });
+    }
+    return out;
+}
+
+// -- test helpers ----------------------------------------------------------
+
+fn forest_value(result: Result<BranchForest, Text>) -> BranchForest {
+    let out = forest_new();
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn forest_error(result: Result<BranchForest, Text>) -> Boolean {
+    let is_error = false;
+    match result {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error;
+}
+
+fn fork_value(result: Result<ForkResult, Text>) -> ForkResult {
+    let out = record ForkResult {
+        forest: forest_new(),
+        child: record BranchNode {
+            universe_id: "",
+            name: "",
+            parent_universe_id: "",
+            created_at: 0,
+            decisions: empty_branch_decisions(),
+            activated_concepts: empty_branch_concepts(),
+        },
+        snapshot: empty_branch_decisions(),
+        added: 0,
+        skipped: 0,
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn fork_error(result: Result<ForkResult, Text>) -> Boolean {
+    let is_error = false;
+    match result {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error;
+}
+
+fn decision_ids(decisions: List<BranchDecision>) -> List<Text> {
+    let out: List<Text> = [];
+    for decision in decisions {
+        std::list::push(out, decision.id);
+    }
+    return out;
+}
+
+fn text_result_ok(result: Result<Text, Text>) -> Boolean {
+    let ok = false;
+    match result {
+        case Ok(_): { ok = true; }
+        case Error(_): { ok = false; }
+    }
+    return ok;
+}
+
+fn scratch_value(result: Result<Text, Text>) -> Text {
+    let out = "";
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+fn snapshot_value(result: Result<BranchSnapshot, Text>) -> BranchSnapshot {
+    let out = record BranchSnapshot {
+        universe_id: "",
+        name: "",
+        parent_universe_id: "",
+        created_at: 0,
+        decision_count: 0,
+        decisions: empty_branch_decisions(),
+        activated_concepts: empty_branch_concepts(),
+    };
+    match result {
+        case Ok(value): { out = value; }
+        case Error(_): { }
+    }
+    return out;
+}
+
+// -- tests -----------------------------------------------------------------
+
+fn test_branch_new_validates_identity_and_parent() -> Boolean {
+    let good = false;
+    match branch_new("u1", "One", "", 10) {
+        case Ok(node): { good = node.universe_id == "u1" && node.parent_universe_id == ""; }
+        case Error(_): { good = false; }
+    }
+    let self_parent = false;
+    match branch_new("u1", "One", "u1", 10) {
+        case Ok(_): { self_parent = false; }
+        case Error(_): { self_parent = true; }
+    }
+    let empty = false;
+    match branch_new("", "One", "", 10) {
+        case Ok(_): { empty = false; }
+        case Error(_): { empty = true; }
+    }
+    return good && self_parent && empty;
+}
+
+fn test_fork_copies_decisions_up_to_fork_point() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "parent", "Parent", "", 10));
+    let before = branch_decision("dec-before", "parent", "adopt kuzu", "columnar", "COMMITTED", 0.9, 100);
+    let after = branch_decision("dec-after", "parent", "future", "later", "PROPOSED", 0.4, 300);
+    let seeded = forest_value(add_decision(forest, before));
+    let seeded2 = forest_value(add_decision(seeded, after));
+    let result = fork_value(fork_branch(seeded2, "parent", "child", "Child", 200));
+    let child_ids = decision_ids(result.child.decisions);
+    return result.added == 1
+        && result.skipped == 0
+        && std::list::len(result.child.decisions) == 1
+        && std::text::join(child_ids, "|") == "child~dec-before"
+        && std::list::get(result.child.decisions, 0).origin_id == "dec-before"
+        && std::list::get(result.child.decisions, 0).universe_id == "child"
+        && result.child.parent_universe_id == "parent"
+        && std::list::len(result.snapshot) == 1;
+}
+
+fn test_fork_twice_skips_duplicate_decision_keys() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "parent", "Parent", "", 10));
+    let seeded = forest_value(add_decision(forest, branch_decision("dec-retry", "parent", "keep snapshot", "idempotent", "COMMITTED", 0.7, 100)));
+    let first = fork_value(fork_branch(seeded, "parent", "child", "Child", 200));
+    let second = fork_value(fork_branch(first.forest, "parent", "child", "Child", 200));
+    let first_ids = decision_ids(first.child.decisions);
+    let second_ids = decision_ids(second.child.decisions);
+    return first.added == 1
+        && second.added == 0
+        && second.skipped == 1
+        && std::list::len(second.child.decisions) == 1
+        && std::text::join(first_ids, "|") == std::text::join(second_ids, "|")
+        && std::text::join(second_ids, "|") == "child~dec-retry"
+        && std::list::len(second.snapshot) == 1;
+}
+
+fn test_fork_rejects_conflicting_parent_and_unknown_parent() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "p1", "P1", "", 10));
+    let forest2 = forest_value(forest_add_branch(forest, "p2", "P2", "", 10));
+    let child = fork_value(fork_branch(forest2, "p1", "child", "Child", 100));
+    return fork_error(fork_branch(child.forest, "p2", "child", "Child", 100))
+        && fork_error(fork_branch(forest2, "missing", "child2", "Child", 100))
+        && fork_error(fork_branch(forest2, "p1", "p1", "Self", 100))
+        && fork_error(fork_branch(forest2, "p1", "", "Child", 100))
+        && fork_error(fork_branch(forest2, "p1", "child2", "Child", -1));
+}
+
+fn test_duplicate_decision_add_is_skipped() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "u", "U", "", 10));
+    let decision = branch_decision("d1", "u", "summary", "rationale", "PROPOSED", 0.5, 1);
+    let once = forest_value(add_decision(forest, decision));
+    let twice = forest_value(add_decision(once, decision));
+    let node = std::list::get(twice.universes, 0);
+    return std::list::len(node.decisions) == 1;
+}
+
+fn test_fork_mutation_stays_in_child() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "parent", "Parent", "", 10));
+    let seeded = forest_value(add_decision(forest, branch_decision("dec-parent", "parent", "adopt kuzu", "r", "COMMITTED", 0.9, 100)));
+    let forked = fork_value(fork_branch(seeded, "parent", "child", "Child", 200));
+    let with_child = forest_value(add_decision(forked.forest, branch_decision("dec-child", "child", "explore", "r", "PROPOSED", 0.4, 300)));
+    let parent = std::list::get(with_child.universes, 0);
+    let child = std::list::get(with_child.universes, 1);
+    return std::list::len(parent.decisions) == 1
+        && std::list::len(child.decisions) == 2
+        && !branch_has_decision(parent.decisions, "dec-child");
+}
+
+fn test_lineage_and_descendant_queries() -> Boolean {
+    let f1 = forest_value(forest_add_branch(forest_new(), "grand", "Grand", "", 10));
+    let f2 = forest_value(forest_add_branch(f1, "parent", "Parent", "grand", 20));
+    let f3 = forest_value(forest_add_branch(f2, "child", "Child", "parent", 30));
+    let lineage_ids = lineage(f3, "child");
+    return is_descendant_of(f3, "child", "parent")
+        && is_descendant_of(f3, "child", "grand")
+        && !is_descendant_of(f3, "parent", "child")
+        && !is_descendant_of(f3, "child", "child")
+        && !is_descendant_of(f3, "child", "")
+        && std::text::join(lineage_ids, "|") == "parent|grand";
+}
+
+fn test_branch_metadata_and_export_snapshot() -> Boolean {
+    let f1 = forest_value(forest_add_branch(forest_new(), "root", "Root", "", 10));
+    let f2 = forest_value(forest_add_branch(f1, "child", "Child", "root", 20));
+    let f3 = forest_value(activate_concept(f2, "child", "c1"));
+    let f4 = forest_value(activate_concept(f3, "child", "c1"));
+    let root = std::list::get(f4.universes, 0);
+    let child = std::list::get(f4.universes, 1);
+    let root_meta = branch_metadata(root);
+    let child_meta = branch_metadata(child);
+    let snapshot = snapshot_value(export_snapshot(f4, "child"));
+    return root_meta.forked_at == 0
+        && root_meta.parent_universe_id == ""
+        && child_meta.forked_at == 20
+        && child_meta.parent_universe_id == "root"
+        && snapshot.universe_id == "child"
+        && snapshot.parent_universe_id == "root"
+        && snapshot.created_at == 20
+        && std::list::len(snapshot.activated_concepts) == 1
+        && std::text::join(snapshot.activated_concepts, "|") == "c1";
+}
+
+fn test_scratch_universe_ids_never_collide() -> Boolean {
+    let existing: List<Text> = ["u", "u-scratch", "u-scratch-2", "u-scratch-4"];
+    let generated = scratch_value(scratch_universe_id("u", existing));
+    let free = scratch_value(scratch_universe_id("fresh", existing));
+    let invalid = text_result_ok(scratch_universe_id("", existing));
+    let forest = forest_value(forest_add_branch(forest_new(), "base-scratch", "Base", "", 10));
+    let forest_scratch = scratch_value(forest_scratch_universe_id(forest, "base"));
+    return generated == "u-scratch-3"
+        && free == "fresh-scratch"
+        && !invalid
+        && forest_scratch == "base-scratch-2"
+        && !text_in_list(existing, generated);
+}
+
+fn test_export_snapshot_rejects_unknown_universe() -> Boolean {
+    let forest = forest_new();
+    let is_error = false;
+    match export_snapshot(forest, "missing") {
+        case Ok(_): { is_error = false; }
+        case Error(_): { is_error = true; }
+    }
+    return is_error && forest_error(forest_add_branch(forest, "u", "U", "missing-parent", 10));
+}
+
+fn test_decision_validation_fails_closed() -> Boolean {
+    let forest = forest_value(forest_add_branch(forest_new(), "u", "U", "", 10));
+    let bad_state = branch_decision("d1", "u", "s", "r", "MAYBE", 0.5, 1);
+    let bad_confidence = branch_decision("d2", "u", "s", "r", "PROPOSED", 1.5, 1);
+    let bad_id = branch_decision("", "u", "s", "r", "PROPOSED", 0.5, 1);
+    let unknown_universe = branch_decision("d3", "missing", "s", "r", "PROPOSED", 0.5, 1);
+    return forest_error(add_decision(forest, bad_state))
+        && forest_error(add_decision(forest, bad_confidence))
+        && forest_error(add_decision(forest, bad_id))
+        && forest_error(add_decision(forest, unknown_universe));
+}
